@@ -574,6 +574,88 @@ static void SearchExtForSerial(HANDLE dev, uint64_t extVa, const char* label, co
     LogF("EXT[dump 0x100] %s", Hex(ext.data(), 0x100).c_str());
 }
 
+static std::string TrimSpaces(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == 0)) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == 0)) b--;
+    return s.substr(a, b - a);
+}
+
+static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, const std::string& serial,
+                              const std::string& dVendor, const std::string& dProduct, const std::string& dRev) {
+    std::string spoof = SpoofSameLen(serial);
+    auto probeOne = [&](uint64_t devObj, const char* label) -> bool {
+        if (!IsKernelVa(devObj)) return false;
+        uint8_t dobj[0x60];
+        if (!KRead(dev, devObj, dobj, sizeof(dobj))) { Log("LOWER %s devobj 0x%llX unreadable", label, (unsigned long long)devObj); return false; }
+        uint64_t ext = *(uint64_t*)(dobj + 0x40);
+        uint64_t drv = *(uint64_t*)(dobj + 0x08), att = *(uint64_t*)(dobj + 0x18);
+        char drvName[64] = {}; uint64_t drvStart = 0;
+        if (IsKernelVa(drv)) {
+            uint8_t drb[0x80];
+            if (KRead(dev, drv, drb, sizeof(drb))) {
+                drvStart = *(uint64_t*)(drb + 0x18);
+                uint16_t nl = *(uint16_t*)(drb + 0x38); uint64_t nb = *(uint64_t*)(drb + 0x40);
+                wchar_t wn[64] = {};
+                if (nl > 0 && nl <= 120 && IsKernelVa(nb) && KRead(dev, nb, wn, nl)) { std::string s = W2U(wn); strncpy(drvName, s.c_str(), sizeof(drvName) - 1); }
+            }
+        }
+        Log("LOWER %s devobj=0x%llX driver='%s' start=0x%llX ext=0x%llX attached=0x%llX", label, (unsigned long long)devObj, drvName, (unsigned long long)drvStart, (unsigned long long)ext, (unsigned long long)att);
+        if (!IsKernelVa(ext)) return false;
+        const uint32_t EL = 0x8000;
+        std::vector<uint8_t> eb(EL, 0);
+        if (!KRead(dev, ext, eb.data(), EL)) { Log("LOWER %s KRead ext 0x%llX failed", label, (unsigned long long)ext); return false; }
+        // distinctive strings from the STORAGE_DEVICE_DESCRIPTOR
+        auto report = [&](const std::string& pat, const char* what, size_t nv) -> std::vector<size_t> {
+            if (pat.size() < 3) return {};
+            auto hits = FindAll(eb, pat);
+            Log("LOWER %s search %s '%s' in ext 0x%X -> hits=%u", label, what, pat.c_str(), EL, (unsigned)hits.size());
+            for (size_t hh : hits) {
+                size_t lo = hh > 0x30 ? hh - 0x30 : 0; size_t hi = (hh + pat.size() + 0x40 < EL) ? hh + pat.size() + 0x40 : EL;
+                LogF("LOWER[%s %s hit +0x%llX] %s", label, what, (unsigned long long)hh, Hex(&eb[lo], hi - lo).c_str());
+            }
+            (void)nv; return hits;
+        };
+        std::string prodT = TrimSpaces(dProduct), vendT = TrimSpaces(dVendor), revT = TrimSpaces(dRev);
+        auto ph = report(prodT, "product", 0);
+        report(vendT, "vendor", 0);
+        report(revT, "rev", 0);
+        bool patched = false;
+        // NVMe Identify Controller: SN[20] at 0x04, MN[40] at 0x18 (MN - SN = 0x14)
+        for (size_t hh : ph) {
+            if (hh >= 0x14) {
+                std::string cand((const char*)eb.data() + hh - 0x14, 20);
+                std::string tc = TrimSpaces(cand);
+                Log("LOWER %s NVMe-SN candidate @ext+0x%llX raw='%s' trimmed='%s' match=%d", label, (unsigned long long)(hh - 0x14), cand.c_str(), tc.c_str(), tc == serial ? 1 : 0);
+                if (tc == serial && tc == TrimSpaces(cand)) {
+                    std::string rep = spoof; rep.resize(20, ' ');
+                    bool w = KWrite(dev, ext + hh - 0x14, rep.data(), 20);
+                    std::string back(20, 0); KRead(dev, ext + hh - 0x14, &back[0], 20);
+                    Log("LOWER %s PATCH NVMe SN ext+0x%llX -> '%s' write=%d readback='%s'", label, (unsigned long long)(hh - 0x14), rep.c_str(), w ? 1 : 0, TrimSpaces(back).c_str());
+                    patched = true; break;
+                }
+            }
+        }
+        if (!patched) {
+            LogF("LOWER[%s dump 0x200] %s", label, Hex(eb.data(), 0x200).c_str());
+        }
+        return patched;
+    };
+    bool p = probeOne(lowerPdo, "pdo");
+    // partmgr device (disk FDO AttachedDevice) already printed in DumpDeviceCtx; try attached chain of pdo too
+    if (!p) {
+        if (IsKernelVa(lowerPdo)) {
+            uint8_t pdo[0x60];
+            if (KRead(dev, lowerPdo, pdo, sizeof(pdo))) {
+                uint64_t att = *(uint64_t*)(pdo + 0x18);
+                if (IsKernelVa(att)) probeOne(att, "pdo.attached");
+            }
+        }
+    }
+    std::string after = DiskSerialProp(h);
+    Log("DISK Drive%d VERIFY StorageQuery-after-lower serial='%s' expected='%s' => %s", i, after.c_str(), spoof.c_str(), after == spoof ? "PASS" : "FAIL");
+}
+
 static void StepDisk(HANDLE dev) {
     Log("--- DISK ---");
     for (int i = 0; i < 4; i++) {
@@ -582,11 +664,12 @@ static void StepDisk(HANDLE dev) {
         if (h == INVALID_HANDLE_VALUE) { if (i < 2) Log("DISK Drive%d open failed err=%lu", i, GetLastError()); continue; }
         std::string serial = DiskSerialProp(h);
         Log("DISK Drive%d handle=0x%p serial='%s'", i, h, serial.c_str());
-        if (serial.empty()) { CloseHandle(h); continue; }
+        if (serial.empty()) { Log("DISK Drive%d: StorageQuery exposes no serial on this VM image - skip", i); CloseHandle(h); continue; }
         uint64_t fobj = FindFileObject(h);
         Log("DISK Drive%d FILE_OBJECT=0x%llX", i, (unsigned long long)fobj);
         if (IsKernelVa(fobj)) {
-            uint8_t fo[0x40]; if (KRead(dev, fobj, fo, sizeof(fo))) {
+            uint8_t fo[0x40];
+            if (KRead(dev, fobj, fo, sizeof(fo))) {
                 uint16_t ftype = *(uint16_t*)(fo + 0), fsize = *(uint16_t*)(fo + 2);
                 uint64_t dobj = *(uint64_t*)(fo + 0x08);
                 Log("DISK Drive%d FILE_OBJECT type=%u size=0x%X DeviceObject=0x%llX", i, ftype, fsize, (unsigned long long)dobj);
@@ -595,8 +678,7 @@ static void StepDisk(HANDLE dev) {
                     uint8_t dobjRaw[0x60];
                     if (KRead(dev, dobj, dobjRaw, sizeof(dobjRaw))) {
                         uint64_t ext = *(uint64_t*)(dobjRaw + 0x40);
-                        // classpnp _FUNCTIONAL_DEVICE_EXTENSION (classpnp.pdb FDD07122...):
-                        //   +0x200 LowerPdo, +0x208 DeviceDescriptor (PSTORAGE_DEVICE_DESCRIPTOR), +0x210 AdapterDescriptor
+                        // classpnp _FUNCTIONAL_DEVICE_EXTENSION: +0x200 LowerPdo, +0x208 DeviceDescriptor, +0x210 AdapterDescriptor
                         uint64_t lowerPdo = 0, descPtr = 0, adapPtr = 0, privFdo = 0, miniportDesc = 0, addFdo = 0;
                         if (IsKernelVa(ext)) {
                             KRead64(dev, ext + 0x200, lowerPdo);
@@ -609,49 +691,33 @@ static void StepDisk(HANDLE dev) {
                                 i, (unsigned long long)lowerPdo, (unsigned long long)descPtr, (unsigned long long)adapPtr,
                                 (unsigned long long)privFdo, (unsigned long long)miniportDesc, (unsigned long long)addFdo);
                         }
-                        std::string spoof = SpoofSameLen(serial);
-                        bool patched = false;
+                        std::string dVendor, dProduct, dRev;
                         if (IsKernelVa(descPtr)) {
                             uint8_t dh[0x28];
                             if (KRead(dev, descPtr, dh, sizeof(dh))) {
                                 uint32_t dver = *(uint32_t*)(dh + 0x00), dsz = *(uint32_t*)(dh + 0x04), dser = *(uint32_t*)(dh + 0x18);
-                                Log("DISK Drive%d DeviceDescriptor ver=0x%X size=%u serialOff=0x%X vendorOff=0x%X productOff=0x%X", i, dver, dsz, dser,
-                                    *(uint32_t*)(dh + 0x0C), *(uint32_t*)(dh + 0x10));
-                                if (dsz >= 0x28 && dsz <= 0x4000 && dser && dser < dsz) {
+                                Log("DISK Drive%d DeviceDescriptor ver=0x%X size=%u serialOff=0x%X vendorOff=0x%X productOff=0x%X revOff=0x%X", i, dver, dsz, dser,
+                                    *(uint32_t*)(dh + 0x0C), *(uint32_t*)(dh + 0x10), *(uint32_t*)(dh + 0x14));
+                                if (dsz >= 0x28 && dsz <= 0x4000) {
                                     std::vector<uint8_t> db(dsz, 0);
                                     KRead(dev, descPtr, db.data(), dsz);
-                                    std::string dserStr((const char*)db.data() + dser);
-                                    Log("DISK Drive%d DeviceDescriptor serial='%s' matches_query=%d", i, dserStr.c_str(), dserStr == serial ? 1 : 0);
-                                    LogF("DESC[head 0x%X] %s", dsz, Hex(db.data(), dsz < 0x100 ? dsz : 0x100).c_str());
-                                    std::vector<uint8_t> nb(spoof.begin(), spoof.end()); nb.push_back(0);
-                                    bool w = KWrite(dev, descPtr + dser, nb.data(), (uint32_t)nb.size());
-                                    uint8_t dh2[0x28]; uint64_t ser2 = 0; char after2[128] = {};
-                                    KRead(dev, descPtr, dh2, sizeof(dh2)); ser2 = *(uint32_t*)(dh2 + 0x18);
-                                    if (ser2 && ser2 < dsz) KRead(dev, descPtr + ser2, after2, (uint32_t)((spoof.size() + 1 < sizeof(after2)) ? spoof.size() + 1 : sizeof(after2) - 1));
-                                    Log("DISK Drive%d DESC PATCH serialOff=0x%X -> '%s' write=%d kread_back='%s'", i, ser2, spoof.c_str(), w ? 1 : 0, after2);
-                                    patched = true;
+                                    auto strAt = [&](uint32_t off) -> std::string { return (off && off < dsz) ? std::string((const char*)db.data() + off) : std::string(); };
+                                    dVendor = strAt(*(uint32_t*)(dh + 0x0C)); dProduct = strAt(*(uint32_t*)(dh + 0x10)); dRev = strAt(*(uint32_t*)(dh + 0x14));
+                                    Log("DISK Drive%d DeviceDescriptor vendor='%s' product='%s' rev='%s' serial='%s' matches_query=%d", i, dVendor.c_str(), dProduct.c_str(), dRev.c_str(), strAt(dser).c_str(), strAt(dser) == serial ? 1 : 0);
+                                    // patch FDO cached descriptor (kept for completeness; the user query path rebuilds it lower)
+                                    if (dser && dser < dsz) {
+                                        std::string spoof = SpoofSameLen(serial);
+                                        std::vector<uint8_t> nb(spoof.begin(), spoof.end()); nb.push_back(0);
+                                        bool w = KWrite(dev, descPtr + dser, nb.data(), (uint32_t)nb.size());
+                                        uint8_t dh2[0x28]; KRead(dev, descPtr, dh2, sizeof(dh2)); uint32_t ser2 = *(uint32_t*)(dh2 + 0x18);
+                                        char after2[128] = {};
+                                        if (ser2 && ser2 < dsz) KRead(dev, descPtr + ser2, after2, (uint32_t)((spoof.size() + 1 < sizeof(after2)) ? spoof.size() + 1 : sizeof(after2) - 1));
+                                        Log("DISK Drive%d FDO-DESC PATCH serialOff=0x%X -> '%s' write=%d kread_back='%s'", i, ser2, spoof.c_str(), w ? 1 : 0, after2);
+                                    }
                                 }
                             } else Log("DISK Drive%d KRead DeviceDescriptor failed", i);
                         }
-                        if (!patched && IsKernelVa(lowerPdo)) {
-                            Log("DISK Drive%d: probing LowerPdo 0x%llX", i, (unsigned long long)lowerPdo);
-                            DumpDeviceCtx(dev, lowerPdo, 1);
-                            uint8_t pdo[0x60];
-                            if (KRead(dev, lowerPdo, pdo, sizeof(pdo))) {
-                                uint64_t pext = *(uint64_t*)(pdo + 0x40);
-                                if (IsKernelVa(pext)) {
-                                    std::vector<uint8_t> pb(0x2000, 0);
-                                    if (KRead(dev, pext, pb.data(), 0x2000)) {
-                                        auto ph = FindAll(pb, serial);
-                                        Log("DISK Drive%d PDO ext=0x%llX serial hits(0x2000)=%u", i, (unsigned long long)pext, (unsigned)ph.size());
-                                        for (size_t hh : ph) LogF("PDOEXT[HIT +0x%llX] %s", (unsigned long long)hh, Hex(&pb[hh > 0x30 ? hh - 0x30 : 0], 0xB0).c_str());
-                                        LogF("PDOEXT[dump 0x180] %s", Hex(pb.data(), 0x180).c_str());
-                                    }
-                                }
-                            }
-                        }
-                        std::string after = DiskSerialProp(h);
-                        Log("DISK Drive%d VERIFY StorageQuery serial='%s' expected='%s' => %s", i, after.c_str(), spoof.c_str(), after == spoof ? "PASS" : "FAIL");
+                        ExploreLowerStack(dev, i, h, lowerPdo, serial, dVendor, dProduct, dRev);
                     }
                 }
             } else Log("DISK Drive%d KRead FILE_OBJECT failed", i);

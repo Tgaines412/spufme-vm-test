@@ -123,7 +123,7 @@ static std::string DiskSerialAta(int drive, std::string& errOut) {
 }
 
 // ---------- MAC via GetAdaptersAddresses ----------
-struct MacInfo { std::wstring name; std::string mac; };
+struct MacInfo { std::wstring name; std::wstring desc; std::wstring guid; std::string mac; };
 static std::vector<MacInfo> EnumerateMacs() {
     std::vector<MacInfo> out;
     ULONG sz = 0;
@@ -133,9 +133,11 @@ static std::vector<MacInfo> EnumerateMacs() {
     auto* addrs = (IP_ADAPTER_ADDRESSES*)buf.data();
     if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, addrs, &sz) != NO_ERROR) return out;
     for (auto* a = addrs; a; a = a->Next) {
-        if (a->PhysicalAddressLength == 0 || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        if (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) continue;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (a->PhysicalAddressLength == 0 && a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) continue;
         MacInfo m; m.name = a->FriendlyName ? a->FriendlyName : L"(unnamed)";
+        m.desc = a->Description ? std::wstring(a->Description) : L"";
+        m.guid = a->AdapterName ? std::wstring(a->AdapterName, a->AdapterName + strlen(a->AdapterName)) : L"";
         char b[3];
         for (ULONG i = 0; i < a->PhysicalAddressLength; i++) { snprintf(b, 3, "%02X", a->PhysicalAddress[i]); m.mac += b; }
         out.push_back(m);
@@ -144,7 +146,7 @@ static std::vector<MacInfo> EnumerateMacs() {
 }
 
 // ---------- registry MAC config (NetworkAddress) under the NIC class ----------
-struct NicReg { std::wstring key; std::wstring desc; std::wstring netAddr; };
+struct NicReg { std::wstring key; std::wstring desc; std::wstring netAddr; std::wstring guid; };
 static std::vector<NicReg> EnumerateNicReg() {
     std::vector<NicReg> out;
     HKEY hk;
@@ -156,10 +158,24 @@ static std::vector<NicReg> EnumerateNicReg() {
         std::wstring desc = RegGetStr(path.c_str(), L"DriverDesc");
         if (desc.empty()) continue;
         NicReg n; n.key = sub; n.desc = desc; n.netAddr = RegGetStr(path.c_str(), L"NetworkAddress");
+        n.guid = RegGetStr(path.c_str(), L"NetCfgInstanceId");
         out.push_back(n);
     }
     RegCloseKey(hk);
     return out;
+}
+// v6 filter: match every real/Virtual NIC driver desc, skip pseudo devices (kernel debug, switch extension,
+// WAN miniport / tunnel / loopback). Previous filter only matched Ethernet/Wi-Fi/Wireless and missed
+// "Microsoft Hyper-V Network Adapter" / "Mellanox ConnectX-5 Ex Virtual Adapter" / "Hyper-V Virtual Ethernet Adapter".
+static bool IsRealNicDesc(const std::wstring& d) {
+    static const wchar_t* skip[] = { L"Kernel Debug", L"Virtual Switch Extension", L"WAN Miniport", L"LightWeight",
+        L"Teredo", L"Tunneling", L"Loopback", L"IP-Tunnel", L"PPTP", L"L2TP", L"SSTP", L"IKEv2", L"PPP", L"6LoWPAN", nullptr };
+    for (int i = 0; skip[i]; i++) if (d.find(skip[i]) != std::wstring::npos) return false;
+    static const wchar_t* keep[] = { L"Ethernet", L"Wi-Fi", L"Wireless", L"802.11", L"Mellanox", L"Hyper-V Network",
+        L"Hyper-V Virtual Ethernet", L"NetVSC", L"Realtek", L"Intel", L"Broadcom", L"Atheros", L"Marvell", L"Qualcomm",
+        L"NVIDIA", L"Killer", L"Rivet", L"Virtio", L"Xen", L"VMware", L"VirtualBox", L"DEC", L"TAP", nullptr };
+    for (int i = 0; keep[i]; i++) if (d.find(keep[i]) != std::wstring::npos) return true;
+    return false;
 }
 
 // ---------- SMBIOS raw table parse (RSMB) ----------
@@ -198,8 +214,8 @@ static void PrintSmbiosInfo() {
         next += 2;
         if (type == 1 && slen >= 0x1A) {
             uuid = GuidStr(&t[off + 0x08]);
-            serial = SmbiosString(t, strStart, t[off + 0x19]);
-            sku = SmbiosString(t, strStart, t[off + 0x18]);
+            serial = SmbiosString(t, strStart, t[off + 0x07]); // SMBIOS Type 1: serial idx 0x07, uuid 0x08, wakeup 0x18, sku 0x19
+            sku = SmbiosString(t, strStart, t[off + 0x19]);
         } else if (type == 2 && slen >= 0x08) {
             bbSerial = SmbiosString(t, strStart, t[off + 0x07]);
         }
@@ -251,14 +267,12 @@ int wmain() {
     if (tpmOk) P("PATCH TPM Start=0 : %s\n", RegSetDword(REG_TPM, L"Start", 0) ? "write_ok" : "write_FAIL");
     std::vector<std::pair<std::wstring, std::wstring>> nicPatched;
     for (auto& n : EnumerateNicReg()) {
-        if (n.desc.find(L"Ethernet") == std::wstring::npos && n.desc.find(L"Wi-Fi") == std::wstring::npos && n.desc.find(L"Wireless") == std::wstring::npos) continue;
-        std::wstring mac = L"02A1B2C3D4E5";
-        // vary per adapter
+        if (!IsRealNicDesc(n.desc)) { P("SKIP NIC key=%s desc='%s' (pseudo/non-NIC)\n", S(n.key).c_str(), S(n.desc).c_str()); continue; }
         wchar_t suffix[8]; swprintf(suffix, 8, L"%04X", (unsigned)(nicPatched.size() & 0xFFFF));
-        mac = std::wstring(L"02A1B2C3") + suffix;
+        std::wstring mac = std::wstring(L"02A1B2C3") + suffix; // 12 hex, locally administered unicast
         std::wstring path = std::wstring(REG_NIC) + L"\\" + n.key;
         bool ok = RegSetStr(path.c_str(), L"NetworkAddress", mac);
-        P("PATCH NIC key=%s desc='%s' NetworkAddress=%s : %s\n", S(n.key).c_str(), S(n.desc).c_str(), S(mac).c_str(), ok ? "write_ok" : "write_FAIL");
+        P("PATCH NIC key=%s desc='%s' guid=%s NetworkAddress=%s : %s\n", S(n.key).c_str(), S(n.desc).c_str(), S(n.guid).c_str(), S(mac).c_str(), ok ? "write_ok" : "write_FAIL");
         nicPatched.push_back({ n.key, mac });
     }
 
@@ -277,7 +291,20 @@ int wmain() {
         P("VERIFY REGISTRY TPM.Start: readback=%lu (present=%d) expected=0 => %s\n", v, (int)ok, (ok && v == 0) ? "PASS" : "FAIL");
     }
     P("-- MAC paths --\n");
-    for (auto& m : EnumerateMacs()) P("VERIFY MAC path=GetAdaptersAddresses adapter='%s' current=%s\n", S(m.name).c_str(), m.mac.c_str());
+    struct NicExp { std::wstring key, guid, mac; };
+    std::vector<NicExp> nicExp;
+    for (auto& n : EnumerateNicReg()) {
+        P("VERIFY NICREG key=%s desc='%s' guid=%s NetworkAddress='%s'\n", S(n.key).c_str(), S(n.desc).c_str(), S(n.guid).c_str(), S(n.netAddr).c_str());
+        for (auto& np : nicPatched) if (np.first == n.key) nicExp.push_back({ n.key, n.guid, np.second });
+    }
+    for (auto& m : EnumerateMacs()) {
+        std::string exp;
+        for (auto& e : nicExp) if (!e.guid.empty() && _wcsicmp(e.guid.c_str(), m.guid.c_str()) == 0) { exp = S(e.mac); break; }
+        std::string up = m.mac; for (auto& c : up) c = (char)toupper((unsigned char)c);
+        const char* verdict = exp.empty() ? "NO_REG_MATCH" : (up == exp ? "PASS" : "PENDING(registry set, OID still old until adapter restart)");
+        P("VERIFY MAC path=GetAdaptersAddresses adapter='%s' desc='%s' guid=%s current=%s registry_expected=%s => %s\n",
+          S(m.name).c_str(), S(m.desc).c_str(), S(m.guid).c_str(), m.mac.c_str(), exp.empty() ? "(none)" : exp.c_str(), verdict);
+    }
     for (auto& np : nicPatched) {
         std::wstring path = std::wstring(REG_NIC) + L"\\" + np.first;
         std::wstring got = RegGetStr(path.c_str(), L"NetworkAddress");

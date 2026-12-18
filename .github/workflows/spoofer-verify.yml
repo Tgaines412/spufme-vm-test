@@ -59,3 +59,38 @@ jobs:
           "MachineId=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
           "TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start
           exit 0
+      - name: mac-restart-readback
+        if: always()
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          "==== MAC OID READBACK (restart adapters that are NOT the default-route uplink) ===="
+          $defIf = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
+          "default_route_iface=$defIf"
+          $nicKeys = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+            $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+            [pscustomobject]@{ Key=$_.PSChildName; Desc=$p.DriverDesc; Guid=("{0}" -f ($p.NetCfgInstanceId + '').Trim('{','}')).ToLower(); NetAddr=($p.NetworkAddress + '') }
+          }
+          Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object Name, InterfaceDescription, MacAddress, Status, ifIndex | Format-Table -AutoSize | Out-String | Write-Host
+          foreach ($a in Get-NetAdapter -ErrorAction SilentlyContinue) {
+            $g = ("{0}" -f ($a.InterfaceGuid + '').Trim('{','}')).ToLower()
+            $k = $nicKeys | Where-Object { $_.Guid -and $_.Guid -eq $g } | Select-Object -First 1
+            $exp = ''
+            if ($k) { $exp = $k.NetAddr }
+            "ADAPTER $($a.Name) desc='$($a.InterfaceDescription)' guid=$g regkey=$($k.Key) reg_NetworkAddress='$exp' current=$($a.MacAddress) permanent=$($a.PermanentAddress)"
+            if ($a.Name -eq $defIf) { "SKIP-RESTART $($a.Name) (default-route uplink)"; continue }
+            try { Restart-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop; "RESTARTED $($a.Name)" } catch { "RESTART-ERR $($a.Name): $($_.Exception.Message)" }
+          }
+          Start-Sleep -Seconds 5
+          "---- AFTER RESTART ----"
+          foreach ($a in Get-NetAdapter -ErrorAction SilentlyContinue) {
+            $g = ("{0}" -f ($a.InterfaceGuid + '').Trim('{','}')).ToLower()
+            $k = $nicKeys | Where-Object { $_.Guid -and $_.Guid -eq $g } | Select-Object -First 1
+            $exp = ''
+            if ($k) { $exp = ($k.NetAddr + '').ToUpper() }
+            $got = ($a.MacAddress + '').Replace('-','').ToUpper()
+            $verdict = 'NO_REG'
+            if ($exp) { if ($got -eq $exp) { $verdict = 'PASS' } else { $verdict = 'FAIL' } }
+            "MAC-OID $($a.Name) current=$($a.MacAddress) current_hex=$got permanent=$($a.PermanentAddress) registry_expected=$exp => $verdict"
+          }
+          exit 0
