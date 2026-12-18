@@ -95,7 +95,7 @@ public:
         DWORD ret = 0;
         return DeviceIoControl(hDev, IOCTL_MYIO_WRITE, buf.data(), (DWORD)buf.size(), nullptr, 0, &ret, nullptr) != 0;
     }
-    // Paged physical memory range iterator ??? skips holes
+    // Paged physical memory range iterator — skips holes
     bool IsRamRange(ULONGLONG phys) {
         // Simple heuristic: skip the first 1MB (BIOS/legacy) and MMIO holes
         // In practice, use NtQuerySystemInformation(SystemMemoryRange) for exact map
@@ -118,7 +118,45 @@ static std::string RandHex(size_t n) {
 // ==================== 1. SMBIOS ====================
 struct SmbiosLoc { ULONGLONG TablePhys = 0; ULONG TableSize = 0; bool Found = false; };
 
-static bool FindSmbios(MyIo& io, SmbiosLoc& loc) {
+// Apply the Type 1/2/4 spoof to a SMBIOS table buffer in place.
+static bool PatchSmbiosBuffer(std::vector<uint8_t>& table) {
+    auto patchStringAt = [&](ULONG strTableOff, uint8_t idx, const std::string& repl) {
+        if (idx == 0) return;
+        ULONG s = strTableOff;
+        for (uint8_t i = 1; i < idx; i++) { while (s < table.size() && table[s] != 0) s++; s++; }
+        ULONG end = s; while (end < table.size() && table[end] != 0) end++;
+        ULONG maxLen = end - s;
+        for (ULONG i = 0; i < maxLen; i++)
+            table[s + i] = (i < repl.size()) ? repl[i] : 0x20;
+    };
+    ULONG off = 0; bool changed = false;
+    while (off + 4 <= table.size()) {
+        uint8_t type = table[off], len = table[off + 1];
+        if (len < 4 || off + len > table.size()) break;
+        ULONG strOff = off + len;
+        while (strOff + 1 < table.size() && !(table[strOff] == 0 && table[strOff+1] == 0)) strOff++;
+        strOff += 2; if (strOff > table.size()) strOff = table.size();
+
+        if (type == 1) {
+            uint8_t u[16]; RandBytes(u, 16);
+            memcpy(&table[off + 0x08], u, 16); // UUID
+            patchStringAt(off + len, table[off + 0x19], RandHex(16)); // serial
+            patchStringAt(off + len, table[off + 0x18], "SPOOF-SKU-" + RandHex(6)); // SKU
+            changed = true;
+        } else if (type == 2) {
+            patchStringAt(off + len, table[off + 0x07], RandHex(16)); // baseboard serial
+            changed = true;
+        } else if (type == 4) {
+            patchStringAt(off + len, table[off + 0x20], RandHex(16)); // CPU serial
+            changed = true;
+        }
+        off = strOff;
+    }
+    return changed;
+}
+
+// Legacy BIOS anchor (_SM_/_SM3_ in 0xF0000-0xFFFFF). On UEFI this is absent.
+static bool FindSmbiosLegacy(MyIo& io, SmbiosLoc& loc) {
     for (ULONGLONG base = 0xF0000; base < 0x100000; base += 0x1000) {
         uint8_t buf[0x1000];
         if (!io.ReadPhys(base, buf, sizeof(buf))) continue;
@@ -138,42 +176,43 @@ static bool FindSmbios(MyIo& io, SmbiosLoc& loc) {
     return false;
 }
 
-static void PatchSmbios(MyIo& io, const SmbiosLoc& loc) {
-    if (!loc.Found) return;
-    std::vector<uint8_t> table(loc.TableSize);
-    if (!io.ReadPhys(loc.TablePhys, table.data(), loc.TableSize)) return;
-
-    auto patchStringAt = [&](ULONG strTableOff, uint8_t idx, const std::string& repl) {
-        if (idx == 0) return;
-        ULONG s = strTableOff;
-        for (uint8_t i = 1; i < idx; i++) { while (s < table.size() && table[s] != 0) s++; s++; }
-        ULONG end = s; while (end < table.size() && table[end] != 0) end++;
-        ULONG maxLen = end - s;
-        for (ULONG i = 0; i < maxLen; i++)
-            table[s + i] = (i < repl.size()) ? repl[i] : 0x20;
-    };
-
-    ULONG off = 0;
-    while (off + 4 <= table.size()) {
-        uint8_t type = table[off], len = table[off + 1];
-        if (len < 4 || off + len > table.size()) break;
-        ULONG strOff = off + len;
-        while (strOff + 1 < table.size() && !(table[strOff] == 0 && table[strOff+1] == 0)) strOff++;
-        strOff += 2; if (strOff > table.size()) strOff = table.size();
-
-        if (type == 1) {
-            uint8_t u[16]; RandBytes(u, 16);
-            memcpy(&table[off + 0x08], u, 16); // UUID
-            patchStringAt(off + len, table[off + 0x19], RandHex(16)); // serial
-            patchStringAt(off + len, table[off + 0x18], "SPOOF-SKU-" + RandHex(6)); // SKU
-        } else if (type == 2) {
-            patchStringAt(off + len, table[off + 0x07], RandHex(16)); // baseboard serial
-        } else if (type == 4) {
-            patchStringAt(off + len, table[off + 0x20], RandHex(16)); // CPU serial
+// UEFI path: ask Windows for the live raw SMBIOS table (GetSystemFirmwareTable 'RSMB'),
+// then find its physical copies in low RAM by matching the table prefix
+// (Type 0 "BIOS Information" header + vendor string) and patch every copy found.
+static ULONG FindAndPatchSmbiosUefi(MyIo& io, const std::vector<uint8_t>& table) {
+    if (table.size() < 24) return 0;
+    size_t nlen = (std::min<size_t>)(48, table.size());
+    std::vector<uint8_t> needle(table.begin(), table.begin() + nlen);
+    const ULONGLONG CHUNK = 0x10000; // 64 KB
+    const ULONGLONG RANGES[2][2] = { { 0x1000ULL, 0x100000ULL }, { 0x100000ULL, 0x80000000ULL } };
+    ULONG copies = 0;
+    std::vector<uint8_t> hay(CHUNK);
+    for (int r = 0; r < 2; r++) {
+        ULONGLONG start = RANGES[r][0], end = RANGES[r][1];
+        for (ULONGLONG base = start; base < end; base += CHUNK) {
+            if (r == 1 && (base & 0x3FFFFFFULL) == 0) printf("[*] smbios scan progress: 0x%llX\n", base);
+            ULONG sz = (ULONG)(std::min<ULONGLONG>)(CHUNK, end - base);
+            hay.resize(sz);
+            if (!io.ReadPhys(base, hay.data(), sz)) continue;
+            auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end());
+            while (it != hay.end()) {
+                ULONGLONG cand = base + (ULONGLONG)(it - hay.begin());
+                // verify full table content at candidate
+                std::vector<uint8_t> full(table.size());
+                if (io.ReadPhys(cand, full.data(), (ULONG)full.size()) && memcmp(full.data(), table.data(), table.size()) == 0) {
+                    std::vector<uint8_t> patched = full;
+                    if (PatchSmbiosBuffer(patched) && io.WritePhys(cand, patched.data(), (ULONG)patched.size())) {
+                        copies++;
+                        printf("[+] SMBIOS copy patched at phys 0x%llX (len=%u)\n", cand, (unsigned)patched.size());
+                    }
+                    it = std::search(it + (long)full.size(), hay.end(), needle.begin(), needle.end());
+                } else {
+                    it = std::search(it + 1, hay.end(), needle.begin(), needle.end());
+                }
+            }
         }
-        off = strOff;
     }
-    io.WritePhys(loc.TablePhys, table.data(), loc.TableSize);
+    return copies;
 }
 
 // ==================== 2. Disk serial (kernel pool scan) ====================
@@ -203,8 +242,9 @@ static ULONG ScanAndPatchPhysical(MyIo& io, const std::string& needle,
                                   ULONGLONG endPhys, bool padWithSpace) {
     ULONG patched = 0;
     std::vector<uint8_t> hay;
-    const ULONGLONG CHUNK = 0x100000; // 1MB
+    const ULONGLONG CHUNK = 0x10000; // 64 KB per MmMapIoSpace call
     for (ULONGLONG base = startPhys; base < endPhys; base += CHUNK) {
+        if (((base - startPhys) & 0x3FFFFFFULL) == 0) printf("[*] scan progress: 0x%llX\n", base);
         ULONG sz = (ULONG)std::min<ULONGLONG>(CHUNK, endPhys - base);
         hay.resize(sz);
         if (!io.ReadPhys(base, hay.data(), sz)) continue;
@@ -216,11 +256,22 @@ static ULONG ScanAndPatchPhysical(MyIo& io, const std::string& needle,
             std::string r = repl;
             if (r.size() < needle.size() && padWithSpace) r.resize(needle.size(), ' ');
             else if (r.size() > needle.size()) r.resize(needle.size());
-            if (io.WritePhys(phys, r.data(), (ULONG)r.size())) patched++;
+            if (r == needle) { patched++; }
+            else if (io.WritePhys(phys, r.data(), (ULONG)r.size())) patched++;
             it = std::search(it + 1, hay.end(), needle.begin(), needle.end());
         }
     }
     return patched;
+}
+
+// scan 1 GB first (fast path); expand to the next 1 GB only if nothing was found
+static ULONG ScanAndPatchPhysical1G(MyIo& io, const std::string& needle, const std::string& repl, bool padWithSpace) {
+    ULONG n = ScanAndPatchPhysical(io, needle, repl, 0x100000, 0x40000000ULL, padWithSpace);
+    if (n == 0) {
+        printf("[*] 0 hits in first 1 GB - expanding scan to 2 GB\n");
+        n = ScanAndPatchPhysical(io, needle, repl, 0x40000000ULL, 0x80000000ULL, padWithSpace);
+    }
+    return n;
 }
 
 static void PatchDiskSerial(MyIo& io) {
@@ -242,9 +293,8 @@ static void PatchDiskSerial(MyIo& io) {
         if (serial.empty()) continue;
         printf("[*] Disk%d current serial: %s\n", i, serial.c_str());
         std::string spoof = RandHex(serial.size());
-        // Scan the low RAM (0x100000 - 0x40000000) for occurrences.
-        // Kernel pool typically lives in the lower half of RAM on Windows 11.
-        ULONG n = ScanAndPatchPhysical(io, serial, spoof, 0x100000, 0x80000000, true);
+        // Scan the low RAM (1 GB first, expand to 2 GB if nothing found).
+        ULONG n = ScanAndPatchPhysical1G(io, serial, spoof, true);
         printf("[+] Disk%d serial patched at %u physical locations\n", i, n);
     }
 }
@@ -254,7 +304,7 @@ static void PatchDiskSerial(MyIo& io) {
 // Strategy: query current UUID via WMI/registry, then scan-and-patch.
 static std::string GetCurrentGpuUuid() {
     // NVIDIA/AMD UUID is exposed via WMI Win32_VideoController PNPDeviceID
-    // Format: PCI\VEN_10DE&DEV_XXXX&SUBSYS_...\... ??? the UUID is separate.
+    // Format: PCI\VEN_10DE&DEV_XXXX&SUBSYS_...\... — the UUID is separate.
     // Some drivers expose it via registry:
     //   HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\AdapterUUID
     // Fall back to registry value if present.
@@ -275,13 +325,13 @@ static std::string GetCurrentGpuUuid() {
 static void PatchGpuUuid(MyIo& io) {
     std::string cur = GetCurrentGpuUuid();
     if (cur.empty()) {
-        printf("[*] GPU UUID not in registry AdapterUUID ??? scanning for NVAPI/AMD UUID strings\n");
+        printf("[*] GPU UUID not in registry AdapterUUID — scanning for NVAPI/AMD UUID strings\n");
         // No direct UUID string; try common registry keys
         return;
     }
     printf("[*] GPU UUID current: %s\n", cur.c_str());
     std::string spoof = RandHex(cur.size());
-    ULONG n = ScanAndPatchPhysical(io, cur, spoof, 0x100000, 0x80000000, true);
+    ULONG n = ScanAndPatchPhysical1G(io, cur, spoof, true);
     printf("[+] GPU UUID patched at %u physical locations\n", n);
 
     // Also patch registry AdapterUUID
@@ -353,21 +403,21 @@ static void PatchEfiRuntime(MyIo& io) {
     memcpy(n.data(), needle.data(), n.size());
     ULONG n1 = ScanAndPatchPhysical(io, std::string((char*)n.data(), n.size()),
                                     std::string((char*)n.data(), n.size()),
-                                    0x100000, 0x80000000, false);
+                                    0x100000, 0x40000000ULL, false);
     // Patching the name string does nothing useful; real EFI var data is elsewhere.
-    // This is a placeholder ??? EFI runtime patching needs exact variable addresses.
+    // This is a placeholder — EFI runtime patching needs exact variable addresses.
     printf("[*] EFI runtime scan: %u BootOrder name references found (data patch skipped)\n", n1);
 }
 
 // ==================== 7. TPM query mask ====================
 // We cannot forge EK. We can mask presence by intercepting the TPM device
-// query path. Here: patch the WMI TPM class registry value? No ??? that's user-mode
+// query path. Here: patch the WMI TPM class registry value? No — that's user-mode
 // and EAC reads kernel. The kernel TPM device object is \Device\Tpm.
 // Realistically: pattern-scan for the TPM device object's dispatch table in pool
-// and patch the IRP_MJ_DEVICE_CONTROL handler pointer. That's a kernel hook ???
+// and patch the IRP_MJ_DEVICE_CONTROL handler pointer. That's a kernel hook —
 // high risk. Instead, we do a simpler thing: patch the TPM WMI presence value.
 static void MaskTpmPresence() {
-    // Registry: HKLM\SYSTEM\CurrentControlSet\Services\TPM\... ??? presence flags
+    // Registry: HKLM\SYSTEM\CurrentControlSet\Services\TPM\... — presence flags
     HKEY hk;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Services\\TPM", 0, KEY_WRITE, &hk) == ERROR_SUCCESS) {
@@ -377,7 +427,7 @@ static void MaskTpmPresence() {
     }
     // Note: real TPM presence check goes through TBS (tbs.sys) and kernel TPM
     // queries. Masking at registry only affects user-mode WMI. EAC reads kernel.
-    // For kernel masking, you need to hook tbs!Tbsi_Context_Create ??? separate build.
+    // For kernel masking, you need to hook tbs!Tbsi_Context_Create — separate build.
 }
 
 // ==================== 8. Cleanup ====================
@@ -402,7 +452,7 @@ int wmain(int argc, wchar_t** argv) {
             g_beaconUrl.assign(w.begin(), w.end());
         }
     }
-    printf("[*] HWID Spoofer FINAL ??? MyIoX64.sys chain (adapted to real ABI: \\\\.\\MyIo, 0x80102040 read / 0x80102044 write)\n");
+    printf("[*] HWID Spoofer FINAL — MyIoX64.sys chain (adapted to real ABI: \\\\.\\MyIo, 0x80102040 read / 0x80102044 write)\n");
     printf("[*] SMBIOS + disk serial + GPU UUID + MAC + registry + EFI + TPM mask\n\n");
 
     MyIo io;
@@ -412,20 +462,35 @@ int wmain(int argc, wchar_t** argv) {
     }
     printf("[+] \\\\.\\MyIo opened\n");
 
-    // 1. SMBIOS
+    // 1. SMBIOS: legacy BIOS anchor first, then UEFI path (raw table from firmware, locate copies in phys RAM)
     SmbiosLoc loc;
-    if (FindSmbios(io, loc)) {
-        printf("[+] SMBIOS table phys=0x%llX size=%u\n", loc.TablePhys, loc.TableSize);
-        PatchSmbios(io, loc);
-        printf("[+] SMBIOS Type 1/2/4 patched\n");
+    if (FindSmbiosLegacy(io, loc)) {
+        printf("[+] SMBIOS table (legacy anchor) phys=0x%llX size=%u\n", loc.TablePhys, loc.TableSize);
+        std::vector<uint8_t> table(loc.TableSize);
+        if (io.ReadPhys(loc.TablePhys, table.data(), loc.TableSize) && PatchSmbiosBuffer(table))
+            printf("[+] SMBIOS Type 1/2/4 patched: %s\n", io.WritePhys(loc.TablePhys, table.data(), loc.TableSize) ? "written" : "write failed");
     } else {
-        printf("[!] SMBIOS not found\n");
+        printf("[*] legacy SMBIOS anchor not present (UEFI?) - trying firmware table path\n");
+        UINT rsize = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+        printf("[*] GetSystemFirmwareTable(RSMB) size=%u\n", rsize);
+        std::vector<uint8_t> raw(rsize);
+        if (rsize > 8 && GetSystemFirmwareTable('RSMB', 0, raw.data(), rsize) == rsize) {
+            uint32_t tlen = 0; memcpy(&tlen, raw.data() + 4, 4);
+            if (tlen > 0 && 8 + (size_t)tlen <= rsize) {
+                std::vector<uint8_t> table(raw.begin() + 8, raw.begin() + 8 + tlen);
+                char v[64] = ""; memcpy(v, table.data() + 4, (std::min<size_t>)(20, table.size() - 4));
+                printf("[*] SMBIOS table len=%u first type=%u vendor='%s'\n", tlen, table[0], v);
+                ULONG n = FindAndPatchSmbiosUefi(io, table);
+                if (n > 0) printf("[+] SMBIOS Type 1/2/4 patched in %u physical cop%s\n", n, n == 1 ? "y" : "ies");
+                else printf("[!] SMBIOS table copy not found in low physical RAM\n");
+            } else printf("[!] RSMB length invalid\n");
+        } else printf("[!] GetSystemFirmwareTable failed\n");
     }
 
-    // 2. Disk serial ??? kernel pool scan for current serial
+    // 2. Disk serial — kernel pool scan for current serial
     PatchDiskSerial(io);
 
-    // 3. GPU UUID ??? kernel pool scan
+    // 3. GPU UUID — kernel pool scan
     PatchGpuUuid(io);
 
     // 4. Registry mirrors
@@ -448,9 +513,9 @@ int wmain(int argc, wchar_t** argv) {
     printf("[+] MyIo64 stopped and removed\n\n");
 
     printf("[!] Consistency note:\n");
-    printf("    SMBIOS/disk/GPU patches are in physical memory ??? volatile, lost on reboot.\n");
+    printf("    SMBIOS/disk/GPU patches are in physical memory — volatile, lost on reboot.\n");
     printf("    Registry/MAC are persistent.\n");
-    printf("    If you reboot without re-running, registry=spoofed but SMBIOS=real ??? EAC gap.\n");
+    printf("    If you reboot without re-running, registry=spoofed but SMBIOS=real — EAC gap.\n");
     printf("    Either re-run before every session, or revert registry after session.\n");
     return 0;
 }
