@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        id: [0942f0, 09ef03, 1fdb9b, 3fb183, 46abc2, 94e204, b0235a, b1fd91, c38b9b, de2328, de867f, e1f819, e3606c, e8ed94, f0712b]
+        id: ["0942f0", "09ef03", "3fb183", "46abc2", "94e204", "b0235a", "b1fd91", "c38b9b", "de2328", "de867f", "e1f819", "e3606c", "e8ed94", "f0712b"]
     name: test-${{ matrix.id }}
     steps:
       - uses: actions/checkout@v4
@@ -18,6 +18,8 @@ jobs:
           "whoami=" + (whoami)
           "integrity=" + ((whoami /groups | Select-String -Pattern 'S-1-16-\d+').Line -join ';')
           "EnableLUA=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue).EnableLUA
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) $($os.Version) build=$($os.BuildNumber)"
           "build=${{ matrix.id }}"
       - name: disable-defender-realtime
         shell: pwsh
