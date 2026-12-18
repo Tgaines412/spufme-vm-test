@@ -1,0 +1,33 @@
+name: spufme-myio-bench
+on:
+  workflow_dispatch:
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    name: myio-physread-bench
+    steps:
+      - uses: actions/checkout@v4
+      - name: load-driver
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          Copy-Item tests\1fdb9b\driver.sys C:\Windows\Temp\MyIo64.sys -Force
+          sc.exe create MyIo64 type= kernel start= demand binPath= C:\Windows\Temp\MyIo64.sys 2>&1 | Out-Host
+          sc.exe start MyIo64 2>&1 | Out-Host
+          sc.exe query MyIo64 2>&1 | Out-Host
+          exit 0
+      - name: bench
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          & .\spoofer\myio_bench.exe 2>&1 | Out-Host
+          "exit=$LASTEXITCODE"
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          sc.exe stop MyIo64 2>&1 | Out-Host
+          sc.exe delete MyIo64 2>&1 | Out-Host
+          exit 0
