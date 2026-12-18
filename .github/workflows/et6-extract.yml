@@ -8,45 +8,48 @@ jobs:
     name: et6-extract
     steps:
       - uses: actions/checkout@v4
-      - name: admin-install-extract
+      - name: run-and-collect
         shell: pwsh
-        timeout-minutes: 6
+        timeout-minutes: 7
         run: |
           $dir = (Resolve-Path .\spoofer\et6b10).Path
           $exe = Join-Path $dir 'setup.exe'
-          $adm = 'C:\et6adm'
-          New-Item -ItemType Directory -Force $adm | Out-Null
-          $log = 'C:\et6adm.log'
-          "running $exe /a $adm /s /v`"/qn /l*v $log`""
-          $p = Start-Process -FilePath $exe -ArgumentList '/a', $adm, '/s', "/v`"/qn /l*v $log`"" -PassThru -WorkingDirectory $dir
-          $ok = $p.WaitForExit(200000)
-          "installer exited=$ok code=$(if ($ok) { $p.ExitCode } else { 'n/a' })"
-          if (-not $ok) { Get-Process | Where-Object { $_.Name -match 'setup|msiexec' } | Select-Object Id, Name | Format-Table | Out-String | Out-Host; & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Host }
-          "--- C:\et6adm:"
-          Get-ChildItem $adm -Recurse -ErrorAction SilentlyContinue -File | Select-Object -First 80 | ForEach-Object { "$($_.Length) $($_.FullName)" }
-          if (Test-Path $log) { "--- msi log interesting ---"; Select-String -Path $log -Pattern 'Return value 3|LaunchCondition|error|Error|abort|Abort|Product: |MSI \(c\)' | Select-Object -Last 25 | ForEach-Object { $_.Line } }
-          exit 0
-      - name: find-etdrv
-        if: always()
-        shell: pwsh
-        timeout-minutes: 3
-        run: |
+          $msilog = 'C:\et6b10_msi.log'
           $out = Join-Path $env:RUNNER_TEMP 'found'
           New-Item -ItemType Directory -Force $out | Out-Null
-          $roots = @('C:\et6adm', 'C:\Program Files (x86)', 'C:\Program Files', 'C:\Windows\Temp', "$env:LOCALAPPDATA\Temp", 'C:\Windows\System32\drivers')
-          $hits = @()
-          foreach ($root in $roots) {
-            if (Test-Path $root) { $hits += Get-ChildItem -Path $root -Filter 'etdrv.sys' -Recurse -ErrorAction SilentlyContinue -Force }
+          $t0 = Get-Date
+          "running $exe /s /v`"/qn /l*v $msilog`""
+          $p = Start-Process -FilePath $exe -ArgumentList '/s', "/v`"/qn /l*v $msilog`"" -PassThru -WorkingDirectory $dir
+          $ok = $p.WaitForExit(120000)
+          "installer exited=$ok code=$(if ($ok) { $p.ExitCode } else { 'n/a' })"
+          if (-not $ok) { & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Host }
+          "--- msilog error context:"
+          if (Test-Path $msilog) {
+            Select-String -Path $msilog -Pattern 'Return value 3|aborts|OnAbort|LaunchCondition|error|Error|failed|Failed|Note: 1: 17|Note: 1: 22|MainEngineThread|Product: ' | Select-Object -Last 25 | ForEach-Object { $_.Line }
+            "--- msilog last 12 lines:"; Get-Content $msilog -Tail 12 | ForEach-Object { $_ }
+          } else { "no msilog" }
+          "--- recent MSI/CAB files:"
+          $cand = @()
+          foreach ($root in @('C:\Windows\Installer', "$env:TEMP", 'C:\Windows\Temp', "$env:LOCALAPPDATA\Temp", $env:RUNNER_TEMP)) {
+            if (Test-Path $root) { $cand += Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue -File -Include *.msi,*.cab,*.mst | Where-Object { $_.LastWriteTime -gt $t0.AddMinutes(-3) -and $_.Length -gt 100000 } }
           }
-          if (Test-Path 'C:\Windows\etdrv.sys') { $hits += Get-Item 'C:\Windows\etdrv.sys' }
           $i = 0
+          foreach ($c in ($cand | Sort-Object Length -Descending | Select-Object -First 12)) {
+            $i++
+            "CAND $($c.Length) $($c.FullName) modified=$($c.LastWriteTime)"
+            Copy-Item $c.FullName (Join-Path $out ("cand_{0}_{1}" -f $i, $c.Name)) -Force -ErrorAction SilentlyContinue
+          }
+          "--- etdrv check:"
+          $hits = @()
+          foreach ($root in @('C:\Program Files (x86)', 'C:\Program Files', 'C:\Windows\Temp', "$env:LOCALAPPDATA\Temp", 'C:\Windows\System32\drivers', 'C:\Windows')) {
+            if (Test-Path $root) { $hits += Get-ChildItem -Path $root -Filter 'etdrv.sys' -Recurse -ErrorAction SilentlyContinue -Force -Depth 6 }
+          }
           foreach ($h in ($hits | Sort-Object FullName -Unique)) {
             $hx = (Get-FileHash $h.FullName -Algorithm SHA256).Hash.ToLower()
-            $md5 = (Get-FileHash $h.FullName -Algorithm MD5).Hash.ToLower()
-            "FOUND $($h.FullName) size=$($h.Length) sha256=$hx md5=$md5"
-            $i++; Copy-Item $h.FullName (Join-Path $out "etdrv_$i.sys") -Force
+            "FOUND $($h.FullName) size=$($h.Length) sha256=$hx"
+            Copy-Item $h.FullName (Join-Path $out "etdrv_$($h.Length).sys") -Force
           }
-          if ($i -eq 0) { "NO etdrv.sys FOUND" }
+          if ($hits.Count -eq 0) { "NO etdrv.sys FOUND" }
           exit 0
       - name: upload
         if: always()
