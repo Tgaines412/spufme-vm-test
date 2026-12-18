@@ -79,21 +79,36 @@ public:
         return hDev != INVALID_HANDLE_VALUE;
     }
     void Close() { if (hDev != INVALID_HANDLE_VALUE) { CloseHandle(hDev); hDev = INVALID_HANDLE_VALUE; } }
+    // The driver's MmMapIoSpace path works for one 4 KB page; multi-page requests hang/crash the box
+    // (measured: 4 KB OK + fast, 16 KB hangs). So every IOCTL is page-aligned and <= 4096 bytes.
     bool ReadPhys(ULONGLONG phys, void* out, ULONG size) {
-        if (size == 0 || phys >= 0x100000000ULL || phys + size > 0x100000000ULL) return false;
-        MyioPhysHdr hdr{ (uint32_t)phys, 1u, size };
-        DWORD ret = 0;
-        return DeviceIoControl(hDev, IOCTL_MYIO_READ, &hdr, sizeof(hdr), out, size, &ret, nullptr) != 0;
+        uint8_t* dst = (uint8_t*)out;
+        while (size > 0) {
+            if (phys >= 0x100000000ULL) return false;
+            ULONG chunk = 0x1000 - (ULONG)(phys & 0xFFF);
+            if (chunk > size) chunk = size;
+            MyioPhysHdr hdr{ (uint32_t)phys, 1u, chunk };
+            DWORD ret = 0;
+            if (!DeviceIoControl(hDev, IOCTL_MYIO_READ, &hdr, sizeof(hdr), dst, chunk, &ret, nullptr)) return false;
+            phys += chunk; dst += chunk; size -= chunk;
+        }
+        return true;
     }
     bool WritePhys(ULONGLONG phys, const void* in, ULONG size) {
-        if (size == 0 || phys >= 0x100000000ULL || phys + size > 0x100000000ULL) return false;
-        if (size > 0x100000) return false;
-        std::vector<uint8_t> buf(12 + size);
-        MyioPhysHdr hdr{ (uint32_t)phys, 1u, size };
-        memcpy(buf.data(), &hdr, 12);
-        memcpy(buf.data() + 12, in, size);
-        DWORD ret = 0;
-        return DeviceIoControl(hDev, IOCTL_MYIO_WRITE, buf.data(), (DWORD)buf.size(), nullptr, 0, &ret, nullptr) != 0;
+        const uint8_t* src = (const uint8_t*)in;
+        while (size > 0) {
+            if (phys >= 0x100000000ULL) return false;
+            ULONG chunk = 0x1000 - (ULONG)(phys & 0xFFF);
+            if (chunk > size) chunk = size;
+            std::vector<uint8_t> buf(12 + chunk);
+            MyioPhysHdr hdr{ (uint32_t)phys, 1u, chunk };
+            memcpy(buf.data(), &hdr, 12);
+            memcpy(buf.data() + 12, src, chunk);
+            DWORD ret = 0;
+            if (!DeviceIoControl(hDev, IOCTL_MYIO_WRITE, buf.data(), (DWORD)buf.size(), nullptr, 0, &ret, nullptr)) return false;
+            phys += chunk; src += chunk; size -= chunk;
+        }
+        return true;
     }
     // Paged physical memory range iterator — skips holes
     bool IsRamRange(ULONGLONG phys) {
@@ -183,21 +198,23 @@ static ULONG FindAndPatchSmbiosUefi(MyIo& io, const std::vector<uint8_t>& table)
     if (table.size() < 24) return 0;
     size_t nlen = (std::min<size_t>)(48, table.size());
     std::vector<uint8_t> needle(table.begin(), table.begin() + nlen);
-    const ULONGLONG CHUNK = 0x10000; // 64 KB
+    const ULONG CHUNK = 0x1000; // one page per read
     const ULONGLONG RANGES[2][2] = { { 0x1000ULL, 0x100000ULL }, { 0x100000ULL, 0x80000000ULL } };
     ULONG copies = 0;
-    std::vector<uint8_t> hay(CHUNK);
+    std::vector<uint8_t> page(CHUNK), window;
     for (int r = 0; r < 2; r++) {
         ULONGLONG start = RANGES[r][0], end = RANGES[r][1];
+        size_t tailLen = 0;
         for (ULONGLONG base = start; base < end; base += CHUNK) {
-            if (r == 1 && (base & 0x3FFFFFFULL) == 0) printf("[*] smbios scan progress: 0x%llX\n", base);
+            if (r == 1 && (base & 0x3FFFFFFULL) == 0x100000ULL) printf("[*] smbios scan progress: 0x%llX\n", base);
             ULONG sz = (ULONG)(std::min<ULONGLONG>)(CHUNK, end - base);
-            hay.resize(sz);
-            if (!io.ReadPhys(base, hay.data(), sz)) continue;
-            auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end());
-            while (it != hay.end()) {
-                ULONGLONG cand = base + (ULONGLONG)(it - hay.begin());
-                // verify full table content at candidate
+            if (!io.ReadPhys(base, page.data(), sz)) { tailLen = 0; window.clear(); continue; }
+            window.resize(tailLen + sz);
+            memcpy(window.data() + tailLen, page.data(), sz);
+            ULONGLONG winBase = base - tailLen;
+            auto it = std::search(window.begin(), window.end(), needle.begin(), needle.end());
+            while (it != window.end()) {
+                ULONGLONG cand = winBase + (ULONGLONG)(it - window.begin());
                 std::vector<uint8_t> full(table.size());
                 if (io.ReadPhys(cand, full.data(), (ULONG)full.size()) && memcmp(full.data(), table.data(), table.size()) == 0) {
                     std::vector<uint8_t> patched = full;
@@ -205,11 +222,15 @@ static ULONG FindAndPatchSmbiosUefi(MyIo& io, const std::vector<uint8_t>& table)
                         copies++;
                         printf("[+] SMBIOS copy patched at phys 0x%llX (len=%u)\n", cand, (unsigned)patched.size());
                     }
-                    it = std::search(it + (long)full.size(), hay.end(), needle.begin(), needle.end());
+                    it = std::search(it + (long)full.size(), window.end(), needle.begin(), needle.end());
                 } else {
-                    it = std::search(it + 1, hay.end(), needle.begin(), needle.end());
+                    it = std::search(it + 1, window.end(), needle.begin(), needle.end());
                 }
             }
+            size_t keep = (needle.size() - 1 < window.size()) ? (needle.size() - 1) : window.size();
+            std::vector<uint8_t> nextTail(window.end() - keep, window.end());
+            window.assign(nextTail.begin(), nextTail.end());
+            tailLen = keep;
         }
     }
     return copies;
@@ -241,25 +262,33 @@ static ULONG ScanAndPatchPhysical(MyIo& io, const std::string& needle,
                                   const std::string& repl, ULONGLONG startPhys,
                                   ULONGLONG endPhys, bool padWithSpace) {
     ULONG patched = 0;
-    std::vector<uint8_t> hay;
-    const ULONGLONG CHUNK = 0x10000; // 64 KB per MmMapIoSpace call
+    if (needle.empty() || needle.size() > 0x1000) return 0;
+    const ULONG CHUNK = 0x1000; // one page per 0x80102040 call (multi-page hangs the driver)
+    std::vector<uint8_t> page(CHUNK), window;
+    size_t tailLen = 0; // bytes of the previous page kept at the front of window (straddle handling)
     for (ULONGLONG base = startPhys; base < endPhys; base += CHUNK) {
         if (((base - startPhys) & 0x3FFFFFFULL) == 0) printf("[*] scan progress: 0x%llX\n", base);
         ULONG sz = (ULONG)std::min<ULONGLONG>(CHUNK, endPhys - base);
-        hay.resize(sz);
-        if (!io.ReadPhys(base, hay.data(), sz)) continue;
-        // Naive search
-        auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end());
-        while (it != hay.end()) {
-            ULONGLONG phys = base + (it - hay.begin());
-            // Build replacement buffer of same length (pad with space if shorter)
+        if (!io.ReadPhys(base, page.data(), sz)) { tailLen = 0; window.clear(); continue; }
+        window.resize(tailLen + sz);
+        memcpy(window.data() + tailLen, page.data(), sz);
+        ULONGLONG winBase = base - tailLen;
+        auto it = std::search(window.begin(), window.end(), needle.begin(), needle.end());
+        while (it != window.end()) {
+            ULONGLONG phys = winBase + (ULONGLONG)(it - window.begin());
             std::string r = repl;
             if (r.size() < needle.size() && padWithSpace) r.resize(needle.size(), ' ');
             else if (r.size() > needle.size()) r.resize(needle.size());
             if (r == needle) { patched++; }
             else if (io.WritePhys(phys, r.data(), (ULONG)r.size())) patched++;
-            it = std::search(it + 1, hay.end(), needle.begin(), needle.end());
+            it = std::search(it + 1, window.end(), needle.begin(), needle.end());
         }
+        // keep the last (needle.size()-1) bytes as the next window's head
+        size_t keep = (needle.size() - 1 < window.size()) ? (needle.size() - 1) : window.size();
+        std::vector<uint8_t> nextTail(window.end() - keep, window.end());
+        // move into front of window for next iteration
+        window.assign(nextTail.begin(), nextTail.end());
+        tailLen = keep;
     }
     return patched;
 }
@@ -461,6 +490,17 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     printf("[+] \\\\.\\MyIo opened\n");
+
+    // 0. phys read/write self-test: read page 0x100000, write the same bytes back, verify (page-aligned 4 KB only)
+    {
+        std::vector<uint8_t> page(0x1000, 0), chk(0x1000, 0);
+        bool ok = io.ReadPhys(0x100000, page.data(), 0x1000);
+        bool wok = ok && io.WritePhys(0x100000, page.data(), 0x1000);
+        bool rok = wok && io.ReadPhys(0x100000, chk.data(), 0x1000);
+        bool same = rok && memcmp(page.data(), chk.data(), 0x1000) == 0;
+        printf("[%s] phys self-test: read=%d write=%d reread=%d same=%d (page0x100000 first bytes %02x %02x %02x %02x)\n",
+               same ? "+" : "!", ok, wok, rok, same, page[0], page[1], page[2], page[3]);
+    }
 
     // 1. SMBIOS: legacy BIOS anchor first, then UEFI path (raw table from firmware, locate copies in phys RAM)
     SmbiosLoc loc;
