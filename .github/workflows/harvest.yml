@@ -1,0 +1,162 @@
+name: spufme-harvest
+on:
+  workflow_dispatch:
+jobs:
+  lenovo:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    name: harvest-lenovo
+    steps:
+      - uses: actions/checkout@v4
+      - name: get-lenovo
+        shell: pwsh
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'found'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+          foreach ($ver in @('5.08.03.59','5.07.0025','5.07.0022','5.07.0014','5.06.0024','5.05.0028')) {
+            $u = "https://download.lenovo.com/pccbbs/thinkvantage_en/system_update_$ver.exe"
+            try { Invoke-WebRequest -Uri $u -OutFile "$env:TEMP\tvsu_$ver.exe" -UseBasicParsing -TimeoutSec 120 -Headers @{ 'User-Agent' = $ua }; "GOT $ver $((Get-Item "$env:TEMP\tvsu_$ver.exe").Length)" } catch { "miss $ver" }
+          }
+          $exe = Get-ChildItem $env:TEMP -Filter 'tvsu_*.exe' | Sort-Object Name | Select-Object -First 1
+          if ($exe) {
+            "installing $($exe.Name)"
+            try { $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/DIR=C:\tvsu' -PassThru; $ok = $p.WaitForExit(240000); "installer exited=$ok code=$($p.ExitCode)" } catch { "install err $($_.Exception.Message)" }
+          }
+          "--- search:"
+          foreach ($root in @('C:\tvsu', 'C:\Program Files (x86)', 'C:\Program Files', 'C:\Windows\System32\drivers', 'C:\Windows')) {
+            if (Test-Path $root) { try { Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue -File -Include 'lecrud*.sys','*crud*.sys' | ForEach-Object { $hx = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "FOUND $($_.FullName) size=$($_.Length) sha256=$hx"; Copy-Item $_.FullName (Join-Path $out "$($_.Name)") -Force } } catch {} }
+          }
+          "--- C:\tvsu listing:"; Get-ChildItem C:\tvsu -Recurse -ErrorAction SilentlyContinue -File | Select-Object -First 60 | ForEach-Object { "$($_.Length) $($_.FullName)" }
+          exit 0
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: found-lenovo
+          path: ${{ runner.temp }}/found/
+          if-no-files-found: warn
+  intel:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    name: harvest-intel-ofu
+    steps:
+      - uses: actions/checkout@v4
+      - name: get-ofu
+        shell: pwsh
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'found'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+          $urls = @('https://downloadmirror.intel.com/740652/ofu_v14_1_build29_allos.zip','https://downloadmirror.intel.com/740652/OFU_V14_1_Build29_AllOS.zip')
+          try {
+            $page = Invoke-WebRequest -Uri 'https://www.intel.com/content/www/us/en/download/19032/intel-one-boot-flash-update-intel-ofu-utility-for-intel-server-boards-and-intel-server-systems-based-on-intel-62x-chipset.html' -UseBasicParsing -TimeoutSec 40 -Headers @{ 'User-Agent' = $ua }
+            $m = [regex]::Matches($page.Content, 'https?://downloadmirror\.intel\.com/[^"\''<> ]+\.zip')
+            $m | ForEach-Object { $_.Value } | Select-Object -Unique | ForEach-Object { "PAGE $($_)" }
+            $urls += ($m | ForEach-Object { $_.Value } | Select-Object -Unique)
+          } catch { "intel page err $($_.Exception.Message)" }
+          $i = 0
+          foreach ($u in ($urls | Select-Object -Unique)) {
+            $i++; $f = Join-Path $env:TEMP "ofu_$i.zip"
+            try { Invoke-WebRequest -Uri $u -OutFile $f -UseBasicParsing -TimeoutSec 180 -Headers @{ 'User-Agent' = $ua }; "GOT $u $((Get-Item $f).Length)" } catch { "miss $u : $($_.Exception.Message)" }
+          }
+          foreach ($f in (Get-ChildItem $env:TEMP -Filter 'ofu_*.zip')) {
+            $d = "$($f.FullName)_x"; try { Expand-Archive -Force -Path $f.FullName -DestinationPath $d -ErrorAction Stop; "extracted $($f.Name)" } catch { "expand err $($_.Exception.Message)" }
+          }
+          "--- search flashud:"
+          Get-ChildItem $env:TEMP -Recurse -ErrorAction SilentlyContinue -File -Filter 'flashud*.sys' | ForEach-Object { $hx = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "FOUND $($_.FullName) size=$($_.Length) sha256=$hx"; Copy-Item $_.FullName (Join-Path $out $_.Name) -Force }
+          Get-ChildItem $env:TEMP -Recurse -ErrorAction SilentlyContinue -File -Filter '*.sys' | Select-Object -First 30 | ForEach-Object { "sys: $($_.Length) $($_.FullName)" }
+          exit 0
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: found-intel
+          path: ${{ runner.temp }}/found/
+          if-no-files-found: warn
+  asus:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    name: harvest-asus-nbprobe
+    steps:
+      - uses: actions/checkout@v4
+      - name: get-asus
+        shell: pwsh
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'found'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+          foreach ($u in @('https://dlcdnets.asus.com/pub/ASUS/nb/Utils/NBProbe.zip','https://dlsvr04.asus.com/pub/ASUS/nb/Utils/NBProbe.zip','https://dlcdnet.asus.com/pub/ASUS/nb/Utils/Probe_XP_050801.zip','https://dlsvr04.asus.com/pub/ASUS/nb/Utils/Probe_XP_050801.zip','https://dlcdnets.asus.com/pub/ASUS/nb/Utils/Probe_XP_050801.zip','https://dlcdnets.asus.com/pub/ASUS/nb/Utils/NB_Probe.zip')) {
+            $f = Join-Path $env:TEMP ("asus_" + [IO.Path]::GetFileName($u))
+            try { Invoke-WebRequest -Uri $u -OutFile $f -UseBasicParsing -TimeoutSec 90 -Headers @{ 'User-Agent' = $ua }; "GOT $u $((Get-Item $f).Length)"; Expand-Archive -Force -Path $f -DestinationPath "$f_x" -ErrorAction SilentlyContinue } catch { "miss $u" }
+          }
+          try {
+            $page = Invoke-WebRequest -Uri 'https://www.softpedia.com/get/System/System-Info/ASUS-NB-Probe.shtml' -UseBasicParsing -TimeoutSec 40 -Headers @{ 'User-Agent' = $ua }
+            "softpedia page $($page.StatusCode) len=$($page.Content.Length)"
+            [regex]::Matches($page.Content, 'https?://[^"\''<> ]*(download|\.zip)[^"\''<> ]*') | ForEach-Object { $_.Value } | Select-Object -Unique -First 12 | ForEach-Object { "LINK $_" }
+          } catch { "softpedia err $($_.Exception.Message)" }
+          "--- search ghaio:"
+          Get-ChildItem $env:TEMP -Recurse -ErrorAction SilentlyContinue -File | Where-Object { $_.Name -match 'ghaio.*\.sys' } | ForEach-Object { $hx = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "FOUND $($_.FullName) size=$($_.Length) sha256=$hx"; Copy-Item $_.FullName (Join-Path $out $_.Name) -Force }
+          Get-ChildItem $env:TEMP -Recurse -ErrorAction SilentlyContinue -File | Where-Object { $_.Name -match 'ghaio' } | Select-Object -First 20 | ForEach-Object { "hit: $($_.Length) $($_.FullName)" }
+          exit 0
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: found-asus
+          path: ${{ runner.temp }}/found/
+          if-no-files-found: warn
+  gigabyte:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    name: harvest-gigabyte-et6
+    steps:
+      - uses: actions/checkout@v4
+      - name: get-et6
+        shell: pwsh
+        timeout-minutes: 16
+        continue-on-error: true
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'found'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+          $sfx = Join-Path $env:TEMP 'et6_sfx.exe'
+          try {
+            Invoke-WebRequest -Uri 'https://web.archive.org/web/20110927184129id_/http://download.gigabyte.asia/FileList/Utility/motherboard_utility_gbttools_gbt_et6.exe' -OutFile $sfx -UseBasicParsing -TimeoutSec 240 -Headers @{ 'User-Agent' = $ua }
+            "GOT et6 sfx $((Get-Item $sfx).Length)"
+          } catch { "sfx dl err $($_.Exception.Message)" }
+          if (Test-Path $sfx) {
+            $d = Join-Path $env:TEMP 'et6x'
+            $p = Start-Process -FilePath $sfx -ArgumentList "-o$d","-y" -PassThru
+            $ok = $p.WaitForExit(60000); "sfx -o extract exited=$ok"
+            if (-not $ok) { try { $p.Kill() } catch {} }
+            if (Test-Path $d) { Get-ChildItem $d -Recurse -ErrorAction SilentlyContinue -File | Select-Object -First 30 | ForEach-Object { "x: $($_.Length) $($_.FullName)" } }
+          }
+          # also run the 2011 ET6 installer payload silently (extracted in repo under spoofer/et6)
+          $dir = (Resolve-Path .\spoofer\et6).Path
+          $exe = Join-Path $dir 'setup.exe'; $iss = Join-Path $dir 'setup.iss'; $log = 'C:\et6inst.log'
+          try {
+            $p2 = Start-Process -FilePath $exe -ArgumentList '/s', "/f1$iss", "/f2$log", '/v"/qn"' -PassThru -WorkingDirectory $dir
+            $ok2 = $p2.WaitForExit(150000); "et6 setup exited=$ok2 code=$(if ($ok2) { $p2.ExitCode } else { 'n/a' })"
+            if (-not $ok2) { & taskkill.exe /F /T /PID $p2.Id 2>&1 | Out-Host }
+          } catch { "et6 run err $($_.Exception.Message)" }
+          if (Test-Path $log) { "--- inst log tail:"; Get-Content $log -Tail 15 }
+          "--- search drivers:"
+          $names = @('etdrv.sys','GVTDrv64.sys','GVTDrv*.sys','etdrv*.sys')
+          foreach ($root in @('C:\Windows\System32\drivers', 'C:\Windows', 'C:\Program Files (x86)', 'C:\Program Files')) {
+            if (Test-Path $root) { try { Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue -File -Include $names | ForEach-Object { $hx = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "FOUND $($_.FullName) size=$($_.Length) sha256=$hx"; Copy-Item $_.FullName (Join-Path $out $_.Name) -Force } } catch {} }
+          }
+          exit 0
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: found-gigabyte
+          path: ${{ runner.temp }}/found/
+          if-no-files-found: warn
