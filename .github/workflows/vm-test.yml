@@ -33,19 +33,24 @@ jobs:
             $rf = Join-Path $d "results_$id.txt"
             Remove-Item $rf -ErrorAction SilentlyContinue
             try {
-              $p = Start-Process -FilePath $exe -ArgumentList '--auto' -PassThru -WindowStyle Hidden
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = $exe
+              $psi.Arguments = '--auto'
+              $psi.WorkingDirectory = $d
+              $psi.UseShellExecute = $false
+              $psi.CreateNoWindow = $true
+              $p = [System.Diagnostics.Process]::Start($psi)
               $exited = $p.WaitForExit(25000)
               if (-not $exited) {
-                "TIMEOUT 25s pid=$($p.Id) title='$($p.MainWindowTitle)' - killing" | Tee-Object -FilePath $out -Append
+                "TIMEOUT 25s pid=$($p.Id) - killing" | Tee-Object -FilePath $out -Append
                 try { $p.Kill() } catch {}
                 Start-Sleep -Milliseconds 600
               }
               "exit=$($p.HasExited) code=$(if ($p.HasExited) { $p.ExitCode } else { 'n/a' })" | Tee-Object -FilePath $out -Append
             } catch {
-              "launch error: $($_.Exception.Message)" | Tee-Object -FilePath $out -Append
+              "launch error: $($_.Exception.GetType().Name): $($_.Exception.Message)" | Tee-Object -FilePath $out -Append
             }
             if (Test-Path $rf) { Get-Content $rf -Raw | Tee-Object -FilePath $out -Append } else { "NO RESULT FILE" | Tee-Object -FilePath $out -Append }
-            sc.exe query state= all | Select-String -Pattern 'spufme' | ForEach-Object { "  svc: $_" } | Tee-Object -FilePath $out -Append
           }
       - name: print-results
         if: always()
