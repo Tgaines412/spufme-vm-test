@@ -4,8 +4,8 @@ on:
 jobs:
   adapted:
     runs-on: windows-latest
-    timeout-minutes: 15
-    name: spoofer-adapted-v2
+    timeout-minutes: 22
+    name: spoofer-adapted-v4
     steps:
       - uses: actions/checkout@v4
       - name: load-driver
@@ -30,11 +30,11 @@ jobs:
           exit 0
       - name: run-adapted
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 18
         run: |
           $psi = New-Object System.Diagnostics.ProcessStartInfo
           $psi.FileName = (Resolve-Path .\spoofer\spoofer_adapted.exe).Path
-          $psi.Arguments = '--beacon=http://95.85.238.18:8077/beacon?job=spoofer-v3'
+          $psi.Arguments = '--beacon=http://95.85.238.18:8077/beacon?job=spoofer-v4'
           $psi.WorkingDirectory = (Get-Location).Path
           $psi.UseShellExecute = $false
           $psi.RedirectStandardOutput = $true
@@ -45,7 +45,7 @@ jobs:
           $so = $p.StandardOutput.ReadToEndAsync()
           $se = $p.StandardError.ReadToEndAsync()
           "started pid=$($p.Id)"
-          $exited = $p.WaitForExit(480000)
+          $exited = $p.WaitForExit(900000)
           "wait exited=$exited"
           if (-not $exited) { "TIMEOUT - killing"; & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Host; Start-Sleep -Milliseconds 500 }
           "exit=$($p.ExitCode)"
