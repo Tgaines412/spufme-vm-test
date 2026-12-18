@@ -1,0 +1,54 @@
+name: spufme-vm-test
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: env-info
+        shell: pwsh
+        run: |
+          systeminfo | Select-String -Pattern 'OS Name','OS Version'
+          whoami
+          whoami /groups | Select-String -Pattern 'S-1-16-12288','S-1-16-8192','High Mandatory','System Mandatory'
+          "HypervisorPresent=" + (Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+      - name: disable-defender-realtime
+        shell: pwsh
+        continue-on-error: true
+        run: Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+      - name: unpack
+        shell: pwsh
+        run: Expand-Archive -Force -Path tests.zip -DestinationPath tests
+      - name: run-spufme-suite
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'spufme_results.txt'
+          "==== SPUFME VM TEST ====" | Out-File $out -Encoding utf8
+          Get-ChildItem tests -Directory | Sort-Object Name | ForEach-Object {
+            $id = $_.Name; $d = $_.FullName
+            "" | Out-File $out -Append -Encoding utf8
+            "---------- $id ----------" | Out-File $out -Append -Encoding utf8
+            Push-Location $d
+            $exe = Join-Path $d "SPUFME_$id.exe"
+            try {
+              $p = Start-Process -FilePath $exe -ArgumentList '--auto' -PassThru -Wait -WindowStyle Hidden
+              "exit=$($p.ExitCode)" | Out-File $out -Append -Encoding utf8
+            } catch {
+              "launch error: $($_.Exception.Message)" | Out-File $out -Append -Encoding utf8
+            }
+            $rf = Join-Path $d "results_$id.txt"
+            if (Test-Path $rf) { Get-Content $rf -Raw | Out-File $out -Append -Encoding utf8 } else { "NO RESULT FILE" | Out-File $out -Append -Encoding utf8 }
+            Pop-Location
+          }
+      - name: print-results
+        if: always()
+        shell: pwsh
+        run: Get-Content (Join-Path $env:RUNNER_TEMP 'spufme_results.txt') -Raw
+      - name: upload-results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spufme-results
+          path: ${{ runner.temp }}/spufme_results.txt
