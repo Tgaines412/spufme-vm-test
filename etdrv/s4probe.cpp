@@ -276,6 +276,20 @@ static std::string SpoofSameLen(const std::string& in) {
     return s;
 }
 
+static std::vector<uint8_t> g_smbOrig, g_smbPatched;
+
+// search for needle in buffer; returns all offsets
+static std::vector<size_t> FindAll(const std::vector<uint8_t>& hay, const std::string& needle) {
+    std::vector<size_t> hits;
+    if (needle.empty() || hay.size() < needle.size()) return hits;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end());
+    while (it != hay.end()) {
+        hits.push_back((size_t)(it - hay.begin()));
+        it = std::search(it + 1, hay.end(), needle.begin(), needle.end());
+    }
+    return hits;
+}
+
 static void StepSmbios(HANDLE dev, uint64_t kbase) {
     Log("--- SMBIOS ---");
     uint64_t phys = 0; uint32_t len = 0, ver = 0;
@@ -388,7 +402,90 @@ static void StepSmbios(HANDLE dev, uint64_t kbase) {
             RegCloseKey(hk);
         } else Log("SMBIOS REG: mssmbios\\Data key not openable");
     }
+    g_smbOrig = orig; g_smbPatched = patched;
     UnmapPhys(dev, va);
+}
+
+// WMI path: mssmbios.sys holds the raw SMBIOS data in global SMBiosData objects
+// (.data 0x8480 SMBiosData, 0x84c0 SMbiosLightData, 0x8440 BiosData, 0x8500 AcpiData, 0x8540 RegistersData;
+//  each: u32 size @+0x2c, u8* buffer @+0x38). Patch any buffer holding a copy of the table + registry value.
+static void StepSmbiosWmi(HANDLE dev, const std::vector<ModInfo>& mods) {
+    Log("--- SMBIOS WMI (mssmbios.sys) ---");
+    if (g_smbOrig.empty() || g_smbPatched.empty()) { Log("SMBIOSWMI: no patched table available"); return; }
+    const size_t len = g_smbOrig.size();
+    uint64_t mss = 0;
+    for (auto& m : mods) { std::string nm = W2U(m.name); for (auto& c : nm) c = (char)tolower((unsigned char)c); if (nm == "mssmbios.sys") { mss = m.base; break; } }
+    if (!IsKernelVa(mss)) { Log("SMBIOSWMI: mssmbios.sys not in module list"); }
+    else {
+        Log("SMBIOSWMI: mssmbios.sys base=0x%llX", (unsigned long long)mss);
+        struct SmbObj { uint32_t off; const char* name; };
+        static const SmbObj kObjs[] = { {0x8480,"SMBiosData"}, {0x84c0,"SMbiosLightData"}, {0x8440,"BiosData"}, {0x8500,"AcpiData"}, {0x8540,"RegistersData"} };
+        for (const auto& o : kObjs) {
+            uint8_t ob[0x40];
+            if (!KRead(dev, mss + o.off, ob, sizeof(ob))) { Log("SMBIOSWMI %s: read object failed", o.name); continue; }
+            uint32_t osz = *(uint32_t*)(ob + 0x2c);
+            uint64_t buf = *(uint64_t*)(ob + 0x38);
+            uint32_t rd = osz > 0x4000 ? 0x4000 : osz;
+            if (!IsKernelVa(buf) || rd == 0) { Log("SMBIOSWMI %s obj=0x%llX size=%u buf=0x%llX (empty)", o.name, (unsigned long long)(mss + o.off), osz, (unsigned long long)buf); continue; }
+            std::vector<uint8_t> vb(rd, 0);
+            if (!KRead(dev, buf, vb.data(), rd)) { Log("SMBIOSWMI %s: KRead buf 0x%llX failed", o.name, (unsigned long long)buf); continue; }
+            Log("SMBIOSWMI %s obj=0x%llX size=%u buf=0x%llX head=[%s]", o.name, (unsigned long long)(mss + o.off), osz, (unsigned long long)buf, Hex(vb.data(), 24 < rd ? 24 : rd).c_str());
+            // search for full table copy
+            size_t hit = (size_t)-1;
+            if (rd >= len) {
+                auto it = std::search(vb.begin(), vb.end(), g_smbOrig.begin(), g_smbOrig.end());
+                if (it != vb.end()) hit = (size_t)(it - vb.begin());
+            }
+            if (hit != (size_t)-1) {
+                bool w = KWrite(dev, buf + hit, g_smbPatched.data(), (uint32_t)len);
+                std::vector<uint8_t> rb(len, 0); KRead(dev, buf + hit, rb.data(), (uint32_t)len);
+                Log("SMBIOSWMI %s PATCH buf+0x%llX len=%u write=%d verify_kread=%d", o.name, (unsigned long long)hit, (unsigned)len, w ? 1 : 0, memcmp(rb.data(), g_smbPatched.data(), len) == 0 ? 1 : 0);
+            } else {
+                // look for partial signatures: first 16 bytes of the table header
+                auto uh = FindAll(vb, std::string((const char*)g_smbOrig.data(), 16));
+                Log("SMBIOSWMI %s: full table not found in %u bytes (table-header hits=%u)", o.name, rd, (unsigned)uh.size());
+                for (size_t hh : uh) LogF("SMBIOSWMI[%s header +0x%llX] %s", o.name, (unsigned long long)hh, Hex(&vb[hh], 0x60 < rd - hh ? 0x60 : rd - hh).c_str());
+                LogF("SMBIOSWMI[%s dump 0x100] %s", o.name, Hex(vb.data(), rd < 0x100 ? rd : 0x100).c_str());
+            }
+        }
+    }
+    // registry SMBiosData: diff vs RSMB orig, then patch table region keeping header
+    {
+        HKEY hk;
+        const wchar_t* path = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ | KEY_WRITE, &hk) == ERROR_SUCCESS) {
+            DWORD sz = 0, type = 0;
+            if (RegQueryValueExW(hk, L"SMBiosData", nullptr, &type, nullptr, &sz) == ERROR_SUCCESS && sz >= 8 + len) {
+                std::vector<uint8_t> regv(sz);
+                if (RegQueryValueExW(hk, L"SMBiosData", nullptr, &type, regv.data(), &sz) == ERROR_SUCCESS) {
+                    int firstDiff = -1;
+                    for (size_t k = 0; k < len && 8 + k < sz; k++) if (regv[8 + k] != g_smbOrig[k]) { firstDiff = (int)k; break; }
+                    Log("SMBIOSWMI REG: value size=%lu table_region_matches_orig=%d firstDiff=%d", (unsigned long)sz, firstDiff < 0 ? 1 : 0, firstDiff);
+                    if (firstDiff >= 0) LogF("SMBIOSWMI REG diff: reg=0x%02X orig=0x%02X at table+0x%X", regv[8 + firstDiff], g_smbOrig[firstDiff], firstDiff);
+                    std::vector<uint8_t> nv = regv;
+                    memcpy(&nv[8], g_smbPatched.data(), len);
+                    LONG w = RegSetValueExW(hk, L"SMBiosData", 0, REG_BINARY, nv.data(), (DWORD)nv.size());
+                    std::vector<uint8_t> rb(nv.size()); DWORD rsz = (DWORD)rb.size();
+                    LONG rr = RegQueryValueExW(hk, L"SMBiosData", nullptr, &type, rb.data(), &rsz);
+                    Log("SMBIOSWMI REG PATCH: write=%ld readback_match=%d", w, (rr == ERROR_SUCCESS && rsz == nv.size() && memcmp(rb.data(), nv.data(), nv.size()) == 0) ? 1 : 0);
+                }
+            } else Log("SMBIOSWMI REG: SMBiosData missing/short sz=%lu", (unsigned long)sz);
+            RegCloseKey(hk);
+        }
+    }
+    // Control\SystemInformation values (mssmbios cached strings)
+    {
+        HKEY hk;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SystemInformation", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+            wchar_t name[128]; DWORD idx = 0, nlen;
+            while (nlen = 128, RegEnumValueW(hk, idx++, name, &nlen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                wchar_t val[512]; DWORD vsz = sizeof(val), vt = 0;
+                if (RegQueryValueExW(hk, name, nullptr, &vt, (LPBYTE)val, &vsz) == ERROR_SUCCESS && (vt == REG_SZ || vt == REG_EXPAND_SZ))
+                    LogF("SYSINFO %-28ls = %ls", name, val);
+            }
+            RegCloseKey(hk);
+        }
+    }
 }
 
 // ---------------- disk ----------------
@@ -432,18 +529,6 @@ static std::string DiskSerialProp(HANDLE h) {
     auto* d = (STORAGE_DEVICE_DESCRIPTOR*)buf;
     if (d->SerialNumberOffset == 0 || d->SerialNumberOffset >= ret) return "";
     return std::string((char*)buf + d->SerialNumberOffset);
-}
-
-// search for needle in buffer; returns all offsets
-static std::vector<size_t> FindAll(const std::vector<uint8_t>& hay, const std::string& needle) {
-    std::vector<size_t> hits;
-    if (needle.empty() || hay.size() < needle.size()) return hits;
-    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end());
-    while (it != hay.end()) {
-        hits.push_back((size_t)(it - hay.begin()));
-        it = std::search(it + 1, hay.end(), needle.begin(), needle.end());
-    }
-    return hits;
 }
 
 static void DumpDeviceCtx(HANDLE dev, uint64_t devObjVa, int depth) {
@@ -633,6 +718,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     StepSmbios(dev, kbase);
+    StepSmbiosWmi(dev, mods);
     StepDisk(dev);
 
     Log("== s4probe done ==");
