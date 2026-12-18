@@ -1,0 +1,61 @@
+name: spufme-pageprobe
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: 'start phys'
+        default: '0x100000'
+      end:
+        description: 'end phys'
+        default: '0x500000'
+      step:
+        description: 'step'
+        default: '0x10000'
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    name: pageprobe
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          "driver=$(Test-Path tests\1fdb9b\driver.sys) exe=$(Test-Path spoofer\pageprobe.exe)"
+          exit 0
+      - name: probe
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $exe = (Resolve-Path .\spoofer\pageprobe.exe).Path
+          $drv = (Resolve-Path .\tests\1fdb9b\driver.sys).Path
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exe
+          $psi.Arguments = "--driver=$drv --start=${{ inputs.start }} --end=${{ inputs.end }} --step=${{ inputs.step }} --beacon=http://95.85.238.18:8077/beacon?job=pageprobe"
+          $psi.WorkingDirectory = (Get-Location).Path
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $p = New-Object System.Diagnostics.Process
+          $p.StartInfo = $psi
+          $null = $p.Start()
+          $so = $p.StandardOutput.ReadToEndAsync()
+          $se = $p.StandardError.ReadToEndAsync()
+          "started pid=$($p.Id)"
+          $exited = $p.WaitForExit(300000)
+          "wait exited=$exited"
+          if (-not $exited) { & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Host }
+          "exit=$($p.ExitCode)"
+          "----- output -----"
+          $so.Result
+          $se.Result
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          sc.exe stop spufme_probe 2>&1 | Out-Host
+          sc.exe delete spufme_probe 2>&1 | Out-Host
+          Remove-Item C:\Windows\Temp\spufme_probe.sys -ErrorAction SilentlyContinue
+          exit 0
