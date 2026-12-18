@@ -406,9 +406,28 @@ static void StepSmbios(HANDLE dev, uint64_t kbase) {
     UnmapPhys(dev, va);
 }
 
+// Patch an SMBIOS table copy in place: Type 1 UUID + serial(0x07) + sku(0x19), Type 2 serial(0x07), Type 4 serial(0x20).
+static bool PatchSmbiosTableCopy(std::vector<uint8_t>& t) {
+    SmbInfo s = WalkSmbios(t);
+    if (s.type1 < 0) return false;
+    uint8_t newUuid[16] = { 0x44,0x33,0x22,0x11, 0x66,0x55, 0x88,0x77, 0x99,0xaa, 0xbb,0xcc,0xdd,0xee,0xff,0x01 };
+    memcpy(&t[s.type1 + 0x08], newUuid, 16);
+    auto ps = [&](int off, uint8_t idxField) {
+        if (off < 0) return;
+        uint8_t idx = t[off + idxField];
+        if (!idx) return;
+        size_t l = 0, o = SmbStrOff(t, off + t[off + 1], idx, l);
+        if (o == (size_t)-1) return;
+        std::string cur((const char*)t.data() + o, l), rep = SpoofSameLen(cur);
+        if (!rep.empty()) memcpy(&t[o], rep.data(), l);
+    };
+    ps(s.type1, 0x07); ps(s.type1, 0x19); ps(s.type2, 0x07); ps(s.type4, 0x20);
+    return true;
+}
+
 // WMI path: mssmbios.sys holds the raw SMBIOS data in global SMBiosData objects
 // (.data 0x8480 SMBiosData, 0x84c0 SMbiosLightData, 0x8440 BiosData, 0x8500 AcpiData, 0x8540 RegistersData;
-//  each: u32 size @+0x2c, u8* buffer @+0x38). Patch any buffer holding a copy of the table + registry value.
+//  each: u32 size @+0x2c, u8* buffer @+0x38). Patch the SMBIOS table inside those buffers + registry value.
 static void StepSmbiosWmi(HANDLE dev, const std::vector<ModInfo>& mods) {
     Log("--- SMBIOS WMI (mssmbios.sys) ---");
     if (g_smbOrig.empty() || g_smbPatched.empty()) { Log("SMBIOSWMI: no patched table available"); return; }
@@ -430,22 +449,25 @@ static void StepSmbiosWmi(HANDLE dev, const std::vector<ModInfo>& mods) {
             std::vector<uint8_t> vb(rd, 0);
             if (!KRead(dev, buf, vb.data(), rd)) { Log("SMBIOSWMI %s: KRead buf 0x%llX failed", o.name, (unsigned long long)buf); continue; }
             Log("SMBIOSWMI %s obj=0x%llX size=%u buf=0x%llX head=[%s]", o.name, (unsigned long long)(mss + o.off), osz, (unsigned long long)buf, Hex(vb.data(), 24 < rd ? 24 : rd).c_str());
-            // search for full table copy
-            size_t hit = (size_t)-1;
-            if (rd >= len) {
-                auto it = std::search(vb.begin(), vb.end(), g_smbOrig.begin(), g_smbOrig.end());
-                if (it != vb.end()) hit = (size_t)(it - vb.begin());
+            // The SMBiosData / SMbiosLightData buffers hold RawSMBIOSData: 8-byte header (length at +4) + table.
+            // (Their table can differ from the firmware table - e.g. zeroed UUID - so parse + patch them directly.)
+            size_t tOff = (size_t)-1, tLen = 0;
+            if (rd > 0x30) {
+                uint32_t hdrLen = *(uint32_t*)(vb.data() + 4);
+                if (hdrLen >= 0x30 && hdrLen + 8 <= rd) { tOff = 8; tLen = hdrLen; }
+                else if (WalkSmbios(vb).type1 >= 0) { tOff = 0; tLen = rd; }
             }
-            if (hit != (size_t)-1) {
-                bool w = KWrite(dev, buf + hit, g_smbPatched.data(), (uint32_t)len);
-                std::vector<uint8_t> rb(len, 0); KRead(dev, buf + hit, rb.data(), (uint32_t)len);
-                Log("SMBIOSWMI %s PATCH buf+0x%llX len=%u write=%d verify_kread=%d", o.name, (unsigned long long)hit, (unsigned)len, w ? 1 : 0, memcmp(rb.data(), g_smbPatched.data(), len) == 0 ? 1 : 0);
+            if (tOff != (size_t)-1 && std::string(o.name) != "BiosData" && std::string(o.name) != "AcpiData" && std::string(o.name) != "RegistersData") {
+                std::vector<uint8_t> tb(vb.begin() + tOff, vb.begin() + tOff + tLen);
+                if (PatchSmbiosTableCopy(tb)) {
+                    bool w = KWrite(dev, buf + tOff, tb.data(), (uint32_t)tLen);
+                    std::vector<uint8_t> rb(tLen, 0); KRead(dev, buf + tOff, rb.data(), (uint32_t)tLen);
+                    Log("SMBIOSWMI %s PATCH buf+0x%X len=%u write=%d verify_kread=%d", o.name, (unsigned)tOff, (unsigned)tLen, w ? 1 : 0, memcmp(rb.data(), tb.data(), tLen) == 0 ? 1 : 0);
+                } else {
+                    Log("SMBIOSWMI %s: table header found at +0x%X len=%u but parse failed (no type 1)", o.name, (unsigned)tOff, (unsigned)tLen);
+                }
             } else {
-                // look for partial signatures: first 16 bytes of the table header
-                auto uh = FindAll(vb, std::string((const char*)g_smbOrig.data(), 16));
-                Log("SMBIOSWMI %s: full table not found in %u bytes (table-header hits=%u)", o.name, rd, (unsigned)uh.size());
-                for (size_t hh : uh) LogF("SMBIOSWMI[%s header +0x%llX] %s", o.name, (unsigned long long)hh, Hex(&vb[hh], 0x60 < rd - hh ? 0x60 : rd - hh).c_str());
-                LogF("SMBIOSWMI[%s dump 0x100] %s", o.name, Hex(vb.data(), rd < 0x100 ? rd : 0x100).c_str());
+                Log("SMBIOSWMI %s: no SMBIOS table signature in buffer (not a raw table object)", o.name);
             }
         }
     }
