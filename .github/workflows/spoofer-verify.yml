@@ -78,10 +78,9 @@ jobs:
             $exp = ''
             if ($k) { $exp = $k.NetAddr }
             "ADAPTER $($a.Name) desc='$($a.InterfaceDescription)' guid=$g regkey=$($k.Key) reg_NetworkAddress='$exp' current=$($a.MacAddress) permanent=$($a.PermanentAddress)"
-            if ($a.Name -eq $defIf) { "SKIP-RESTART $($a.Name) (default-route uplink)"; continue }
-            try { Restart-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop; "RESTARTED $($a.Name)" } catch { "RESTART-ERR $($a.Name): $($_.Exception.Message)" }
+            "NO-RESTART-HERE $($a.Name) (controlled restart + restore is done by the etdrv-mactest workflow)"
           }
-          Start-Sleep -Seconds 5
+          Start-Sleep -Seconds 2
           "---- AFTER RESTART ----"
           foreach ($a in Get-NetAdapter -ErrorAction SilentlyContinue) {
             $g = ("{0}" -f ($a.InterfaceGuid + '').Trim('{','}')).ToLower()

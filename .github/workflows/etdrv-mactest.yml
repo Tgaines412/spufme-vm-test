@@ -1,0 +1,41 @@
+name: spufme-etdrv-mactest
+on:
+  push:
+    paths:
+      - 'etdrv/mactest*'
+      - '.github/workflows/etdrv-mactest.yml'
+  workflow_dispatch:
+jobs:
+  mactest:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    name: mac-live-oid-restart-restore
+    steps:
+      - uses: actions/checkout@v4
+      - name: stage
+        shell: pwsh
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          Copy-Item etdrv\mactest.exe "$wt\mactest.exe" -Force
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) build=$($os.BuildNumber) whoami=$(whoami)"
+          "mactest_bytes=$((Get-Item "$wt\mactest.exe").Length)"
+          exit 0
+      - name: mactest
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          & "$wt\mactest.exe" "--beacon=http://95.85.238.18:8077/beacon?job=mac" "--out=$wt\mactest.txt" 2>&1 | Out-Host
+          "mactest_exit=$LASTEXITCODE"
+          exit 0
+      - name: show
+        if: always()
+        shell: pwsh
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          "---- mactest.txt ----"
+          if (Test-Path "$wt\mactest.txt") { Get-Content "$wt\mactest.txt" -Raw } else { "no mactest.txt" }
+          "---- Get-NetAdapter now ----"
+          Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object Name, InterfaceDescription, MacAddress, Status | Format-Table -AutoSize | Out-String | Write-Host
+          exit 0
