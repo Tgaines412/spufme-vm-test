@@ -37,6 +37,17 @@ jobs:
         timeout-minutes: 2
         run: |
           "==== INDEPENDENT READS AFTER ===="
+          "---- restart WMI provider host so SMBIOS is re-read post-patch ----"
+          Get-Process wmiprvse -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          try {
+            $raw = Get-CimInstance -Namespace root/wmi -ClassName MSSmBios_RawSMBiosTables -ErrorAction Stop | Select-Object -First 1
+            $b = [byte[]]$raw.SMBiosData
+            $hex = ($b[0..23] | ForEach-Object { $_.ToString('X2') }) -join ' '
+            $hasSpoof = $false; $spoofAt = -1
+            for ($i = 0; $i -lt ($b.Length - 4); $i++) { if ($b[$i] -eq 0x44 -and $b[$i+1] -eq 0x33 -and $b[$i+2] -eq 0x22 -and $b[$i+3] -eq 0x11) { $hasSpoof = $true; $spoofAt = $i; break } }
+            "WMI raw MSSmBios_RawSMBiosTables size=$($b.Length) head=[$hex] contains_spoof_uuid=$hasSpoof at=$spoofAt"
+          } catch { "WMI raw class err: $($_.Exception.Message)" }
           "WMI Win32_ComputerSystemProduct:"
           (Get-CimInstance Win32_ComputerSystemProduct | Select-Object UUID, IdentifyingNumber, Vendor, Name | Format-List | Out-String).Trim()
           "WMI Win32_BIOS:"
