@@ -4,7 +4,7 @@ on:
 jobs:
   extract:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 16
     name: et6-extract
     steps:
       - uses: actions/checkout@v4
@@ -12,28 +12,28 @@ jobs:
         shell: pwsh
         timeout-minutes: 8
         run: |
-          $dir = (Resolve-Path .\spoofer\et6).Path
-          $log = Join-Path $env:RUNNER_TEMP 'et6_install.log'
-          $iss = Join-Path $dir 'setup.iss'
-          "running $dir\setup.exe /s /f1$iss"
-          $p = Start-Process -FilePath (Join-Path $dir 'setup.exe') -ArgumentList '/s', "/f1$iss", "/f2$log" -PassThru -WorkingDirectory $dir
-          $ok = $p.WaitForExit(180000)
+          $dir = (Resolve-Path .\spoofer\et6b10).Path
+          $exe = Join-Path $dir 'setup.exe'
+          $msilog = 'C:\et6b10_msi.log'
+          "running $exe /s /v`"/qn /l*v $msilog`""
+          $p = Start-Process -FilePath $exe -ArgumentList '/s', "/v`"/qn /l*v $msilog`"" -PassThru -WorkingDirectory $dir
+          $ok = $p.WaitForExit(240000)
           "installer exited=$ok code=$(if ($ok) { $p.ExitCode } else { 'n/a' })"
-          if (-not $ok) { & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Host }
-          if (Test-Path $log) { "--- install log tail ---"; Get-Content $log -Tail 25 | Out-Host }
-          "--- installed dirs ---"
-          Get-ChildItem 'C:\Program Files (x86)' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'GIGA|ET6|Easy' } | ForEach-Object { $_.FullName }
-          Get-ChildItem 'C:\Program Files' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'GIGA|ET6|Easy' } | ForEach-Object { $_.FullName }
+          if (-not $ok) {
+            Get-Process | Where-Object { $_.Name -match 'setup|msiexec|EasyTune|ET6' } | Select-Object Id, Name | Format-Table | Out-String | Out-Host
+            & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Host
+          }
+          if (Test-Path $msilog) { "--- msi log tail ---"; Get-Content $msilog -Tail 25 | Out-Host } else { "no msi log at $msilog" }
           exit 0
       - name: find-etdrv
         if: always()
         shell: pwsh
-        timeout-minutes: 6
+        timeout-minutes: 5
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'found'
           New-Item -ItemType Directory -Force $out | Out-Null
           $hits = @()
-          foreach ($root in @('C:\Program Files (x86)', 'C:\Program Files', 'C:\Windows')) {
+          foreach ($root in @('C:\Program Files (x86)', 'C:\Program Files', 'C:\Windows\Temp', 'C:\Windows\System32\drivers', 'C:\Windows')) {
             try { $hits += Get-ChildItem -Path $root -Filter 'etdrv.sys' -Recurse -ErrorAction SilentlyContinue -Force } catch {}
           }
           $i = 0
@@ -43,9 +43,10 @@ jobs:
             "FOUND $($h.FullName) size=$($h.Length) sha256=$hx md5=$md5"
             $i++; Copy-Item $h.FullName (Join-Path $out "etdrv_$i.sys") -Force
           }
-          if ($hits.Count -eq 0) { "NO etdrv.sys FOUND under Program Files/Windows" }
-          "--- GIGABYTE/EasyTune files:"
-          Get-ChildItem 'C:\Program Files (x86)' -Recurse -ErrorAction SilentlyContinue -Force | Where-Object { $_.FullName -match 'GIGABYTE|EasyTune|ET6' -and -not $_.PSIsContainer } | Select-Object -First 60 -ExpandProperty FullName
+          if ($hits.Count -eq 0) { "NO etdrv.sys FOUND" }
+          "--- installed GIGABYTE dirs:"
+          Get-ChildItem 'C:\Program Files (x86)','C:\Program Files' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'GIGA|EasyTune|ET6' } | ForEach-Object { $_.FullName }
+          Get-ChildItem 'C:\Program Files (x86)\GIGABYTE' -Recurse -ErrorAction SilentlyContinue -File | Select-Object -First 40 -ExpandProperty FullName
           exit 0
       - name: upload
         if: always()
