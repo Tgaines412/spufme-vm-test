@@ -4,7 +4,7 @@ on:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: env-info
@@ -12,8 +12,8 @@ jobs:
         run: |
           systeminfo | Select-String -Pattern 'OS Name','OS Version'
           whoami
-          whoami /groups | Select-String -Pattern 'S-1-16-12288','S-1-16-8192','High Mandatory','System Mandatory'
-          "HypervisorPresent=" + (Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+          whoami /groups | Select-String -Pattern 'S-1-16-'
+          "EnableLUA=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue).EnableLUA
       - name: disable-defender-realtime
         shell: pwsh
         continue-on-error: true
@@ -28,24 +28,29 @@ jobs:
           "==== SPUFME VM TEST ====" | Out-File $out -Encoding utf8
           Get-ChildItem tests -Directory | Sort-Object Name | ForEach-Object {
             $id = $_.Name; $d = $_.FullName
-            "" | Out-File $out -Append -Encoding utf8
-            "---------- $id ----------" | Out-File $out -Append -Encoding utf8
-            Push-Location $d
+            "---------- $id ----------" | Tee-Object -FilePath $out -Append
             $exe = Join-Path $d "SPUFME_$id.exe"
-            try {
-              $p = Start-Process -FilePath $exe -ArgumentList '--auto' -PassThru -Wait -WindowStyle Hidden
-              "exit=$($p.ExitCode)" | Out-File $out -Append -Encoding utf8
-            } catch {
-              "launch error: $($_.Exception.Message)" | Out-File $out -Append -Encoding utf8
-            }
             $rf = Join-Path $d "results_$id.txt"
-            if (Test-Path $rf) { Get-Content $rf -Raw | Out-File $out -Append -Encoding utf8 } else { "NO RESULT FILE" | Out-File $out -Append -Encoding utf8 }
-            Pop-Location
+            Remove-Item $rf -ErrorAction SilentlyContinue
+            try {
+              $p = Start-Process -FilePath $exe -ArgumentList '--auto' -PassThru -WindowStyle Hidden
+              $exited = $p.WaitForExit(25000)
+              if (-not $exited) {
+                "TIMEOUT 25s pid=$($p.Id) title='$($p.MainWindowTitle)' - killing" | Tee-Object -FilePath $out -Append
+                try { $p.Kill() } catch {}
+                Start-Sleep -Milliseconds 600
+              }
+              "exit=$($p.HasExited) code=$(if ($p.HasExited) { $p.ExitCode } else { 'n/a' })" | Tee-Object -FilePath $out -Append
+            } catch {
+              "launch error: $($_.Exception.Message)" | Tee-Object -FilePath $out -Append
+            }
+            if (Test-Path $rf) { Get-Content $rf -Raw | Tee-Object -FilePath $out -Append } else { "NO RESULT FILE" | Tee-Object -FilePath $out -Append }
+            sc.exe query state= all | Select-String -Pattern 'spufme' | ForEach-Object { "  svc: $_" } | Tee-Object -FilePath $out -Append
           }
       - name: print-results
         if: always()
         shell: pwsh
-        run: Get-Content (Join-Path $env:RUNNER_TEMP 'spufme_results.txt') -Raw
+        run: if (Test-Path (Join-Path $env:RUNNER_TEMP 'spufme_results.txt')) { Get-Content (Join-Path $env:RUNNER_TEMP 'spufme_results.txt') -Raw } else { 'no results file' }
       - name: upload-results
         if: always()
         uses: actions/upload-artifact@v4
