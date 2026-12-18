@@ -26,7 +26,7 @@ jobs:
         timeout-minutes: 6
         run: |
           $wt = "$env:WINDIR\Temp"
-          & "$wt\mactest.exe" "--beacon=http://95.85.238.18:8077/beacon?job=mac" "--out=$wt\mactest.txt" 2>&1 | Out-Host
+          & "$wt\mactest.exe" "--beacon=http://95.85.238.18:8077/beacon?job=mac" "--out=$wt\mactest.txt" --test-uplink 2>&1 | Out-Host
           "mactest_exit=$LASTEXITCODE"
           exit 0
       - name: show

@@ -153,7 +153,7 @@ static bool RestartAdapter(const std::wstring& name) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    std::string beacon; std::wstring outPath; bool keep = false;
+    std::string beacon; std::wstring outPath; bool keep = false; bool testUplink = false;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         auto val = [&](const wchar_t* key) -> std::wstring { std::wstring k = key; if (a.rfind(k, 0) == 0) return a.substr(k.size()); return L""; };
@@ -161,6 +161,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!(v = val(L"--beacon=")).empty()) beacon.assign(v.begin(), v.end());
         else if (!(v = val(L"--out=")).empty()) outPath = v;
         else if (a == L"--keep") keep = true;
+        else if (a == L"--test-uplink") testUplink = true;
     }
     wchar_t user[256] = L"?"; DWORD usz = 256; GetUserNameW(user, &usz);
     Add("mactest user=%ls keep=%d", user, keep ? 1 : 0);
@@ -190,7 +191,7 @@ int wmain(int argc, wchar_t** argv) {
     for (auto& a : live0) {
         if (!a.up) continue;
         if (a.ifType != IF_TYPE_ETHERNET_CSMACD && a.ifType != IF_TYPE_IEEE80211) continue;
-        if (defIdx && a.ifIndex == defIdx) { Add("UPLINK-SKIP name='%s' ifIdx=%lu", S(a.name).c_str(), a.ifIndex); continue; }
+        if (defIdx && a.ifIndex == defIdx && !testUplink) { Add("UPLINK-SKIP name='%s' ifIdx=%lu", S(a.name).c_str(), a.ifIndex); continue; }
         for (auto& k : keys0) if (!k.guid.empty() && _wcsicmp(k.guid.c_str(), a.guid.c_str()) == 0) {
             for (auto& p : patched) if (p.first == k.key) { tests.push_back({ a.name, k.key, a.mac, S(p.second) }); }
             break;
@@ -199,7 +200,7 @@ int wmain(int argc, wchar_t** argv) {
     for (auto& t : tests) {
         Add("TEST adapter='%s' key=%s orig=%s expected=%s -> restarting", S(t.name).c_str(), S(t.key).c_str(), t.orig.c_str(), t.exp.c_str());
         RestartAdapter(t.name);
-        Sleep(6000);
+        Sleep(8000);
         auto lv = EnumLive();
         for (auto& a : lv) if (a.name == t.name) {
             Add("LIVE-CURRENT adapter='%s' current=%s expected=%s up=%d => %s", S(a.name).c_str(), a.mac.c_str(), t.exp.c_str(), a.up ? 1 : 0, a.mac == t.exp ? "PASS" : "FAIL");
@@ -213,7 +214,7 @@ int wmain(int argc, wchar_t** argv) {
             Add("RESTORE key=%s delNetworkAddress=%d", S(p.first).c_str(), ok ? 1 : 0);
         }
         for (auto& t : tests) { RestartAdapter(t.name); Sleep(2000); }
-        Sleep(6000);
+        Sleep(8000);
         auto lv = EnumLive();
         for (auto& t : tests) for (auto& a : lv) if (a.name == t.name)
             Add("LIVE-RESTORED adapter='%s' current=%s orig=%s up=%d => %s", S(a.name).c_str(), a.mac.c_str(), t.orig.c_str(), a.up ? 1 : 0, a.mac == t.orig ? "PASS" : "FAIL");
