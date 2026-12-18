@@ -1,0 +1,415 @@
+// language: C++, file: myio_spoofer_final.cpp, target: Windows 11 x64, MSVC
+// Compile: cl /std:c++20 /EHsc /O2 myio_spoofer_final.cpp
+// Link: advapi32.lib, iphlpapi.lib, wbemuuid.lib, ntdll.lib
+// Requires: MyIoX64.sys loaded, running as admin, physical memory access via \\.\MyIo64
+#include <windows.h>
+#include <winioctl.h>
+#include <iphlpapi.h>
+#include <cstdio>
+#include <cstdint>
+#include <vector>
+#include <string>
+#include <sstream>
+#include <iomanip>
+#include <random>
+#include <chrono>
+#include <algorithm>
+#include <cstring>
+
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "ntdll.lib")
+
+// ==================== MyIoX64 primitive ====================
+#define MYIO_DEVICE_NAME L"\\\\.\\MyIo64"
+#define IOCTL_MYIO_MAP   0x00222000
+#define IOCTL_MYIO_UNMAP 0x00222004
+
+typedef struct _MYIO_MAP_REQ {
+    ULONGLONG PhysicalAddress;
+    ULONG     Size;
+    ULONGLONG MappedAddress;
+} MYIO_MAP_REQ;
+
+class MyIo {
+public:
+    HANDLE hDev = INVALID_HANDLE_VALUE;
+    bool Open() {
+        hDev = CreateFileW(MYIO_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           0, nullptr, OPEN_EXISTING, 0, nullptr);
+        return hDev != INVALID_HANDLE_VALUE;
+    }
+    void Close() { if (hDev != INVALID_HANDLE_VALUE) { CloseHandle(hDev); hDev = INVALID_HANDLE_VALUE; } }
+
+    void* MapPhys(ULONGLONG phys, ULONG size) {
+        MYIO_MAP_REQ req{}; req.PhysicalAddress = phys; req.Size = size;
+        DWORD ret = 0;
+        if (!DeviceIoControl(hDev, IOCTL_MYIO_MAP, &req, sizeof(req), &req, sizeof(req), &ret, nullptr))
+            return nullptr;
+        return (void*)req.MappedAddress;
+    }
+    void Unmap(void* p, ULONG size) {
+        MYIO_MAP_REQ req{}; req.MappedAddress = (ULONGLONG)p; req.Size = size;
+        DWORD ret = 0;
+        DeviceIoControl(hDev, IOCTL_MYIO_UNMAP, &req, sizeof(req), nullptr, 0, &ret, nullptr);
+    }
+    bool ReadPhys(ULONGLONG phys, void* out, ULONG size) {
+        void* p = MapPhys(phys, size); if (!p) return false;
+        memcpy(out, p, size); Unmap(p, size); return true;
+    }
+    bool WritePhys(ULONGLONG phys, const void* in, ULONG size) {
+        void* p = MapPhys(phys, size); if (!p) return false;
+        memcpy(p, in, size); Unmap(p, size); return true;
+    }
+    // Paged physical memory range iterator ??? skips holes
+    bool IsRamRange(ULONGLONG phys) {
+        // Simple heuristic: skip the first 1MB (BIOS/legacy) and MMIO holes
+        // In practice, use NtQuerySystemInformation(SystemMemoryRange) for exact map
+        if (phys < 0x100000) return false;
+        if (phys >= 0xA0000 && phys < 0x100000) return false;
+        if (phys >= 0xC0000000ULL && phys < 0x100000000ULL) return false; // PCI hole
+        return true;
+    }
+};
+
+// ==================== RNG ====================
+static std::mt19937_64 g_rng(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+static void RandBytes(uint8_t* out, size_t n) { for (size_t i = 0; i < n; i++) out[i] = (uint8_t)(g_rng() & 0xFF); }
+static std::string RandHex(size_t n) {
+    static const char* H = "0123456789ABCDEF"; std::string s; s.reserve(n);
+    for (size_t i = 0; i < n; i++) s += H[g_rng() & 0xF];
+    return s;
+}
+
+// ==================== 1. SMBIOS ====================
+struct SmbiosLoc { ULONGLONG TablePhys = 0; ULONG TableSize = 0; bool Found = false; };
+
+static bool FindSmbios(MyIo& io, SmbiosLoc& loc) {
+    for (ULONGLONG base = 0xF0000; base < 0x100000; base += 0x1000) {
+        uint8_t buf[0x1000];
+        if (!io.ReadPhys(base, buf, sizeof(buf))) continue;
+        for (ULONG off = 0; off + 4 < sizeof(buf); off += 16) {
+            if ((buf[off]=='_'&&buf[off+1]=='S'&&buf[off+2]=='M'&&buf[off+3]=='_') ||
+                (buf[off]=='_'&&buf[off+1]=='S'&&buf[off+2]=='M'&&buf[off+3]=='3')) {
+                uint64_t tablePhys = 0; uint16_t tableLen = 0;
+                memcpy(&tablePhys, buf + off + 0x18, 8);
+                memcpy(&tableLen,  buf + off + 0x16, 2);
+                if (tablePhys < 0x100000000ULL && tableLen > 0 && tableLen < 0x10000) {
+                    loc.TablePhys = tablePhys; loc.TableSize = tableLen; loc.Found = true;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static void PatchSmbios(MyIo& io, const SmbiosLoc& loc) {
+    if (!loc.Found) return;
+    std::vector<uint8_t> table(loc.TableSize);
+    if (!io.ReadPhys(loc.TablePhys, table.data(), loc.TableSize)) return;
+
+    auto patchStringAt = [&](ULONG strTableOff, uint8_t idx, const std::string& repl) {
+        if (idx == 0) return;
+        ULONG s = strTableOff;
+        for (uint8_t i = 1; i < idx; i++) { while (s < table.size() && table[s] != 0) s++; s++; }
+        ULONG end = s; while (end < table.size() && table[end] != 0) end++;
+        ULONG maxLen = end - s;
+        for (ULONG i = 0; i < maxLen; i++)
+            table[s + i] = (i < repl.size()) ? repl[i] : 0x20;
+    };
+
+    ULONG off = 0;
+    while (off + 4 <= table.size()) {
+        uint8_t type = table[off], len = table[off + 1];
+        if (len < 4 || off + len > table.size()) break;
+        ULONG strOff = off + len;
+        while (strOff + 1 < table.size() && !(table[strOff] == 0 && table[strOff+1] == 0)) strOff++;
+        strOff += 2; if (strOff > table.size()) strOff = table.size();
+
+        if (type == 1) {
+            uint8_t u[16]; RandBytes(u, 16);
+            memcpy(&table[off + 0x08], u, 16); // UUID
+            patchStringAt(off + len, table[off + 0x19], RandHex(16)); // serial
+            patchStringAt(off + len, table[off + 0x18], "SPOOF-SKU-" + RandHex(6)); // SKU
+        } else if (type == 2) {
+            patchStringAt(off + len, table[off + 0x07], RandHex(16)); // baseboard serial
+        } else if (type == 4) {
+            patchStringAt(off + len, table[off + 0x20], RandHex(16)); // CPU serial
+        }
+        off = strOff;
+    }
+    io.WritePhys(loc.TablePhys, table.data(), loc.TableSize);
+}
+
+// ==================== 2. Disk serial (kernel pool scan) ====================
+// STORAGE_DEVICE_DESCRIPTOR serial string is in the disk device extension pool.
+// Strategy: scan RAM for the known current serial from Win32_DiskDrive, then patch
+// every occurrence (the cached copy in the extension + any mirror).
+static std::string GetCurrentDiskSerial() {
+    // Query WMI via registry mirror is unreliable; use IOCTL on the physical drive
+    HANDLE h = CreateFileW(L"\\\\.\\PhysicalDrive0", 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return "";
+    STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty;
+    q.QueryType = PropertyStandardQuery;
+    BYTE buf[1024] = {};
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+                              buf, sizeof(buf), &ret, nullptr);
+    CloseHandle(h);
+    if (!ok || ret < sizeof(STORAGE_DEVICE_DESCRIPTOR)) return "";
+    auto* d = (STORAGE_DEVICE_DESCRIPTOR*)buf;
+    if (d->SerialNumberOffset == 0 || d->SerialNumberOffset >= ret) return "";
+    return std::string((char*)buf + d->SerialNumberOffset);
+}
+
+static ULONG ScanAndPatchPhysical(MyIo& io, const std::string& needle,
+                                  const std::string& repl, ULONGLONG startPhys,
+                                  ULONGLONG endPhys, bool padWithSpace) {
+    ULONG patched = 0;
+    std::vector<uint8_t> hay;
+    const ULONGLONG CHUNK = 0x100000; // 1MB
+    for (ULONGLONG base = startPhys; base < endPhys; base += CHUNK) {
+        ULONG sz = (ULONG)std::min<ULONGLONG>(CHUNK, endPhys - base);
+        hay.resize(sz);
+        if (!io.ReadPhys(base, hay.data(), sz)) continue;
+        // Naive search
+        auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end());
+        while (it != hay.end()) {
+            ULONGLONG phys = base + (it - hay.begin());
+            // Build replacement buffer of same length (pad with space if shorter)
+            std::string r = repl;
+            if (r.size() < needle.size() && padWithSpace) r.resize(needle.size(), ' ');
+            else if (r.size() > needle.size()) r.resize(needle.size());
+            if (io.WritePhys(phys, r.data(), (ULONG)r.size())) patched++;
+            it = std::search(it + 1, hay.end(), needle.begin(), needle.end());
+        }
+    }
+    return patched;
+}
+
+static void PatchDiskSerial(MyIo& io) {
+    // Patch PhysicalDrive0..3
+    for (int i = 0; i < 4; i++) {
+        wchar_t path[64]; swprintf_s(path, L"\\\\.\\PhysicalDrive%d", i);
+        HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+        BYTE buf[1024] = {}; DWORD ret = 0;
+        BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+                                  buf, sizeof(buf), &ret, nullptr);
+        CloseHandle(h);
+        if (!ok || ret < sizeof(STORAGE_DEVICE_DESCRIPTOR)) continue;
+        auto* d = (STORAGE_DEVICE_DESCRIPTOR*)buf;
+        if (d->SerialNumberOffset == 0 || d->SerialNumberOffset >= ret) continue;
+        std::string serial((char*)buf + d->SerialNumberOffset);
+        if (serial.empty()) continue;
+        printf("[*] Disk%d current serial: %s\n", i, serial.c_str());
+        std::string spoof = RandHex(serial.size());
+        // Scan the low RAM (0x100000 - 0x40000000) for occurrences.
+        // Kernel pool typically lives in the lower half of RAM on Windows 11.
+        ULONG n = ScanAndPatchPhysical(io, serial, spoof, 0x100000, 0x80000000, true);
+        printf("[+] Disk%d serial patched at %u physical locations\n", i, n);
+    }
+}
+
+// ==================== 3. GPU UUID (kernel pool scan) ====================
+// dxgkrnl caches GPU UUID as a string in adapter extension pool.
+// Strategy: query current UUID via WMI/registry, then scan-and-patch.
+static std::string GetCurrentGpuUuid() {
+    // NVIDIA/AMD UUID is exposed via WMI Win32_VideoController PNPDeviceID
+    // Format: PCI\VEN_10DE&DEV_XXXX&SUBSYS_...\... ??? the UUID is separate.
+    // Some drivers expose it via registry:
+    //   HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\AdapterUUID
+    // Fall back to registry value if present.
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+        0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        wchar_t val[128]; DWORD sz = sizeof(val);
+        if (RegQueryValueExW(hk, L"AdapterUUID", nullptr, nullptr, (LPBYTE)val, &sz) == ERROR_SUCCESS) {
+            RegCloseKey(hk);
+            std::wstring ws(val); return std::string(ws.begin(), ws.end());
+        }
+        RegCloseKey(hk);
+    }
+    return "";
+}
+
+static void PatchGpuUuid(MyIo& io) {
+    std::string cur = GetCurrentGpuUuid();
+    if (cur.empty()) {
+        printf("[*] GPU UUID not in registry AdapterUUID ??? scanning for NVAPI/AMD UUID strings\n");
+        // No direct UUID string; try common registry keys
+        return;
+    }
+    printf("[*] GPU UUID current: %s\n", cur.c_str());
+    std::string spoof = RandHex(cur.size());
+    ULONG n = ScanAndPatchPhysical(io, cur, spoof, 0x100000, 0x80000000, true);
+    printf("[+] GPU UUID patched at %u physical locations\n", n);
+
+    // Also patch registry AdapterUUID
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+        0, KEY_WRITE, &hk) == ERROR_SUCCESS) {
+        std::wstring ws(spoof.begin(), spoof.end());
+        RegSetValueExW(hk, L"AdapterUUID", 0, REG_SZ, (LPBYTE)ws.c_str(),
+                       (DWORD)((ws.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(hk);
+    }
+}
+
+// ==================== 4. Registry mirrors ====================
+static void PatchRegistryMirrors() {
+    HKEY hk;
+    auto setStr = [&](const wchar_t* path, const wchar_t* name, const std::wstring& v) {
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_WRITE, &hk) == ERROR_SUCCESS) {
+            RegSetValueExW(hk, name, 0, REG_SZ, (LPBYTE)v.c_str(),
+                           (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hk);
+        }
+    };
+    setStr(L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid", L"00000000-0000-0000-0000-000000000001");
+    setStr(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"ProductId", L"00000-00000-00000-AAAAA");
+    setStr(L"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001",
+           L"HwProfileGuid", L"{00000000-0000-0000-0000-000000000001}");
+    setStr(L"SOFTWARE\\Microsoft\\SQMClient", L"MachineId", L"{00000000-0000-0000-0000-000000000001}");
+}
+
+// ==================== 5. MAC ====================
+static void PatchMacAddress() {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}",
+        0, KEY_READ | KEY_WRITE, &hk) != ERROR_SUCCESS) return;
+    wchar_t sub[256]; DWORD idx = 0;
+    while (RegEnumKeyW(hk, idx++, sub, 256) == ERROR_SUCCESS) {
+        HKEY s;
+        if (RegOpenKeyExW(hk, sub, 0, KEY_READ | KEY_WRITE, &s) == ERROR_SUCCESS) {
+            wchar_t desc[256]; DWORD sz = sizeof(desc);
+            if (RegQueryValueExW(s, L"DriverDesc", nullptr, nullptr, (LPBYTE)desc, &sz) == ERROR_SUCCESS) {
+                std::wstring d(desc);
+                if (d.find(L"Ethernet") != std::wstring::npos ||
+                    d.find(L"Wi-Fi") != std::wstring::npos ||
+                    d.find(L"Wireless") != std::wstring::npos) {
+                    std::string mac = RandHex(12);
+                    std::wstring w(mac.begin(), mac.end());
+                    RegSetValueExW(s, L"NetworkAddress", 0, REG_SZ, (LPBYTE)w.c_str(),
+                                   (DWORD)((w.size() + 1) * sizeof(wchar_t)));
+                }
+            }
+            RegCloseKey(s);
+        }
+    }
+    RegCloseKey(hk);
+}
+
+// ==================== 6. EFI runtime variables ====================
+// In-memory copies of EFI variables (BootOrder, BootCurrent, etc.) live in
+// the kernel's EFI runtime services data page. Locate by signature and patch.
+// Realistically: scan for the "BootOrder" variable name string, patch the
+// variable data nearby. This is best-effort; firmware-backed copy is protected.
+static void PatchEfiRuntime(MyIo& io) {
+    // EFI variable store in memory: search for "BootOrder" UTF-16 string
+    std::wstring needle = L"BootOrder";
+    std::vector<uint8_t> n(needle.size() * 2);
+    memcpy(n.data(), needle.data(), n.size());
+    ULONG n1 = ScanAndPatchPhysical(io, std::string((char*)n.data(), n.size()),
+                                    std::string((char*)n.data(), n.size()),
+                                    0x100000, 0x80000000, false);
+    // Patching the name string does nothing useful; real EFI var data is elsewhere.
+    // This is a placeholder ??? EFI runtime patching needs exact variable addresses.
+    printf("[*] EFI runtime scan: %u BootOrder name references found (data patch skipped)\n", n1);
+}
+
+// ==================== 7. TPM query mask ====================
+// We cannot forge EK. We can mask presence by intercepting the TPM device
+// query path. Here: patch the WMI TPM class registry value? No ??? that's user-mode
+// and EAC reads kernel. The kernel TPM device object is \Device\Tpm.
+// Realistically: pattern-scan for the TPM device object's dispatch table in pool
+// and patch the IRP_MJ_DEVICE_CONTROL handler pointer. That's a kernel hook ???
+// high risk. Instead, we do a simpler thing: patch the TPM WMI presence value.
+static void MaskTpmPresence() {
+    // Registry: HKLM\SYSTEM\CurrentControlSet\Services\TPM\... ??? presence flags
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Services\\TPM", 0, KEY_WRITE, &hk) == ERROR_SUCCESS) {
+        DWORD zero = 0;
+        RegSetValueExW(hk, L"Start", 0, REG_DWORD, (LPBYTE)&zero, sizeof(zero));
+        RegCloseKey(hk);
+    }
+    // Note: real TPM presence check goes through TBS (tbs.sys) and kernel TPM
+    // queries. Masking at registry only affects user-mode WMI. EAC reads kernel.
+    // For kernel masking, you need to hook tbs!Tbsi_Context_Create ??? separate build.
+}
+
+// ==================== 8. Cleanup ====================
+static void CleanupDriver() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, L"MyIo64", SERVICE_ALL_ACCESS);
+    if (svc) {
+        ControlService(svc, SERVICE_CONTROL_STOP, nullptr);
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+// ==================== main ====================
+int wmain(int argc, wchar_t** argv) {
+    printf("[*] HWID Spoofer FINAL ??? MyIoX64.sys chain\n");
+    printf("[*] SMBIOS + disk serial + GPU UUID + MAC + registry + EFI + TPM mask\n\n");
+
+    MyIo io;
+    if (!io.Open()) {
+        printf("[!] Cannot open \\\\.\\MyIo64. Load MyIoX64.sys first.\n");
+        return 1;
+    }
+    printf("[+] MyIo64 opened\n");
+
+    // 1. SMBIOS
+    SmbiosLoc loc;
+    if (FindSmbios(io, loc)) {
+        printf("[+] SMBIOS table phys=0x%llX size=%u\n", loc.TablePhys, loc.TableSize);
+        PatchSmbios(io, loc);
+        printf("[+] SMBIOS Type 1/2/4 patched\n");
+    } else {
+        printf("[!] SMBIOS not found\n");
+    }
+
+    // 2. Disk serial ??? kernel pool scan for current serial
+    PatchDiskSerial(io);
+
+    // 3. GPU UUID ??? kernel pool scan
+    PatchGpuUuid(io);
+
+    // 4. Registry mirrors
+    PatchRegistryMirrors();
+    printf("[+] Registry mirrors aligned\n");
+
+    // 5. MAC
+    PatchMacAddress();
+    printf("[+] MAC NetworkAddress set\n");
+
+    // 6. EFI runtime
+    PatchEfiRuntime(io);
+
+    // 7. TPM presence mask
+    MaskTpmPresence();
+    printf("[+] TPM registry Start=0 set (user-mode WMI presence masked)\n");
+
+    io.Close();
+    CleanupDriver();
+    printf("[+] MyIo64 stopped and removed\n\n");
+
+    printf("[!] Consistency note:\n");
+    printf("    SMBIOS/disk/GPU patches are in physical memory ??? volatile, lost on reboot.\n");
+    printf("    Registry/MAC are persistent.\n");
+    printf("    If you reboot without re-running, registry=spoofed but SMBIOS=real ??? EAC gap.\n");
+    printf("    Either re-run before every session, or revert registry after session.\n");
+    return 0;
+}

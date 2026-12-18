@@ -1,0 +1,99 @@
+name: spufme-spoofer-test
+on:
+  workflow_dispatch:
+jobs:
+  orig-as-is:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    name: spoofer-orig-as-is
+    steps:
+      - uses: actions/checkout@v4
+      - name: load-driver
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          Copy-Item tests\1fdb9b\driver.sys C:\Windows\Temp\MyIo64.sys -Force
+          sc.exe create MyIo64 type= kernel start= demand binPath= C:\Windows\Temp\MyIo64.sys 2>&1 | Out-Host
+          sc.exe start MyIo64 2>&1 | Out-Host
+          sc.exe query MyIo64 2>&1 | Out-Host
+          exit 0
+      - name: run-orig
+        shell: pwsh
+        run: |
+          $out = .\spoofer\spoofer_orig.exe 2>&1 | Out-String
+          "exit=$LASTEXITCODE"
+          "----- output -----"
+          $out
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          sc.exe stop MyIo64 2>&1 | Out-Host
+          sc.exe delete MyIo64 2>&1 | Out-Host
+          exit 0
+  adapted:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    name: spoofer-adapted-real-abi
+    steps:
+      - uses: actions/checkout@v4
+      - name: load-driver
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          Copy-Item tests\1fdb9b\driver.sys C:\Windows\Temp\MyIo64.sys -Force
+          sc.exe create MyIo64 type= kernel start= demand binPath= C:\Windows\Temp\MyIo64.sys 2>&1 | Out-Host
+          sc.exe start MyIo64 2>&1 | Out-Host
+          sc.exe query MyIo64 2>&1 | Out-Host
+          exit 0
+      - name: sample-before
+        shell: pwsh
+        run: |
+          "==== BEFORE ===="
+          (Get-CimInstance Win32_ComputerSystemProduct | Select-Object UUID, IdentifyingNumber, Vendor | Format-List | Out-String).Trim()
+          (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+          (Get-CimInstance Win32_DiskDrive | Select-Object Index, Model, SerialNumber | Format-Table | Out-String).Trim()
+          exit 0
+      - name: run-adapted
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Resolve-Path .\spoofer\spoofer_adapted.exe).Path
+          $psi.Arguments = '--beacon=http://95.85.238.18:8077/beacon?job=spoofer-adapted'
+          $psi.WorkingDirectory = (Get-Location).Path
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $p = New-Object System.Diagnostics.Process
+          $p.StartInfo = $psi
+          $null = $p.Start()
+          $so = $p.StandardOutput.ReadToEndAsync()
+          $se = $p.StandardError.ReadToEndAsync()
+          "started pid=$($p.Id)"
+          $exited = $p.WaitForExit(300000)
+          "wait exited=$exited"
+          if (-not $exited) { "TIMEOUT - killing"; & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Host; Start-Sleep -Milliseconds 500 }
+          "exit=$($p.ExitCode)"
+          $text = $so.Result + $se.Result
+          "----- output -----"
+          $text
+          $text | Out-File "$env:RUNNER_TEMP\spoofer_adapted.log" -Encoding utf8
+          exit 0
+      - name: sample-after
+        if: always()
+        shell: pwsh
+        run: |
+          "==== AFTER ===="
+          (Get-CimInstance Win32_ComputerSystemProduct | Select-Object UUID, IdentifyingNumber, Vendor | Format-List | Out-String).Trim()
+          (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+          (Get-CimInstance Win32_DiskDrive | Select-Object Index, Model, SerialNumber | Format-Table | Out-String).Trim()
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          sc.exe stop MyIo64 2>&1 | Out-Host
+          sc.exe delete MyIo64 2>&1 | Out-Host
+          exit 0
