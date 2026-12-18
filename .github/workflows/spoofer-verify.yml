@@ -1,0 +1,59 @@
+name: spufme-spoofer-verify
+on:
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    name: spoofer-verify
+    steps:
+      - uses: actions/checkout@v4
+      - name: env-info
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) $($os.Version) build=$($os.BuildNumber)"
+          "whoami=" + (whoami)
+          "integrity=" + ((whoami /groups | Select-String -Pattern 'S-1-16-\d+').Line -join ';')
+          exit 0
+      - name: symbols-check
+        shell: pwsh
+        run: |
+          "dbghelp=" + (Test-Path "$env:WINDIR\System32\dbghelp.dll")
+          "dbghelp_store=" + (Test-Path "$env:WINDIR\System32\dbghelp.dll")
+          "cdb=" + [bool](Get-Command cdb.exe -ErrorAction SilentlyContinue)
+          "windbg=" + [bool](Get-Command WinDbgX.exe -ErrorAction SilentlyContinue)
+          try {
+            $r = Invoke-WebRequest -Uri "https://msdl.microsoft.com/download/symbols/index2.txt" -Method Head -TimeoutSec 15 -UseBasicParsing
+            "msdl_http=" + $r.StatusCode
+          } catch { "msdl_err=" + $_.Exception.Message }
+          exit 0
+      - name: run-verify
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          & .\spoofer\spoofer_verify.exe 2>&1 | Out-Host
+          "exit=$LASTEXITCODE"
+          exit 0
+      - name: independent-reads
+        if: always()
+        shell: pwsh
+        run: |
+          "==== INDEPENDENT READS (WMI / CIM / NetAdapter) AFTER ===="
+          "WMI Win32_ComputerSystemProduct:"
+          (Get-CimInstance Win32_ComputerSystemProduct | Select-Object UUID, IdentifyingNumber, Vendor, Name | Format-List | Out-String).Trim()
+          "WMI Win32_BIOS:"
+          (Get-CimInstance Win32_BIOS | Select-Object SerialNumber, SMBIOSBIOSVersion | Format-List | Out-String).Trim()
+          "WMI Win32_DiskDrive:"
+          (Get-CimInstance Win32_DiskDrive | Select-Object Index, Model, SerialNumber | Format-Table -AutoSize | Out-String).Trim()
+          "Get-NetAdapter:"
+          (Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object Name, InterfaceDescription, MacAddress, Status | Format-Table -AutoSize | Out-String).Trim()
+          "Registry NetworkAddress:"
+          Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.NetworkAddress) { "$($_.PSChildName) $($p.DriverDesc) = $($p.NetworkAddress)" } }
+          "Registry:"
+          "MachineGuid=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+          "ProductId=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductId
+          "HwProfileGuid=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001' -ErrorAction SilentlyContinue).HwProfileGuid
+          "MachineId=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
+          "TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start
+          exit 0
