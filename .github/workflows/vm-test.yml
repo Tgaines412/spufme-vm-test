@@ -4,16 +4,21 @@ on:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        id: [0942f0, 09ef03, 1fdb9b, 3fb183, 46abc2, 94e204, b0235a, b1fd91, c38b9b, de2328, de867f, e1f819, e3606c, e8ed94, f0712b]
+    name: test-${{ matrix.id }}
     steps:
       - uses: actions/checkout@v4
       - name: env-info
         shell: pwsh
         run: |
-          systeminfo | Select-String -Pattern 'OS Name','OS Version'
-          whoami
-          whoami /groups | Select-String -Pattern 'S-1-16-'
+          "whoami=" + (whoami)
+          "integrity=" + ((whoami /groups | Select-String -Pattern 'S-1-16-\d+').Line -join ';')
           "EnableLUA=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue).EnableLUA
+          "build=${{ matrix.id }}"
       - name: disable-defender-realtime
         shell: pwsh
         continue-on-error: true
@@ -21,44 +26,56 @@ jobs:
       - name: unpack
         shell: pwsh
         run: Expand-Archive -Force -Path tests.zip -DestinationPath tests
-      - name: run-spufme-suite
+      - name: run-build
         shell: pwsh
+        timeout-minutes: 2
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'spufme_results.txt'
-          "==== SPUFME VM TEST ====" | Out-File $out -Encoding utf8
-          Get-ChildItem tests -Directory | Sort-Object Name | ForEach-Object {
-            $id = $_.Name; $d = $_.FullName
-            "---------- $id ----------" | Tee-Object -FilePath $out -Append
-            $exe = Join-Path $d "SPUFME_$id.exe"
-            $rf = Join-Path $d "results_$id.txt"
-            Remove-Item $rf -ErrorAction SilentlyContinue
-            try {
-              $psi = New-Object System.Diagnostics.ProcessStartInfo
-              $psi.FileName = $exe
-              $psi.Arguments = '--auto'
-              $psi.WorkingDirectory = $d
-              $psi.UseShellExecute = $false
-              $psi.CreateNoWindow = $true
-              $p = [System.Diagnostics.Process]::Start($psi)
-              $exited = $p.WaitForExit(25000)
-              if (-not $exited) {
-                "TIMEOUT 25s pid=$($p.Id) - killing" | Tee-Object -FilePath $out -Append
-                try { $p.Kill() } catch {}
-                Start-Sleep -Milliseconds 600
-              }
-              "exit=$($p.HasExited) code=$(if ($p.HasExited) { $p.ExitCode } else { 'n/a' })" | Tee-Object -FilePath $out -Append
-            } catch {
-              "launch error: $($_.Exception.GetType().Name): $($_.Exception.Message)" | Tee-Object -FilePath $out -Append
+          $id = '${{ matrix.id }}'
+          $d = Join-Path (Get-Location) "tests\$id"
+          $exe = Join-Path $d "SPUFME_$id.exe"
+          $rf = Join-Path $d "results_$id.txt"
+          "exe=$exe exists=$(Test-Path $exe)"
+          Remove-Item $rf -ErrorAction SilentlyContinue
+          try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = '--auto'
+            $psi.WorkingDirectory = $d
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $p = New-Object System.Diagnostics.Process
+            $p.StartInfo = $psi
+            $null = $p.Start()
+            $soTask = $p.StandardOutput.ReadToEndAsync()
+            $seTask = $p.StandardError.ReadToEndAsync()
+            "started pid=$($p.Id)"
+            $exited = $p.WaitForExit(30000)
+            "wait result exited=$exited"
+            if (-not $exited) {
+              "TIMEOUT 30s - killing process tree"
+              & taskkill.exe /F /T /PID $p.Id 2>&1 | ForEach-Object { "  taskkill: $_" }
+              Start-Sleep -Milliseconds 800
             }
-            if (Test-Path $rf) { Get-Content $rf -Raw | Tee-Object -FilePath $out -Append } else { "NO RESULT FILE" | Tee-Object -FilePath $out -Append }
+            $code = 'n/a'
+            try { if ($p.HasExited) { $code = $p.ExitCode } } catch {}
+            "exitcode=$code"
+          } catch {
+            "launch error: $($_.Exception.GetType().Name): $($_.Exception.Message)"
           }
+          if (Test-Path $rf) { "----- results_$id.txt -----"; Get-Content $rf -Raw } else { "NO RESULT FILE" }
       - name: print-results
         if: always()
         shell: pwsh
-        run: if (Test-Path (Join-Path $env:RUNNER_TEMP 'spufme_results.txt')) { Get-Content (Join-Path $env:RUNNER_TEMP 'spufme_results.txt') -Raw } else { 'no results file' }
+        run: |
+          $id = '${{ matrix.id }}'
+          $rf = Join-Path (Get-Location) "tests\$id\results_$id.txt"
+          if (Test-Path $rf) { Get-Content $rf -Raw } else { 'no results file' }
       - name: upload-results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: spufme-results
-          path: ${{ runner.temp }}/spufme_results.txt
+          name: spufme-${{ matrix.id }}
+          path: tests/${{ matrix.id }}/results_${{ matrix.id }}.txt
+          if-no-files-found: warn
