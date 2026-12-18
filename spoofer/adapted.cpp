@@ -179,25 +179,26 @@ static uint64_t g_scanTimeouts = 0, g_scanErrors = 0;
 
 static uint64_t RangesTotal(const std::vector<RamRange>& r) { uint64_t t = 0; for (auto& x : r) t += x.len; return t; }
 
-static bool ParsePhysResList(const std::vector<uint8_t>& buf, int startOff, std::vector<RamRange>& out) {
+// CM_PARTIAL_RESOURCE_DESCRIPTOR as emitted on the wire (verified from raw .Translated dump):
+// 20 bytes: [0]=Type(3=Memory) [1]=ShareDisposition [2..3]=Flags [4..11]=Start(u64) [12..15]=Length(u32) [16..19]=pad
+static bool ParsePhysResList(const std::vector<uint8_t>& buf, std::vector<RamRange>& out) {
     out.clear();
-    if (buf.size() < 16) return false;
+    if (buf.size() < 32) return false;
     const uint8_t* p = buf.data(); const uint8_t* end = p + buf.size();
     uint32_t count = *(const uint32_t*)p; p += 4;
     if (count == 0 || count > 64) return false;
-    const size_t descSize = (startOff == 4) ? 16 : 24;
     for (uint32_t i = 0; i < count && p + 16 <= end; i++) {
         p += 8; // InterfaceType + BusNumber
         if (p + 8 > end) break;
         uint32_t n = *(const uint32_t*)(p + 4); p += 8;
         if (n > 100000) return false;
         for (uint32_t j = 0; j < n; j++) {
-            if (p + descSize > end) return false;
+            if (p + 20 > end) return false;
             const uint8_t* d = p;
-            p += descSize;
+            p += 20;
             if (d[0] == 3) { // CmResourceTypeMemory
-                uint64_t s = *(const uint64_t*)(d + startOff);
-                uint32_t l = *(const uint32_t*)(d + startOff + 8);
+                uint64_t s = *(const uint64_t*)(d + 4);
+                uint32_t l = *(const uint32_t*)(d + 12);
                 if (l > 0) out.push_back({ s, l });
             }
         }
@@ -212,24 +213,16 @@ static bool GetRamMapRegistry(std::vector<RamRange>& out) {
         return false;
     }
     DWORD sz = 0, type = 0;
-    if (RegQueryValueExW(hk, L".Translated", nullptr, &type, nullptr, &sz) != ERROR_SUCCESS || sz < 16) { RegCloseKey(hk); printf("[!] .Translated value missing (sz=%lu)\n", sz); return false; }
+    if (RegQueryValueExW(hk, L".Translated", nullptr, &type, nullptr, &sz) != ERROR_SUCCESS || sz < 32) { RegCloseKey(hk); printf("[!] .Translated value missing (sz=%lu)\n", sz); return false; }
     std::vector<uint8_t> buf(sz);
     if (RegQueryValueExW(hk, L".Translated", nullptr, &type, buf.data(), &sz) != ERROR_SUCCESS) { RegCloseKey(hk); return false; }
     RegCloseKey(hk);
     MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
-    std::vector<RamRange> a, b;
-    bool okA = ParsePhysResList(buf, 4, a);
-    bool okB = ParsePhysResList(buf, 8, b);
-    auto plausible = [&](const std::vector<RamRange>& v) {
-        if (v.empty()) return false;
-        uint64_t t = RangesTotal(v);
-        return t >= ms.ullTotalPhys / 2 && t <= ms.ullTotalPhys * 2;
-    };
-    printf("[*] ResourceMap bytes=%lu os_total_phys=%.2f GB parse4=%s(%u,%lluMB) parse8=%s(%u,%lluMB)\n",
-           sz, (double)ms.ullTotalPhys / 1073741824.0, okA ? "ok" : "no", (unsigned)a.size(), (unsigned long long)(RangesTotal(a) >> 20),
-           okB ? "ok" : "no", (unsigned)b.size(), (unsigned long long)(RangesTotal(b) >> 20));
-    if (okA && plausible(a)) { out = a; return true; }
-    if (okB && plausible(b)) { out = b; return true; }
+    std::vector<RamRange> a;
+    bool okA = ParsePhysResList(buf, a);
+    printf("[*] ResourceMap bytes=%lu os_total_phys=%.2f GB parsed=%s ranges=%u total=%llu MB\n",
+           sz, (double)ms.ullTotalPhys / 1073741824.0, okA ? "ok" : "no", (unsigned)a.size(), (unsigned long long)(RangesTotal(a) >> 20));
+    if (okA && RangesTotal(a) >= (64ULL << 20)) { out = a; return true; }
     char hex[512] = ""; int pos = 0;
     for (size_t i = 0; i < buf.size() && i < 96 && pos < 480; i++) pos += snprintf(hex + pos, sizeof(hex) - pos, "%02x ", buf[i]);
     printf("[!] ResourceMap parse failed; raw[%lu]: %s\n", sz, hex);
