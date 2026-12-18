@@ -1,0 +1,63 @@
+name: spufme-pageprobe-img
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: runner image
+        default: 'windows-2022'
+jobs:
+  probe:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        addr: ["0x100000", "0x18F000", "0x190000", "0x1A0000", "0x280000", "0x400000", "0x1000000", "0x10000000", "0x30000000"]
+    name: probe-${{ inputs.os }}-${{ matrix.addr }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: env
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) $($os.Version) build=$($os.BuildNumber)"
+          exit 0
+      - name: unpack
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          exit 0
+      - name: probe
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = (Resolve-Path .\spoofer\pageprobe.exe).Path
+          $drv = (Resolve-Path .\tests\1fdb9b\driver.sys).Path
+          $a = [Convert]::ToUInt64('${{ matrix.addr }}'.Substring(2), 16)
+          $e = $a + 0x1000
+          $tag = 'img-' + '${{ inputs.os }}' + '-' + '${{ matrix.addr }}'
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exe
+          $psi.Arguments = "--driver=$drv --start=0x$($a.ToString('X')) --end=0x$($e.ToString('X')) --step=0x1000 --beacon=http://95.85.238.18:8077/beacon?job=$tag"
+          $psi.WorkingDirectory = (Get-Location).Path
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $p = New-Object System.Diagnostics.Process
+          $p.StartInfo = $psi
+          $null = $p.Start()
+          $so = $p.StandardOutput.ReadToEndAsync()
+          $se = $p.StandardError.ReadToEndAsync()
+          $exited = $p.WaitForExit(25000)
+          "exited=$exited exit=$($p.ExitCode)"
+          "----- output -----"
+          $so.Result
+          $se.Result
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          sc.exe stop spufme_probe 2>&1 | Out-Host
+          sc.exe delete spufme_probe 2>&1 | Out-Host
+          exit 0
