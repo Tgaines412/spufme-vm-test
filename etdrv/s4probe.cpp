@@ -242,14 +242,16 @@ static std::string GuidStr(const uint8_t* u) {
         u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
     return b;
 }
+// SMBIOS structure header = type(1) len(1) handle(2). Type 1: mfg 0x04, product 0x05, version 0x06,
+// serial 0x07, uuid 0x08..0x17, wakeup 0x18, sku 0x19, family 0x1a. Type 2: serial idx 0x07. Type 4: serial idx 0x20.
 static void SmbSummary(const char* label, const std::vector<uint8_t>& t, const SmbInfo& si) {
     std::string uuid = "?", t1ser = "?", t1sku = "?", t2ser = "?", t4ser = "?";
     if (si.type1 >= 0) {
         const uint8_t* p = t.data() + si.type1;
         uuid = GuidStr(p + 0x08);
         size_t l = 0, o;
-        o = SmbStrOff(t, si.type1 + p[1], p[0x19], l); if (o != (size_t)-1) t1ser.assign((const char*)t.data() + o, l);
-        o = SmbStrOff(t, si.type1 + p[1], p[0x18], l); if (o != (size_t)-1) t1sku.assign((const char*)t.data() + o, l);
+        o = SmbStrOff(t, si.type1 + p[1], p[0x07], l); if (o != (size_t)-1) t1ser.assign((const char*)t.data() + o, l);
+        o = SmbStrOff(t, si.type1 + p[1], p[0x19], l); if (o != (size_t)-1) t1sku.assign((const char*)t.data() + o, l);
     }
     if (si.type2 >= 0) {
         const uint8_t* p = t.data() + si.type2;
@@ -305,6 +307,14 @@ static void StepSmbios(HANDLE dev, uint64_t kbase) {
     memcpy(physCopy.data(), (const void*)(uintptr_t)va, len);
     Log("SMBIOS: phys copy matches RSMB table: %d (phys head=[%s])", memcmp(physCopy.data(), orig.data(), len) == 0 ? 1 : 0, Hex(physCopy.data(), 32 < len ? 32 : len).c_str());
 
+    // dump raw Type 1/2/4 structures for offline offset verification
+    for (int which = 0; which < 3; which++) {
+        int off = which == 0 ? si.type1 : (which == 1 ? si.type2 : si.type4);
+        if (off < 0) { LogF("SMBDUMP type%d: absent", which == 0 ? 1 : (which == 1 ? 2 : 4)); continue; }
+        uint8_t sl = orig[off + 1]; size_t dn = sl < 0x60 ? sl : 0x60;
+        LogF("SMBDUMP type%d@%d len=0x%X [%s]", which == 0 ? 1 : (which == 1 ? 2 : 4), off, sl, Hex(&orig[off], dn).c_str());
+    }
+
     // build patched table
     std::vector<uint8_t> patched = orig;
     SmbInfo ps = WalkSmbios(patched);
@@ -323,12 +333,12 @@ static void StepSmbios(HANDLE dev, uint64_t kbase) {
         memcpy(&patched[o], rep.data(), l);
         return rep;
     };
-    std::string repT1ser = patchStr(ps.type1, 0x19), repT1sku = patchStr(ps.type1, 0x18);
+    std::string repT1ser = patchStr(ps.type1, 0x07), repT1sku = patchStr(ps.type1, 0x19);
     std::string repT2ser = patchStr(ps.type2, 0x07), repT4ser = patchStr(ps.type4, 0x20);
     Log("SMBIOS planned: uuid=44332211-5566-7788-99AA-BBCCDDEEFF01 t1serial=%s t1sku=%s t2serial=%s t4serial=%s",
         repT1ser.c_str(), repT1sku.c_str(), repT2ser.c_str(), repT4ser.c_str());
 
-    if (!InRam(phys, len)) { Log("SMBIOS: table phys outside RAM ranges - write skipped"); UnmapPhys(dev, va); return; }
+    Log("SMBIOS: table phys inRam=%d -> writing mapped view", InRam(phys, len) ? 1 : 0);
     // write patched table into the mapped physical view
     memcpy((void*)(uintptr_t)va, patched.data(), len);
     // physical re-read from mapping
@@ -500,25 +510,63 @@ static void StepDisk(HANDLE dev) {
                     uint8_t dobjRaw[0x60];
                     if (KRead(dev, dobj, dobjRaw, sizeof(dobjRaw))) {
                         uint64_t ext = *(uint64_t*)(dobjRaw + 0x40);
-                        SearchExtForSerial(dev, ext, "fdo", serial);
-                        // try patch in extension if ASCII hit found
+                        // classpnp _FUNCTIONAL_DEVICE_EXTENSION (classpnp.pdb FDD07122...):
+                        //   +0x200 LowerPdo, +0x208 DeviceDescriptor (PSTORAGE_DEVICE_DESCRIPTOR), +0x210 AdapterDescriptor
+                        uint64_t lowerPdo = 0, descPtr = 0, adapPtr = 0, privFdo = 0, miniportDesc = 0, addFdo = 0;
                         if (IsKernelVa(ext)) {
-                            std::vector<uint8_t> extb(0x1000, 0);
-                            if (KRead(dev, ext, extb.data(), 0x1000)) {
-                                auto hits = FindAll(extb, serial);
-                                std::string spoof = SpoofSameLen(serial);
-                                if (!hits.empty()) {
-                                    size_t off = hits[0];
-                                    std::vector<uint8_t> nb(serial.begin(), serial.end()); nb.push_back(0);
-                                    bool w = KWrite(dev, ext + off, nb.data(), (uint32_t)nb.size());
-                                    Log("DISK Drive%d PATCH ext+0x%llX -> '%s' write=%d", i, (unsigned long long)off, spoof.c_str(), w ? 1 : 0);
-                                    std::string after = DiskSerialProp(h);
-                                    Log("DISK Drive%d VERIFY StorageQuery serial='%s' expected='%s' => %s", i, after.c_str(), spoof.c_str(), after == spoof ? "PASS" : "FAIL");
-                                } else {
-                                    Log("DISK Drive%d: serial not found in first 0x1000 of FDO extension - no patch", i);
+                            KRead64(dev, ext + 0x200, lowerPdo);
+                            KRead64(dev, ext + 0x208, descPtr);
+                            KRead64(dev, ext + 0x210, adapPtr);
+                            KRead64(dev, ext + 0x478, privFdo);
+                            KRead64(dev, ext + 0x488, miniportDesc);
+                            KRead64(dev, ext + 0x490, addFdo);
+                            Log("DISK Drive%d FDOEXT LowerPdo=0x%llX DeviceDescriptor=0x%llX AdapterDescriptor=0x%llX PrivateFdoData=0x%llX MiniportDescriptor=0x%llX AdditionalFdoData=0x%llX",
+                                i, (unsigned long long)lowerPdo, (unsigned long long)descPtr, (unsigned long long)adapPtr,
+                                (unsigned long long)privFdo, (unsigned long long)miniportDesc, (unsigned long long)addFdo);
+                        }
+                        std::string spoof = SpoofSameLen(serial);
+                        bool patched = false;
+                        if (IsKernelVa(descPtr)) {
+                            uint8_t dh[0x28];
+                            if (KRead(dev, descPtr, dh, sizeof(dh))) {
+                                uint32_t dver = *(uint32_t*)(dh + 0x00), dsz = *(uint32_t*)(dh + 0x04), dser = *(uint32_t*)(dh + 0x18);
+                                Log("DISK Drive%d DeviceDescriptor ver=0x%X size=%u serialOff=0x%X vendorOff=0x%X productOff=0x%X", i, dver, dsz, dser,
+                                    *(uint32_t*)(dh + 0x0C), *(uint32_t*)(dh + 0x10));
+                                if (dsz >= 0x28 && dsz <= 0x4000 && dser && dser < dsz) {
+                                    std::vector<uint8_t> db(dsz, 0);
+                                    KRead(dev, descPtr, db.data(), dsz);
+                                    std::string dserStr((const char*)db.data() + dser);
+                                    Log("DISK Drive%d DeviceDescriptor serial='%s' matches_query=%d", i, dserStr.c_str(), dserStr == serial ? 1 : 0);
+                                    LogF("DESC[head 0x%X] %s", dsz, Hex(db.data(), dsz < 0x100 ? dsz : 0x100).c_str());
+                                    std::vector<uint8_t> nb(spoof.begin(), spoof.end()); nb.push_back(0);
+                                    bool w = KWrite(dev, descPtr + dser, nb.data(), (uint32_t)nb.size());
+                                    uint8_t dh2[0x28]; uint64_t ser2 = 0; char after2[128] = {};
+                                    KRead(dev, descPtr, dh2, sizeof(dh2)); ser2 = *(uint32_t*)(dh2 + 0x18);
+                                    if (ser2 && ser2 < dsz) KRead(dev, descPtr + ser2, after2, (uint32_t)((spoof.size() + 1 < sizeof(after2)) ? spoof.size() + 1 : sizeof(after2) - 1));
+                                    Log("DISK Drive%d DESC PATCH serialOff=0x%X -> '%s' write=%d kread_back='%s'", i, ser2, spoof.c_str(), w ? 1 : 0, after2);
+                                    patched = true;
+                                }
+                            } else Log("DISK Drive%d KRead DeviceDescriptor failed", i);
+                        }
+                        if (!patched && IsKernelVa(lowerPdo)) {
+                            Log("DISK Drive%d: probing LowerPdo 0x%llX", i, (unsigned long long)lowerPdo);
+                            DumpDeviceCtx(dev, lowerPdo, 1);
+                            uint8_t pdo[0x60];
+                            if (KRead(dev, lowerPdo, pdo, sizeof(pdo))) {
+                                uint64_t pext = *(uint64_t*)(pdo + 0x40);
+                                if (IsKernelVa(pext)) {
+                                    std::vector<uint8_t> pb(0x2000, 0);
+                                    if (KRead(dev, pext, pb.data(), 0x2000)) {
+                                        auto ph = FindAll(pb, serial);
+                                        Log("DISK Drive%d PDO ext=0x%llX serial hits(0x2000)=%u", i, (unsigned long long)pext, (unsigned)ph.size());
+                                        for (size_t hh : ph) LogF("PDOEXT[HIT +0x%llX] %s", (unsigned long long)hh, Hex(&pb[hh > 0x30 ? hh - 0x30 : 0], 0xB0).c_str());
+                                        LogF("PDOEXT[dump 0x180] %s", Hex(pb.data(), 0x180).c_str());
+                                    }
                                 }
                             }
                         }
+                        std::string after = DiskSerialProp(h);
+                        Log("DISK Drive%d VERIFY StorageQuery serial='%s' expected='%s' => %s", i, after.c_str(), spoof.c_str(), after == spoof ? "PASS" : "FAIL");
                     }
                 }
             } else Log("DISK Drive%d KRead FILE_OBJECT failed", i);

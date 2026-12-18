@@ -2,7 +2,7 @@ name: spufme-etdrv-probe2
 on:
   push:
     paths:
-      - 'etdrv/**'
+      - 'etdrv/etprobe*'
       - '.github/workflows/etdrv-probe2.yml'
   workflow_dispatch:
 jobs:
