@@ -1,5 +1,7 @@
 name: spufme-driver-per-code
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 jobs:
   probe:
@@ -8,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        code: ["0x80102040", "0x80102044", "0x80102054", "0x80102058", "0x8010205c", "0x80102068", "0x80106048", "0x8010604c", "0x80106050", "0x80106060", "0x8010a064"]
+        code: ["0xc3502000", "0xc3502004", "0xc3502580", "0xc3502808", "0xc3500e50", "0xc350a440"]
     name: probe-${{ matrix.code }}
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +21,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 2
         run: |
-          $id = '1fdb9b'
+          $id = 'de867f'
           $code = '${{ matrix.code }}'
           $d = Join-Path (Get-Location) "tests\$id"
           $exe = Join-Path $d "SPUFME_$id.exe"
