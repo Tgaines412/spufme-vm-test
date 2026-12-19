@@ -187,7 +187,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.24", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.25", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[5] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Blocklist / SAC \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 5; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -327,9 +327,9 @@ static bool AutoSetDword(const wchar_t* path, const wchar_t* name, DWORD val) {
     DWORD back = 0xFFFFFFFF;
     return r == ERROR_SUCCESS && RegGetDword(path, name, back) && back == val;
 }
-// Startup helper: if Memory integrity/VBS/Credential Guard or the Vulnerable Driver Blocklist are ON, offer to turn them
-// off and restart. Smart App Control cannot be changed programmatically, so in that case the app exits with instructions.
-// Returns true when the caller should exit (restart scheduled or manual SAC step required).
+// Startup helper: turns off Memory integrity/VBS/Credential Guard + Vulnerable Driver Blocklist, handles Microsoft's
+// reserved cross-certificate Code Integrity policy (renames the .cip and enables test signing), then restarts Windows.
+// Smart App Control cannot be changed programmatically -> manual instructions + exit.  Skipped with SPUFME_RESOLVE=1 / SPUFME_NO_AUTOFIX=1.
 static bool AutoPrepareProtections() {
     wchar_t ev[16] = L"";
     if (GetEnvironmentVariableW(L"SPUFME_RESOLVE", ev, 16) && ev[0] == L'1') return false;   // automated test hook
@@ -341,12 +341,23 @@ static bool AutoPrepareProtections() {
                (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\Lsa", L"LsaCfgFlags", v) && v != 0);
     bool blk = RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", v) && v != 0;
     bool sac = RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", L"VerifiedAndReputablePolicyState", v) && (v == 1 || v == 2);
-    if (!hvci && !vbs && !blk) return false;
+    std::wstring so; bool tsOn = RegGetStr(L"SYSTEM\\CurrentControlSet\\Control", L"SystemStartOptions", so) && so.find(L"TESTSIGNING") != std::wstring::npos;
+    const wchar_t* kBlockPolicy = L"C:\\Windows\\System32\\CodeIntegrity\\CIPolicies\\Reserved\\{8F9CB695-5D48-48D6-A329-7202B44607E3}.cip";
+    bool blockPol = GetFileAttributesW(kBlockPolicy) != INVALID_FILE_ATTRIBUTES;
+    bool bootOn = SecureBootOn();
+    if (!hvci && !vbs && !blk && !blockPol) return false;
+    if (hvci || vbs) { /* listed below */ }
+    // If the cross-cert policy is present and Secure Boot is on, Windows will refuse test signing / the policy stays: BIOS step first.
+    if (blockPol && bootOn) {
+        MessageBoxW(nullptr, L"Secure Boot is still ON in the BIOS.\n\nTurn Secure Boot OFF (or clear the Secure Boot keys) in the BIOS setup, then run Spufme again.", L"Spufme \u2014 Secure Boot", MB_OK | MB_ICONWARNING);
+        return true;
+    }
     std::wstring msg = L"Spufme needs these Windows protections OFF before it can load its kernel layer:\n\n";
     if (hvci || vbs) msg += L"  \u2022 Memory integrity / Core isolation (HVCI, VBS, Credential Guard)\n";
     if (blk) msg += L"  \u2022 Microsoft Vulnerable Driver Blocklist\n";
+    if (blockPol) msg += L"  \u2022 Microsoft Cross-Certificate Code Integrity policy (test signing enabled + blocking policy renamed; backup kept as .cip.bak)\n";
     if (sac) msg += L"  \u2022 Smart App Control (must be turned off manually in Windows Security)\n";
-    msg += L"\nDisable the settings above now?\n\nYes  =  disable them and restart Windows automatically\nNo   =  leave everything as it is and continue to Spufme";
+    msg += L"\nDisable the settings above now?\n\nYes  =  apply them and restart Windows automatically\nNo   =  leave everything as it is and continue to Spufme";
     if (MessageBoxW(nullptr, msg.c_str(), L"Spufme \u2014 prepare Windows", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1) != IDYES) return false;
     std::wstring log = L"prepare: ";
     if (hvci) { bool ok = AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", L"Enabled", 0); log += ok ? L"hvci=off " : L"hvci=FAILED "; }
@@ -357,9 +368,23 @@ static bool AutoPrepareProtections() {
         log += a ? L"vbs=off " : L"vbs=FAILED ";
     }
     if (blk) { bool ok = AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", 0); log += ok ? L"blocklist=off " : L"blocklist=FAILED "; }
+    if (blockPol) {
+        std::wstring bak = std::wstring(kBlockPolicy) + L".bak";
+        DeleteFileW(bak.c_str());
+        EnablePrivilege(SE_TAKE_OWNERSHIP_NAME); EnablePrivilege(SE_RESTORE_NAME); EnablePrivilege(SE_BACKUP_NAME);
+        RunHidden(L"takeown.exe /f \"" + std::wstring(kBlockPolicy) + L"\" /a", 20000);
+        RunHidden(L"icacls.exe \"" + std::wstring(kBlockPolicy) + L"\" /grant \"*S-1-5-32-544:F\"", 20000);
+        if (!MoveFileExW(kBlockPolicy, bak.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            RunHidden(L"cmd.exe /c move /Y \"" + std::wstring(kBlockPolicy) + L"\" \"" + bak + L"\"", 15000);
+        }
+        bool renamed = GetFileAttributesW(kBlockPolicy) == INVALID_FILE_ATTRIBUTES;
+        log += renamed ? L"policy=renamed " : L"policy=FAILED ";
+        if (renamed && !tsOn) { bool t = RunHidden(L"bcdedit.exe /set testsigning on", 15000); log += t ? L"testsign=on " : L"testsign=FAILED "; }
+        else if (renamed) log += L"testsign=already-on ";
+    }
     log += L"\r\n"; WriteThroughFile(DesktopLogPath(), W2U(log), false);
     if (sac) {
-        std::wstring m2 = L"Memory integrity / VBS / Blocklist changes were saved.\n\nSmart App Control cannot be changed by Spufme. Turn it off manually:\n\nWindows Security \u2192 App & browser control \u2192 Smart App Control \u2192 Off\n\nThen restart Windows and start Spufme again.";
+        std::wstring m2 = L"The other changes were saved, but Smart App Control cannot be changed by Spufme. Turn it off manually:\n\nWindows Security \u2192 App & browser control \u2192 Smart App Control \u2192 Off\n\nThen restart Windows and start Spufme again.";
         MessageBoxW(nullptr, m2.c_str(), L"Spufme \u2014 one manual step left", MB_OK | MB_ICONINFORMATION);
         return true;
     }
@@ -368,8 +393,6 @@ static bool AutoPrepareProtections() {
     RunHidden(L"shutdown.exe /r /t 10 /c \"Spufme: restarting to apply required settings\"", 15000);
     return true;
 }
-
-
 static void SetSummary(const std::wstring& t);
 static std::wstring IdleSummary() {
     if (!g_pf.admin) return L"Run as administrator";
