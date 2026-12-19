@@ -144,6 +144,23 @@ static int RunSysJobHelper() {
 
 // ---------------- MountedDevices volume labels (names only; binary mapping data is never altered) ----------------
 struct MntVal { std::wstring name; DWORD type = 0; std::vector<uint8_t> data; };
+// true when this binary blob is the arrival identity of a drive letter (active volume -> never touch)
+static bool MntBlobIsActive(const std::vector<uint8_t>& d) {
+    HKEY hk; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kMountedPath, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    bool act = false;
+    for (DWORD i = 0; !act; i++) {
+        wchar_t name[512]; DWORD nl = 512, type = 0, sz = 0;
+        LONG r = RegEnumValueW(hk, i, name, &nl, nullptr, &type, nullptr, &sz);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+        std::wstring nm(name, nl);
+        if (nm.rfind(L"\\DosDevices\\", 0) != 0 || type != REG_BINARY || sz != d.size()) continue;
+        std::vector<uint8_t> b(sz); nl = 512;
+        if (RegEnumValueW(hk, i, name, &nl, nullptr, &type, b.data(), &sz) == ERROR_SUCCESS && b == d) act = true;
+    }
+    RegCloseKey(hk); return act;
+}
+// Only stale/historical \??\Volume{GUID} labels (not referenced by any drive-letter mapping) are returned.
 static std::vector<MntVal> EnumMountedVolumeVals() {
     std::vector<MntVal> out; HKEY hk;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kMountedPath, 0, KEY_READ, &hk) != ERROR_SUCCESS) return out;
@@ -154,11 +171,13 @@ static std::vector<MntVal> EnumMountedVolumeVals() {
         if (r != ERROR_SUCCESS) continue;
         std::wstring nm(name, nl);
         if (nm.rfind(L"\\??\\Volume{", 0) != 0 || nm.empty() || nm.back() != L'}') continue;
-        if (type != REG_BINARY || sz < 12 || sz > 4096) continue;
+        if (type != REG_BINARY || (sz != 12 && sz != 24)) continue;
         std::vector<uint8_t> d(sz); nl = 512;
         r = RegEnumValueW(hk, i, name, &nl, nullptr, &type, d.data(), &sz);
         if (r != ERROR_SUCCESS) continue;
-        d.resize(sz); out.push_back({ nm, type, d });
+        d.resize(sz);
+        if (MntBlobIsActive(d)) continue;            // active volume mapping: never touched
+        out.push_back({ nm, type, d });
     }
     RegCloseKey(hk); return out;
 }
@@ -179,7 +198,7 @@ static Phase1Res DoMountedApply(Prof& prof) {
     }
     for (auto& v : cur) {
         bool seen = false; for (auto& u : used) if (u == v.name) { seen = true; break; }
-        if (!seen) { MntTgt t; t.orig = v.name; t.cur = v.name; t.data = v.data; list.push_back(t); }
+        if (!seen && !MntBlobIsActive(v.data)) { MntTgt t; t.orig = v.name; t.cur = v.name; t.data = v.data; list.push_back(t); }
     }
     if (list.empty()) { prof.mnts.clear(); r.detail = L"no mounted volume IDs found on this system"; return r; }
     r.any = true;
@@ -246,7 +265,14 @@ static bool VerifyMounted(const Prof& prof, std::wstring& detail) {
 
 // ---------------- USBSTOR / USB serial instance names ----------------
 struct UsbInst { std::wstring parent, name; bool stor = false; };
-static std::vector<UsbInst> EnumUsbSerialInstances() {
+typedef DWORD (WINAPI* pCMLocateFn)(void*, const wchar_t*, ULONG);
+static bool IsDevNodeActive(const std::wstring& instId) {
+    static pCMLocateFn fn = nullptr; static bool tried = false;
+    if (!tried) { tried = true; HMODULE m = LoadLibraryW(L"cfgmgr32.dll"); if (m) fn = (pCMLocateFn)GetProcAddress(m, "CM_Locate_DevNodeW"); }
+    if (!fn) return false;
+    void* dn = nullptr; return fn(&dn, instId.c_str(), 0) == 0;   // CR_SUCCESS
+}
+static std::vector<UsbInst> EnumUsbSerialInstances(int* activeSkips = nullptr) {
     std::vector<UsbInst> out;
     struct Root { const wchar_t* path; bool stor; };
     Root roots[2] = { { kUsbStorRoot, true }, { kUsbRoot, false } };
@@ -265,16 +291,22 @@ static std::vector<UsbInst> EnumUsbSerialInstances() {
                 wchar_t inst[512]; DWORD il = 512;
                 if (RegEnumKeyExW(hm, j, inst, &il, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
                 std::wstring nm(inst, il);
+                std::wstring devId;
                 if (rt.stor) {
-                    if (nm.size() < 8) continue;
-                    if (!(nm[nm.size() - 2] == L'&' && nm[nm.size() - 1] == L'0')) continue;
-                    std::wstring ser = nm.substr(0, nm.size() - 2);
+                    size_t amp = nm.rfind(L'&');
+                    if (amp == std::wstring::npos || amp < 4 || amp + 2 > nm.size()) continue;
+                    std::wstring suf = nm.substr(amp + 1);
+                    bool digits = !suf.empty() && suf.size() <= 3; for (wchar_t c : suf) if (c < L'0' || c > L'9') digits = false;
+                    if (!digits) continue;
+                    std::wstring ser = nm.substr(0, amp);
                     if (ser.find(L'&') != std::wstring::npos) continue;
-                    out.push_back({ parent, nm, true });
+                    devId = L"USBSTOR\\" + m + L"\\" + nm;
                 } else {
                     if (nm.size() < 4 || nm.find(L'&') != std::wstring::npos) continue;
-                    out.push_back({ parent, nm, false });
+                    devId = L"USB\\" + m + L"\\" + nm;
                 }
+                if (IsDevNodeActive(devId)) { if (activeSkips) (*activeSkips)++; continue; }   // attached device: leave untouched
+                out.push_back({ parent, nm, rt.stor });
             }
             RegCloseKey(hm);
         }
@@ -284,7 +316,14 @@ static std::vector<UsbInst> EnumUsbSerialInstances() {
 }
 static std::wstring UsbSerialOf(const std::wstring& parent, const std::wstring& nm) {
     bool stor = parent.find(L"\\USBSTOR\\") != std::wstring::npos;
-    if (stor && nm.size() > 2 && nm[nm.size() - 2] == L'&' && nm[nm.size() - 1] == L'0') return nm.substr(0, nm.size() - 2);
+    if (stor) {
+        size_t amp = nm.rfind(L'&');
+        if (amp != std::wstring::npos && amp >= 4) {
+            std::wstring suf = nm.substr(amp + 1);
+            bool digits = !suf.empty() && suf.size() <= 3; for (wchar_t c : suf) if (c < L'0' || c > L'9') digits = false;
+            if (digits) return nm.substr(0, amp);
+        }
+    }
     return nm;
 }
 static std::wstring GenSpoofSerial(const std::wstring& oser) {
@@ -305,9 +344,14 @@ static Phase1Res DoUsbApply(Prof& prof) {
         for (auto& e : list) if (e.parent == parent && (e.cur == nm || e.orig == nm)) return true;
         return false;
     };
-    for (auto& f : EnumUsbSerialInstances())
+    int activeSkips = 0;
+    for (auto& f : EnumUsbSerialInstances(&activeSkips))
         if (!known(f.parent, f.name)) { RenameTgt t; t.parent = f.parent; t.orig = f.name; t.cur = f.name; list.push_back(t); }
-    if (list.empty()) { prof.usbRenames.clear(); r.detail = L"no removable USB serial instance found on this system"; return r; }
+    if (list.empty()) {
+        prof.usbRenames.clear();
+        r.detail = activeSkips > 0 ? L"active USB device left unchanged (unplug it to rename its history record on the next Apply)" : L"no removable USB serial instance found on this system";
+        return r;
+    }
     r.any = true;
     std::vector<std::pair<std::wstring, std::wstring>> smap;
     std::vector<std::wstring> newNames(list.size());

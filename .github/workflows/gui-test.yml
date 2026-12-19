@@ -100,12 +100,14 @@ jobs:
             Say "SYSLIKE_FILES[$tag]=" + ($drv -join ',')
           }
           $seed = @"
-@echo off
-reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_Test&Prod_Stick&Rev_1.00\SN1234567890&0" /v FriendlyName /t REG_SZ /d "Test USB Stick" /f > nul
-reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_Test&Prod_Flash&Rev_2.00\AB12CD34EF56&0" /v FriendlyName /t REG_SZ /d "Test Flash" /f > nul
-reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_1234&PID_5678\SN1234567890" /v FriendlyName /t REG_SZ /d "Test USB Device" /f > nul
-echo seeded > C:\Windows\Temp\seedusb.done
-"@
+          @echo off
+          reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_Test&Prod_Stick&Rev_1.00\SN1234567890&0" /v FriendlyName /t REG_SZ /d "Test USB Stick" /f > nul
+          reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_Test&Prod_Flash&Rev_2.00\AB12CD34EF56&0" /v FriendlyName /t REG_SZ /d "Test Flash" /f > nul
+          reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_1234&PID_5678\SN1234567890" /v FriendlyName /t REG_SZ /d "Test USB Device" /f > nul
+          reg add "HKLM\SYSTEM\MountedDevices" /v "\??\Volume{11111111-2222-4333-8444-555555555555}" /t REG_BINARY /d 0102030405060708090a0b0c /f > nul
+          reg add "HKLM\SYSTEM\MountedDevices" /v "\??\Volume{22222222-3333-4444-8555-666666666666}" /t REG_BINARY /d 444d494f3a49443a00112233445566778899aabbccddeeff /f > nul
+          echo seeded > C:\Windows\Temp\seedusb.done
+          "@
           Set-Content -Path "$env:WINDIR\Temp\seedusb.cmd" -Value $seed -Encoding ASCII
           Remove-Item "$env:WINDIR\Temp\seedusb.done" -ErrorAction SilentlyContinue
           schtasks.exe /Create /TN SeedUsb /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c $env:WINDIR\Temp\seedusb.cmd" /F | Out-Null
@@ -164,6 +166,7 @@ echo seeded > C:\Windows\Temp\seedusb.done
             try { Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop | ForEach-Object { Say "RAM[$tag]=$($_.DeviceLocator) | $($_.SerialNumber) | $($_.PartNumber) | $($_.Manufacturer)" } } catch { Say "RAM[$tag]=err $($_.Exception.Message)" }
             try { Say ("CHASSIS[$tag]=" + (Get-CimInstance Win32_SystemEnclosure -ErrorAction Stop).SerialNumber) } catch { Say "CHASSIS[$tag]=err $($_.Exception.Message)" }
             try { $md = Get-Item 'HKLM:\SYSTEM\MountedDevices'; Say ("MOUNT[$tag]=" + (($md.GetValueNames() | Where-Object { $_ -like '\??\Volume{*' }) -join ' ; ')) } catch { Say "MOUNT[$tag]=err $($_.Exception.Message)" }
+            try { $md = Get-Item 'HKLM:\SYSTEM\MountedDevices'; Say ("DOSDEV[$tag]=" + (($md.GetValueNames() | Where-Object { $_ -like '\DosDevices\*' } | ForEach-Object { "$_=" + [BitConverter]::ToString($md.GetValue($_)) }) -join ' ; ')) } catch { Say "DOSDEV[$tag]=err $($_.Exception.Message)" }
             try { $u = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR' -ErrorAction SilentlyContinue | ForEach-Object { $m = $_.PSChildName; Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { "$m\$($_.PSChildName)" } }); Say ("USBSTOR[$tag]=" + ($u -join ' ; ')) } catch { Say "USBSTOR[$tag]=err $($_.Exception.Message)" }
             try { $u = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -notmatch '&MI_' } | ForEach-Object { $m = $_.PSChildName; Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { "$m\$($_.PSChildName)" } }); Say ("USB[$tag]=" + ($u -join ' ; ')) } catch { Say "USB[$tag]=err $($_.Exception.Message)" }
           }

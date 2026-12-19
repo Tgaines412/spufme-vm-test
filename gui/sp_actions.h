@@ -562,18 +562,18 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     Trace(L"mounted begin");
     // ---------- MountedDevices volume labels (names only; mapping data never altered) ----------
     {
-        Phase1Res mr = DoMountedApply(prof);
+        Phase1Res mr; if (bootMode) { mr.any = false; mr.detail = L"not applied in boot mode"; } else mr = DoMountedApply(prof);
         Trace(L"mounted done ok=%d fail=%d any=%d", mr.ok, mr.fail, mr.any ? 1 : 0);
-        if (!mr.any) { setL(L_MOUNT, ST_NA, L"no mounted volume IDs found"); ui->OnDetail(L"Mounted Volume ID : no mounted volume IDs found on this system"); }
+        if (!mr.any) { setL(L_MOUNT, ST_NA, bootMode ? L"boot mode" : L"no stale volume labels"); ui->OnDetail(L"Mounted Volume ID : " + (mr.detail.empty() ? L"no stale volume labels" : mr.detail)); }
         else if (mr.fail == 0) { setL(L_MOUNT, ST_PASS, std::to_wstring(mr.ok) + L" volume label(s)"); ui->OnDetail(L"Mounted Volume ID : " + mr.detail + L"  (registry names verified; mapping data unchanged; clears on restart)"); ui->OnLog(L"mounted volume labels updated"); }
         else { setL(L_MOUNT, ST_FAIL, std::to_wstring(mr.fail) + L" of " + std::to_wstring(mr.ok + mr.fail) + L" failed"); ui->OnDetail(L"Mounted Volume ID : " + mr.detail + (mr.why.empty() ? L"" : L"  (" + mr.why + L")")); }
     }
     Trace(L"usb begin");
     // ---------- USBSTOR / USB serial instance names ----------
     {
-        Phase1Res ur = DoUsbApply(prof);
+        Phase1Res ur; if (bootMode) { ur.any = false; ur.detail = L"not applied in boot mode"; } else ur = DoUsbApply(prof);
         Trace(L"usb done ok=%d fail=%d any=%d", ur.ok, ur.fail, ur.any ? 1 : 0);
-        if (!ur.any) { setL(L_USB, ST_NA, L"no USB serial instance found"); ui->OnDetail(L"USB Serial     : no removable USB storage / serial instance found on this system"); }
+        if (!ur.any) { setL(L_USB, ST_NA, bootMode ? L"boot mode" : L"no offline USB serial"); ui->OnDetail(L"USB Serial     : " + (ur.detail.empty() ? L"no removable USB storage / serial instance found on this system" : ur.detail)); }
         else if (ur.fail == 0) { setL(L_USB, ST_PASS, std::to_wstring(ur.ok) + L" USB serial(s)"); ui->OnDetail(L"USB Serial     : " + ur.detail + L"  (registry readback verified; clears on restart)"); ui->OnLog(L"USB serial names updated"); }
         else { setL(L_USB, ST_FAIL, std::to_wstring(ur.fail) + L" of " + std::to_wstring(ur.ok + ur.fail) + L" failed"); ui->OnDetail(L"USB Serial     : " + ur.detail + (ur.why.empty() ? L"" : L"  (" + ur.why + L")")); }
     }

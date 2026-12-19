@@ -581,6 +581,7 @@ static void PutWStr(std::vector<uint8_t>& b, const std::wstring& w) { PutU32(b, 
 static void PutBytes(std::vector<uint8_t>& b, const std::vector<uint8_t>& v) { PutU32(b, (uint32_t)v.size()); b.insert(b.end(), v.begin(), v.end()); }
 static void PutStr(std::vector<uint8_t>& b, const std::string& s) { PutU32(b, (uint32_t)s.size()); b.insert(b.end(), s.begin(), s.end()); }
 struct BReader { const std::vector<uint8_t>& b; size_t p = 0; bool ok = true;
+    size_t Rem() const { return p <= b.size() ? b.size() - p : 0; }
     uint32_t U32() { if (p + 4 > b.size()) { ok = false; return 0; } uint32_t v = 0; for (int i = 0; i < 4; i++) v |= (uint32_t)b[p + i] << (8 * i); p += 4; return v; }
     uint64_t U64() { if (p + 8 > b.size()) { ok = false; return 0; } uint64_t v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)b[p + i] << (8 * i); p += 8; return v; }
     std::wstring WStr() { uint32_t n = U32(); if (!ok || p + (size_t)n * 2 > b.size()) { ok = false; return L""; } std::wstring w((const wchar_t*)(b.data() + p), n); p += (size_t)n * 2; return w; }
@@ -655,6 +656,8 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
     pr.lastComputerName = r.WStr();
     uint32_t nv = r.U32(); pr.lastVols.clear();
     for (uint32_t i = 0; i < nv && r.ok; i++) { VolTgt v; v.drive = r.WStr(); v.orig = r.U32(); v.spoof = r.U32(); pr.lastVols.push_back(v); }
+    // fields appended in 1.21 are optional so a 1.20 profile still loads
+    if (r.ok && r.Rem() < 4) return true;
     uint32_t nu = r.U32(); pr.usbRenames.clear();
     for (uint32_t i = 0; i < nu && r.ok; i++) { RenameTgt u; u.parent = r.WStr(); u.orig = r.WStr(); u.cur = r.WStr(); pr.usbRenames.push_back(u); }
     uint32_t nm = r.U32(); pr.mnts.clear();
