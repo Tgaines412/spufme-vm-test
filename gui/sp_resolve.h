@@ -215,9 +215,25 @@ static bool PdbEnsureCached(const std::wstring& cacheDir, const PeDebug& pe, std
     if (valid(outPath)) return true;
     DeleteFileW(outPath.c_str());
     std::wstring url = L"https://msdl.microsoft.com/download/symbols/" + pe.pdbName + L"/" + U2W(pe.key) + L"/" + pe.pdbName;
+    // Try three independent download paths: certutil, Windows curl.exe, PowerShell Invoke-WebRequest.
+    int attempts = 0;
+    std::wstring detail;
     RunHidden(L"certutil.exe -urlcache -split -f \"" + url + L"\" \"" + outPath + L"\"", 120000);
+    attempts++;
     if (valid(outPath)) return true;
-    why = L"download failed: " + pe.pdbName;
+    { WIN32_FILE_ATTRIBUTE_DATA fa{}; if (GetFileAttributesExW(outPath.c_str(), GetFileExInfoStandard, &fa)) detail += L" certutil_bytes=" + std::to_wstring(fa.nFileSizeLow); else detail += L" certutil=no-file"; }
+    DeleteFileW(outPath.c_str());
+    RunHidden(L"curl.exe -L -s -S --max-time 110 -o \"" + outPath + L"\" \"" + url + L"\"", 125000);
+    attempts++;
+    if (valid(outPath)) return true;
+    { WIN32_FILE_ATTRIBUTE_DATA fa{}; if (GetFileAttributesExW(outPath.c_str(), GetFileExInfoStandard, &fa)) detail += L" curl_bytes=" + std::to_wstring(fa.nFileSizeLow); else detail += L" curl=no-file"; }
+    DeleteFileW(outPath.c_str());
+    std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"try { Invoke-WebRequest -Uri '" + url + L"' -OutFile '" + outPath + L"' -UseBasicParsing -TimeoutSec 100 -ErrorAction Stop } catch { exit 1 }\"";
+    RunHidden(ps, 115000);
+    attempts++;
+    if (valid(outPath)) return true;
+    { WIN32_FILE_ATTRIBUTE_DATA fa{}; if (GetFileAttributesExW(outPath.c_str(), GetFileExInfoStandard, &fa)) detail += L" ps_bytes=" + std::to_wstring(fa.nFileSizeLow); else detail += L" ps=no-file"; }
+    why = L"download failed: " + pe.pdbName + L" key=" + U2W(pe.key) + L" url=" + url + detail + L" attempts=" + std::to_wstring(attempts);
     return false;
 }
 
