@@ -63,70 +63,23 @@ static int RunSivProbeCli() {
     }
     ProbePost(rs);
 
-    ProbeIoctl(kl, L"t1", 0x100000, 0x400, true);
-    ProbeIoctl(kl, L"t2", 0x100000, 0x400, false);
-    ProbeIoctl(kl, L"t3", 0x100000, 0x10000, true);
-    ProbeIoctl(kl, L"t4", 0x100000, 0x100000, true);
-    ProbeIoctl(kl, L"t5", 0x100000, 0x400000, true);
-    ProbeIoctl(kl, L"t6", 0xF0000, 0x10000, true);
-    ProbeIoctl(kl, L"t7", 0xF0000, 0x400, false);
-    for (size_t i = 0; i < kl.ranges.size() && i < 6; i++) {
-        auto& r = kl.ranges[i];
-        uint32_t n = (uint32_t)(r.size >= 0x400000 ? 0x400000 : (r.size >= 0x400 ? (r.size & ~0xFFFu) : 0));
-        if (n >= 0x400 && n <= 0x400000) {
-            wchar_t tag[32]; swprintf(tag, 32, L"r%u", (unsigned)i);
-            ProbeIoctl(kl, tag, r.base, n > 0x400000 ? 0x400000 : n, true);
-            if (r.size > 0x400000) { swprintf(tag, 32, L"r%uend", (unsigned)i); ProbeIoctl(kl, tag, r.base + r.size - 0x400000, 0x400000, true); }
-        }
-    }
-
-    uint64_t smbPhys = 0; uint32_t smbLen = 0; std::vector<uint8_t> tbl;
-    {
-        uint64_t t0 = GetTickCount64();
-        bool f = kl.FindSmbiosTable(smbPhys, smbLen, tbl);
-        wchar_t s[200]; swprintf(s, 200, L"smbios found=%d phys=%llX len=%u ms=%llu type1=%d", f ? 1 : 0, (unsigned long long)smbPhys, smbLen, (unsigned long long)(GetTickCount64() - t0), f ? WalkSmbios(tbl).type1 : -1);
-        ProbePost(s);
-    }
-    {
-        uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (buf) {
-            std::vector<uint8_t> pat(24), npat(24); RandFill(pat.data(), 24); npat = pat; npat[0] ^= 0x5A; npat[8] ^= 0xA5; npat[16] ^= 0x3C;
-            memcpy(buf + 0x800, pat.data(), 24);
-            ProbePost(L"scan24 begin");
-            uint64_t t0 = GetTickCount64();
-            std::vector<uint64_t> hits; std::wstring why;
-            bool sc = kl.ScanPhys(pat, hits, 24, why);
-            wchar_t s[240]; swprintf(s, 240, L"scan24 ok=%d hits=%u why=%ls ms=%llu", sc ? 1 : 0, (unsigned)hits.size(), why.c_str(), (unsigned long long)(GetTickCount64() - t0));
-            ProbePost(s);
-            if (sc) {
-                t0 = GetTickCount64();
-                bool w = true; for (uint64_t h : hits) if (!kl.PhysWriteVerify(h, npat.data(), 24)) { w = false; break; }
-                bool ch = memcmp(buf + 0x800, npat.data(), 24) == 0;
-                for (uint64_t h : hits) kl.PhysWrite(h, pat.data(), 24);
-                bool rs2 = memcmp(buf + 0x800, pat.data(), 24) == 0;
-                swprintf(s, 240, L"write24 w=%d changed=%d restored=%d ms=%llu", w ? 1 : 0, ch ? 1 : 0, rs2 ? 1 : 0, (unsigned long long)(GetTickCount64() - t0));
-                ProbePost(s);
-            }
-            VirtualFree(buf, 0, MEM_RELEASE);
-        }
-    }
-    uint32_t vOrig = 0, vSpoof = 0; std::wstring vWhy;
-    {
-        ProbePost(L"volume test begin");
-        uint64_t t0 = GetTickCount64();
-        bool ok = kl.PatchVolumeSerial('C', vOrig, vSpoof, vWhy);
-        wchar_t s[240]; swprintf(s, 240, L"volume C: ok=%d orig=%08X spoof=%08X why=%ls ms=%llu", ok ? 1 : 0, vOrig, vSpoof, vWhy.c_str(), (unsigned long long)(GetTickCount64() - t0));
-        ProbePost(s);
-    }
-    {
-        ProbePost(L"restart test begin");
-        uint64_t t0 = GetTickCount64();
-        bool rr = kl.RestartDriver();
-        wchar_t s[200]; swprintf(s, 200, L"restart ok=%d err=%lu ms=%llu", rr ? 1 : 0, (unsigned long)GetLastError(), (unsigned long long)(GetTickCount64() - t0));
-        ProbePost(s);
-        uint64_t l2 = kl.ReadMsr(0xC0000082);
-        ProbePost(L"msr after restart=" + HexW(l2));
-    }
+    ProbeIoctl(kl, L"s1", 0x100000, 0x1000, true);
+    ProbeIoctl(kl, L"s2", 0x100000, 0x2000, true);
+    ProbeIoctl(kl, L"s3", 0x100000, 0x4000, true);
+    ProbeIoctl(kl, L"s4", 0x100000, 0x8000, true);
+    ProbeIoctl(kl, L"s5", 0x100000, 0x10000, true);
+    ProbeIoctl(kl, L"s6", 0x110000, 0x10000, true);
+    ProbeIoctl(kl, L"s7", 0x200000, 0x10000, true);
+    ProbeIoctl(kl, L"s8", 0x300000, 0x10000, true);
+    ProbeIoctl(kl, L"s9", 0x400000, 0x10000, true);
+    ProbeIoctl(kl, L"s10", 0x1000000, 0x10000, true);
+    ProbeIoctl(kl, L"s11", 0x200000, 0x200000, true);
+    ProbeIoctl(kl, L"s12", 0x100000, 0x200000, true);
+    ProbeIoctl(kl, L"b1", 0x100000, 0x10000, false);
+    ProbeIoctl(kl, L"b2", 0x110000, 0x10000, false);
+    ProbeIoctl(kl, L"b3", 0x200000, 0x40000, false);
+    ProbeIoctl(kl, L"b4", 0x100000, 0x40000, false);
+    ProbeIoctl(kl, L"b5", 0x100000, 0x400, false);
     kl.Unload();
     ProbePost(L"probe end ok");
     return 0;
