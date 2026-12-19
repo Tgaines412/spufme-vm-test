@@ -390,8 +390,18 @@ static bool PatchVolumeSerial(HANDLE dev, wchar_t letter, uint32_t& origOut, uin
     uint8_t fo[0x18]; if (!KRead(dev, fobj, fo, sizeof(fo))) { CloseHandle(h); why = L"file object unreadable"; return false; }
     uint64_t dobj = *(uint64_t*)(fo + 0x08), vpb = *(uint64_t*)(fo + 0x10);
     CloseHandle(h);
+    if (!IsKernelVa(dobj)) { why = L"no device object"; return false; }
+    // Some volume opens leave FILE_OBJECT.Vpb empty: walk DEVICE_OBJECT.Vpb then the attached-device stack.
+    uint64_t d = dobj;
+    for (int i = 0; i < 10 && !IsKernelVa(vpb); i++) {
+        uint64_t v = 0; if (!KRead64(dev, d + 0x38, v)) break;
+        if (IsKernelVa(v)) { vpb = v; break; }
+        uint64_t att = 0; if (!KRead64(dev, d + 0x18, att) || !IsKernelVa(att)) break;
+        d = att;
+    }
     if (!IsKernelVa(vpb)) { why = L"no vpb"; return false; }
-    uint64_t vdev = 0; if (!KRead64(dev, vpb + 0x08, vdev) || vdev != dobj) { why = L"vpb device mismatch"; return false; }
+    uint32_t vh = 0; if (!KRead32(dev, vpb, vh)) { why = L"vpb unreadable"; return false; }
+    if ((vh & 0xFFFF) != 3) { wchar_t b[64]; swprintf(b, 64, L"vpb type %u", vh & 0xFFFF); why = b; return false; }
     uint32_t cur = 0; if (!KRead32(dev, vpb + 0x18, cur)) { why = L"vpb serial unreadable"; return false; }
     wchar_t root[8]; swprintf(root, 8, L"%c:\\", letter);
     DWORD vs = 0; if (!GetVolumeInformationW(root, nullptr, 0, &vs, nullptr, nullptr, nullptr, 0)) { why = L"query failed"; return false; }

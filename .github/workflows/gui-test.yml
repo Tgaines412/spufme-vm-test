@@ -133,10 +133,10 @@ jobs:
           $applyEn = [W]::IsWindowEnabled([W]::Find($top, 1001))
           Say "apply_enabled_after_ack=$applyEn"
           function ExtraChecks($tag) {
-            try { Say "VOL[$tag]=" + ((cmd /c vol C: 2>&1 | Out-String) -replace '\s+', ' ').Trim() } catch { Say "VOL[$tag]=err $($_.Exception.Message)" }
-            Say "SUS[$tag]=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -ErrorAction SilentlyContinue).SusClientId
-            Say "DP[$tag]=" + [BitConverter]::ToString((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).DigitalProductId)
-            Say "CNAME[$tag]=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue).ComputerName + " / " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName' -ErrorAction SilentlyContinue).ComputerName + " / " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction SilentlyContinue).Hostname
+            try { Say ("VOL[$tag]=" + ((cmd /c vol C: 2>&1 | Out-String) -replace '\s+', ' ').Trim()) } catch { Say "VOL[$tag]=err $($_.Exception.Message)" }
+            Say ("SUS[$tag]=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -ErrorAction SilentlyContinue).SusClientId)
+            Say ("DP[$tag]=" + [BitConverter]::ToString((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).DigitalProductId))
+            Say ("CNAME[$tag]=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue).ComputerName + " / " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName' -ErrorAction SilentlyContinue).ComputerName + " / " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction SilentlyContinue).Hostname)
             Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY' -ErrorAction SilentlyContinue | ForEach-Object {
               $m = $_.PSChildName
               Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
@@ -145,7 +145,7 @@ jobs:
               }
             }
             try { Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop | ForEach-Object { Say "RAM[$tag]=$($_.DeviceLocator) | $($_.SerialNumber) | $($_.PartNumber) | $($_.Manufacturer)" } } catch { Say "RAM[$tag]=err $($_.Exception.Message)" }
-            try { Say "CHASSIS[$tag]=" + (Get-CimInstance Win32_SystemEnclosure -ErrorAction Stop).SerialNumber } catch { Say "CHASSIS[$tag]=err $($_.Exception.Message)" }
+            try { Say ("CHASSIS[$tag]=" + (Get-CimInstance Win32_SystemEnclosure -ErrorAction Stop).SerialNumber) } catch { Say "CHASSIS[$tag]=err $($_.Exception.Message)" }
           }
           Say "==== INDEPENDENT CHECKS BEFORE APPLY ===="
           ExtraChecks "before"
