@@ -1029,6 +1029,33 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
             if (KRead64(dev, ext + 0x470, ctrl) && IsPoolVa(ctrl)) HandleNvmeController(dev, h, ctrl, serial, spoof, p0);
         }
         if (p0) Log("UNITEXT-HEAD %s: tagged extension handled at PDO ext", label);
+        // _RAID_UNIT_EXTENSION +0x0DE8 = IdentifyNamespaceData (NVME_IDENTIFY_NAMESPACE_DATA*)
+        // StorBuildNVMeSerialNumber reads NGUID at [IdentifyNamespaceData+0x68] (16 B) / EUI64 at +0x78.
+        if (IsKernelVa(ext)) {
+            uint64_t insVa = 0;
+            if (KRead64(dev, ext + 0xDE8, insVa)) {
+                Log("UNIT-IDENTNS %s ext+0xDE8=0x%llX", label, (unsigned long long)insVa);
+                if (IsPoolVa(insVa)) {
+                    std::vector<uint8_t> idb(0x1000, 0);
+                    if (KRead(dev, insVa, idb.data(), (uint32_t)idb.size())) {
+                        Log("UNIT-IDENTNS head64=[%s]", Hex(idb.data(), 64).c_str());
+                        Log("UNIT-IDENTNS NGUID@+0x68=[%s] EUI64@+0x78=[%s]", Hex(idb.data() + 0x68, 16).c_str(), Hex(idb.data() + 0x78, 8).c_str());
+                        uint8_t ng[16], ngS[16];
+                        if (ParseNguidSerial(serial, ng) && ParseNguidSerial(spoof, ngS)) {
+                            if (memcmp(idb.data() + 0x68, ng, 16) == 0) {
+                                bool w = KWrite(dev, insVa + 0x68, ngS, 16);
+                                std::string after; bool qok = SerialQuery(h, after);
+                                bool good = qok && after == spoof;
+                                Log("UNIT-IDENTNS PATCH NGUID@+0x68 va=0x%llX write=%d requery='%s' => %s", (unsigned long long)(insVa + 0x68), w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+                                if (good) p0 = true; else KWrite(dev, insVa + 0x68, ng, 16);
+                            } else {
+                                Log("UNIT-IDENTNS NGUID@+0x68 mismatch: want %02x%02x%02x%02x got %02x%02x%02x%02x", ng[0], ng[1], ng[2], ng[3], idb[0x68], idb[0x69], idb[0x6a], idb[0x6b]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // distinctive strings from the STORAGE_DEVICE_DESCRIPTOR
         auto report = [&](const std::string& pat, const char* what, size_t nv) -> std::vector<size_t> {
             if (pat.size() < 3) return {};
