@@ -196,6 +196,7 @@ struct KernelLayer {
     int restarts = 0;
     bool rangesTried = false;
     std::vector<PhysRange> ranges;
+    std::wstring diag;
 
     bool OpenDev() {
         auto paths = DevicePaths();
@@ -210,6 +211,7 @@ struct KernelLayer {
                 e0 = GetLastError();
             }
             Trace(L"driver: open path %u failed err=%lu", (unsigned)pi, (unsigned long)e0);
+            diag += L" p" + std::to_wstring(pi) + L"=" + std::to_wstring(e0);
             lastErr = e0;
         }
         SetLastError(lastErr);
@@ -217,7 +219,7 @@ struct KernelLayer {
     }
 
     bool Load() {
-        lastCode = 0;
+        lastCode = 0; diag.clear();
         Trace(L"driver: load begin");
         std::vector<uint8_t> img;
         if (!LoadPayload(img)) { lastCode = 0xE001; Trace(L"driver: payload decrypt failed"); return false; }
@@ -245,6 +247,12 @@ struct KernelLayer {
         Trace(L"driver: service created; starting");
         BOOL sok = StartServiceW(h, 0, nullptr); DWORD se = sok ? 0 : GetLastError();
         Trace(L"driver: start ok=%d err=%lu", sok ? 1 : 0, (unsigned long)se);
+        {
+            SERVICE_STATUS_PROCESS ssp{}; DWORD need = 0;
+            if (QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &need))
+                diag += L" svc=" + std::to_wstring(ssp.dwCurrentState) + L"/" + std::to_wstring(ssp.dwWin32ExitCode) + L"/" + std::to_wstring(ssp.dwServiceSpecificExitCode);
+            else diag += L" svcq=" + std::to_wstring(GetLastError());
+        }
         CloseServiceHandle(h);
         if (!sok && se != ERROR_SERVICE_ALREADY_RUNNING) {
             lastCode = se; CloseServiceHandle(scm);

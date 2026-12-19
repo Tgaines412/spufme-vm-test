@@ -30,7 +30,7 @@ static int RunSivProbeCli() {
     if (!kc.ok) { ProbePost(L"probe end: unsupported build"); return 1; }
     KernelLayer kl;
     bool up = kl.Load();
-    ProbePost(L"load ok=" + std::to_wstring(up ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode));
+    ProbePost(L"load ok=" + std::to_wstring(up ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode) + L" diag:" + kl.diag);
     if (!up) { ProbePost(L"probe end: load failed"); return 1; }
 
     uint64_t lstar = kl.ReadMsr(0xC0000082);
