@@ -246,6 +246,8 @@ jobs:
           if ($alive -gt 0) { Get-Process -Name spufme -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} } }
           Leftovers "after_exit"
           $script:rep | Out-File -Encoding utf8 artifacts\report.txt
+          try { $repTxt = ($script:rep -join "`r`n"); Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-report") -Method Post -Body $repTxt -TimeoutSec 60 -ErrorAction Stop | Out-Null } catch {}
+          try { $logTxt = Get-Content "$env:USERPROFILE\Desktop\spufme-log.txt" -Raw -ErrorAction SilentlyContinue; if ($logTxt) { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-desklog") -Method Post -Body $logTxt -TimeoutSec 60 -ErrorAction Stop | Out-Null } } catch {}
           exit 0
       - name: collect
         if: always()
