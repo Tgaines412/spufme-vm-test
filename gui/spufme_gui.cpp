@@ -57,11 +57,14 @@ static const COLORREF C_PANEL = RGB(19, 23, 30);
 static const COLORREF C_PANEL_BORDER = RGB(48, 57, 72);
 
 static const wchar_t* kBannerText = L"Kernel layer unavailable on this machine \u2014 spoof will be partial. Do not launch game.";
+static bool VbsOn();
 static const wchar_t* kPanelText =
     L"BEFORE YOU CLICK APPLY SPOOF \u2014 turn these OFF, then Start \u2192 Power \u2192 Restart:\r\n"
     L"     \u2022  Memory integrity  \u2014  Windows Security \u2192 Device security \u2192 Core isolation\r\n"
     L"     \u2022  Microsoft Vulnerable Driver Blocklist  \u2014  same page (bottom toggle)\r\n"
     L"     \u2022  Smart App Control  \u2014  Windows Security \u2192 App & browser control \u2192 Smart App Control\r\n"
+    L"     \u2022  Virtualization-Based Security / Hyper-V  \u2014  Windows features: untick Hyper-V, Virtual Machine Platform, Windows Hypervisor Platform;\r\n"
+    L"        then in an admin terminal:  bcdedit /set hypervisorlaunchtype off   (and VT-x / SVM off in BIOS if available)\r\n"
     L"     \u2022  Secure Boot  \u2014  BIOS / UEFI setup  (Boot \u2192 Secure Boot \u2192 Disabled)\r\n"
     L"Games that require Secure Boot or TPM will not launch while these are off.";
 static const wchar_t* kGameProcs[] = {
@@ -93,9 +96,9 @@ static uint64_t g_rowFlash[L_COUNT];
 static int g_pillSt[5] = { 1, 1, 1, 1, 1 };
 
 struct PreflightState {
-    bool admin = false, hvci = false, blocklist = false, sac = false, sb = false, game = false;
+    bool admin = false, hvci = false, vbs = false, blocklist = false, sac = false, sb = false, game = false;
     bool Pass() const { return admin && !game; }                 // Apply allowed after the instructions are acknowledged
-    bool KernelClean() const { return !hvci && !blocklist && !sac && !sb; }
+    bool KernelClean() const { return !hvci && !vbs && !blocklist && !sac && !sb; }
 } g_pf;
 
 static bool g_busy = false, g_bannerKernel = false, g_bannerShown = false, g_detailsVis = true, g_logVis = true, g_bootInstalled = false, g_firstTick = true;
@@ -184,7 +187,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.16", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.17", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[5] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Blocklist / SAC \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 5; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -221,15 +224,15 @@ static void Layout() {
     if (pw < 10) pw = 10;
     for (int i = 0; i < 5; i++) MoveWindow(g_pill[i], pad + i * (pw + gap), y, pw, ph, TRUE);
     y += ph + S(10);
-    bool showBanner = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+    bool showBanner = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
     g_bannerShown = showBanner;
     if (showBanner) {
         MoveWindow(g_banner, pad, y, W - 2 * pad, S(30), TRUE);
         ShowWindow(g_banner, SW_SHOWNA);
         y += S(30) + S(10);
     } else ShowWindow(g_banner, SW_HIDE);
-    MoveWindow(g_panel, pad, y, W - 2 * pad, S(106), TRUE);
-    y += S(106) + S(6);
+    MoveWindow(g_panel, pad, y, W - 2 * pad, S(128), TRUE);
+    y += S(128) + S(6);
     MoveWindow(g_btnAck, pad, y, W - 2 * pad, S(30), TRUE);
     y += S(30) + S(10);
     int bh = S(48), by = y;
@@ -298,6 +301,13 @@ static bool SecureBootOn() {
     if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State", L"UEFISecureBootEnabled", v)) return v == 1;
     return false;
 }
+static bool VbsOn() {
+    DWORD v = 0;
+    if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", L"EnableVirtualizationBasedSecurity", v) && v == 1) return true;
+    DWORD cg = 0;
+    if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\Lsa", L"LsaCfgFlags", cg) && cg != 0) return true;   // Credential Guard
+    return false;
+}
 static bool BlocklistOn() {
     DWORD v = 0;
     if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", v)) return v != 0;
@@ -327,10 +337,10 @@ static void UpdateButtons() {
     if (g_btnApply) InvalidateRect(g_btnApply, nullptr, TRUE);
 }
 static void RefreshPreflight() {
-    PreflightState p; p.admin = IsAdminToken(); p.hvci = HvciOn(); p.blocklist = BlocklistOn(); p.sac = SacOn(); p.sb = SecureBootOn(); p.game = GameRunning();
-    bool changed = p.admin != g_pf.admin || p.hvci != g_pf.hvci || p.blocklist != g_pf.blocklist || p.sac != g_pf.sac || p.sb != g_pf.sb || p.game != g_pf.game;
+    PreflightState p; p.admin = IsAdminToken(); p.hvci = HvciOn(); p.vbs = VbsOn(); p.blocklist = BlocklistOn(); p.sac = SacOn(); p.sb = SecureBootOn(); p.game = GameRunning();
+    bool changed = p.admin != g_pf.admin || p.hvci != g_pf.hvci || p.vbs != g_pf.vbs || p.blocklist != g_pf.blocklist || p.sac != g_pf.sac || p.sb != g_pf.sb || p.game != g_pf.game;
     g_pf = p;
-    int st[5] = { p.admin ? 0 : 1, p.hvci ? 1 : 0, (p.blocklist || p.sac) ? 1 : 0, p.sb ? 1 : 0, p.game ? 1 : 0 };
+    int st[5] = { p.admin ? 0 : 1, (p.hvci || p.vbs) ? 1 : 0, (p.blocklist || p.sac) ? 1 : 0, p.sb ? 1 : 0, p.game ? 1 : 0 };
     const wchar_t* labels[5] = { L"Admin", L"HVCI / Core Isolation", L"Blocklist / SAC", L"Secure Boot", L"Game / AC closed" };
     for (int i = 0; i < 5; i++) {
         g_pillSt[i] = st[i];
@@ -339,7 +349,7 @@ static void RefreshPreflight() {
     }
     if (changed) {
         UpdateButtons();
-        bool want = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         if (!g_runStarted && !g_busy) SetSummary(IdleSummary());
     }
@@ -599,7 +609,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_APP_BANNER: {
         g_bannerKernel = wParam != 0;
-        bool want = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         return 0;
     }
@@ -615,7 +625,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_busy = false;
         if (kind == 1) g_bannerKernel = ku;
         UpdateButtons();
-        bool want = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         RefreshPreflight();
         return 0;
@@ -630,7 +640,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lParam;
-        mm->ptMinTrackSize.x = S(920); mm->ptMinTrackSize.y = S(880);
+        mm->ptMinTrackSize.x = S(920); mm->ptMinTrackSize.y = S(900);
         return 0;
     }
     case WM_CLOSE:
@@ -671,7 +681,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wc.hIconSm = wc.hIcon;
     if (!RegisterClassExW(&wc)) return 1;
     g_hwnd = CreateWindowExW(0, L"SpufmeWnd", L"Spufme", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                             MulDiv(1000, g_dpi, 96), MulDiv(1000, g_dpi, 96), nullptr, nullptr, hInst, nullptr);
+                             MulDiv(1000, g_dpi, 96), MulDiv(1020, g_dpi, 96), nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
     ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd);
     MSG msg;
