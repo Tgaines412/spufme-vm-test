@@ -593,8 +593,11 @@ static int ScanPhysForSerial(HANDLE dev, HANDLE h, int driveIdx, const std::stri
         for (uint64_t a = lo; a < hi; a += chunk) {
             uint32_t len = (uint32_t)((hi - a) < chunk ? (hi - a) : chunk);
             DWORD e = 0;
+            LogF("SCAN Drive%d: map a=0x%llX len=0x%X ...", driveIdx, (unsigned long long)a, len);
             uint64_t va = MapPhys(dev, a, len, e);
+            LogF("SCAN Drive%d: map a=0x%llX -> va=0x%llX err=%lu", driveIdx, (unsigned long long)a, (unsigned long long)va, e);
             if (!va) { mapFail++; continue; }
+            if (va < 0x10000 || va > 0x7FFFFFFFFFFFULL) { LogF("SCAN Drive%d: bad va 0x%llX - skip", driveIdx, (unsigned long long)va); UnmapPhys(dev, va); mapFail++; continue; }
             MEMORY_BASIC_INFORMATION mbi{};
             SIZE_T q = VirtualQuery((LPCVOID)(uintptr_t)va, &mbi, sizeof(mbi));
             uint32_t safe = len;
