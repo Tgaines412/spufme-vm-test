@@ -49,11 +49,24 @@ static int RunSivProbeCli() {
         wchar_t s[300]; swprintf(s, 300, L"scan24 ok=%d hits=%u why=%ls ms=%.0f", sc ? 1 : 0, (unsigned)hits.size(), why.c_str(), t1 - t0);
         ProbePost(s);
         if (sc) {
-            bool w = true; for (uint64_t h : hits) if (!kl.PhysWriteVerify(h, npat.data(), 24)) { w = false; break; }
+            std::wstring hs; for (uint64_t h : hits) { wchar_t t[32]; swprintf(t, 32, L"%llX ", (unsigned long long)h); hs += t; }
+            ProbePost(L"hits: " + hs);
             bool ch = memcmp(buf + 0x800, npat.data(), 24) == 0;
+            std::wstring det;
+            for (size_t hi = 0; hi < hits.size() && hi < 2; hi++) {
+                uint64_t h = hits[hi];
+                std::vector<uint8_t> page(0x1000, 0);
+                bool r0 = kl.PhysWrite(h, npat.data(), 24);
+                bool rb = kl.PhysRead(h & ~0xFFFULL, page.data(), 0x1000);
+                bool eq = rb && memcmp(page.data() + (h & 0xFFF), npat.data(), 24) == 0;
+                bool eqOrig = rb && memcmp(page.data() + (h & 0xFFF), pat.data(), 24) == 0;
+                wchar_t t[160]; swprintf(t, 160, L"[%u w=%d rb=%d eqNew=%d eqOrig=%d head=%02X%02X%02X%02X ioErrs=%u] ", (unsigned)hi, r0 ? 1 : 0, rb ? 1 : 0, eq ? 1 : 0, eqOrig ? 1 : 0, page[0], page[1], page[2], page[3], kl.ioFails);
+                det += t;
+            }
+            bool ch2 = memcmp(buf + 0x800, npat.data(), 24) == 0;
             for (uint64_t h : hits) kl.PhysWrite(h, pat.data(), 24);
             bool rs2 = memcmp(buf + 0x800, pat.data(), 24) == 0;
-            swprintf(s, 300, L"write24 w=%d changed=%d restored=%d", w ? 1 : 0, ch ? 1 : 0, rs2 ? 1 : 0);
+            swprintf(s, 300, L"write24 changedBefore=%d changedAfter=%d restored=%d det=%ls", ch ? 1 : 0, ch2 ? 1 : 0, rs2 ? 1 : 0, det.c_str());
             ProbePost(s);
         }
         VirtualFree(buf, 0, MEM_RELEASE);
