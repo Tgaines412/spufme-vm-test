@@ -407,8 +407,10 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     std::string expUuidU = UpperA(tg.uuidStr);
     SmbVals tv; tv.ok = true; tv.uuid = tg.uuidStr; tv.t1ser = tg.smb.t1ser; tv.t1sku = tg.smb.t1sku; tv.t2ser = tg.smb.t2ser; tv.t4ser = tg.smb.t4ser;
     tv.t3ser = tg.smb.t3ser; tv.t3asset = tg.smb.t3asset; tv.memMfg = tg.smb.memMfg; tv.memSer = tg.smb.memSer; tv.memAsset = tg.smb.memAsset; tv.memPart = tg.smb.memPart;
+    tv.t4mfg = tg.smb.t4mfg; tv.t4ver = tg.smb.t4ver; tv.t4asset = tg.smb.t4asset; tv.t4part = tg.smb.t4part;
     auto sveq = [](const SmbVals& a, const SmbVals& b) {
         return a.t1ser == b.t1ser && a.t1sku == b.t1sku && a.t2ser == b.t2ser && a.t4ser == b.t4ser && a.t3ser == b.t3ser && a.t3asset == b.t3asset &&
+               a.t4mfg == b.t4mfg && a.t4ver == b.t4ver && a.t4asset == b.t4asset && a.t4part == b.t4part &&
                a.memSer == b.memSer && a.memMfg == b.memMfg && a.memAsset == b.memAsset && a.memPart == b.memPart;
     };
 
@@ -439,6 +441,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         d += L" | SKU " + U2W(origVals.t1sku) + L" \u2192 " + U2W(tg.smb.t1sku);
         d += L" | BB " + U2W(origVals.t2ser) + L" \u2192 " + U2W(tg.smb.t2ser);
         d += L" | T4 " + U2W(origVals.t4ser) + L" \u2192 " + U2W(tg.smb.t4ser);
+        if (!origVals.t4mfg.empty() || !tg.smb.t4mfg.empty()) d += L" (CPU " + U2W(origVals.t4mfg) + L" " + U2W(origVals.t4ver) + L" \u2192 " + U2W(tg.smb.t4mfg) + L" " + U2W(tg.smb.t4ver) + L", part " + U2W(tg.smb.t4part) + L")";
+        if (!origVals.t4asset.empty()) d += L" asset " + U2W(origVals.t4asset) + L" \u2192 " + U2W(tg.smb.t4asset);
         if (!origVals.t3ser.empty() || !tg.smb.t3ser.empty()) d += L" | Chassis " + U2W(origVals.t3ser) + L" \u2192 " + U2W(tg.smb.t3ser);
         for (size_t mi = 0; mi < tg.smb.memSer.size() && mi < 6; mi++) {
             if (tg.smb.memSer[mi].empty() && tg.smb.memPart[mi].empty()) continue;
@@ -612,6 +616,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     prof.applied = true;
     prof.lastUuid = tg.uuidStr; prof.lastUuidHex = HexStr(tg.smb.uuid, 16);
     prof.lastT1Ser = tg.smb.t1ser; prof.lastT1Sku = tg.smb.t1sku; prof.lastT2Ser = tg.smb.t2ser; prof.lastT4Ser = tg.smb.t4ser;
+    prof.lastT4Mfg = U2W(tg.smb.t4mfg); prof.lastT4Ver = U2W(tg.smb.t4ver); prof.lastT4Asset = U2W(tg.smb.t4asset); prof.lastT4Part = U2W(tg.smb.t4part);
     prof.lastDisks = diskTg;
     prof.lastVols = volTg;
     prof.lastMachineGuid = tg.machineGuid; prof.lastProductId = tg.productId; prof.lastHwProfileGuid = tg.hwProfileGuid;
@@ -705,9 +710,16 @@ static int DoVerify(UiSink* ui) {
     }
     // Serials
     {
-        bool physEq = physRead && SerEq(pv.t1ser, prof.lastT1Ser) && SerEq(pv.t1sku, prof.lastT1Sku) && SerEq(pv.t2ser, prof.lastT2Ser) && SerEq(pv.t4ser, prof.lastT4Ser);
-        bool rsmbEq = rsmbOk && SerEq(rv.t1ser, prof.lastT1Ser) && SerEq(rv.t1sku, prof.lastT1Sku) && SerEq(rv.t2ser, prof.lastT2Ser) && SerEq(rv.t4ser, prof.lastT4Ser);
-        bool rawEq = w.rawOk && SerEq(w.raw.t1ser, prof.lastT1Ser) && SerEq(w.raw.t1sku, prof.lastT1Sku) && SerEq(w.raw.t2ser, prof.lastT2Ser) && SerEq(w.raw.t4ser, prof.lastT4Ser);
+        auto cpuEq = [&](const SmbVals& x) {
+            if (!prof.lastT4Mfg.empty() && U2W(x.t4mfg) != prof.lastT4Mfg) return false;
+            if (!prof.lastT4Ver.empty() && U2W(x.t4ver) != prof.lastT4Ver) return false;
+            if (!prof.lastT4Asset.empty() && U2W(x.t4asset) != prof.lastT4Asset) return false;
+            if (!prof.lastT4Part.empty() && U2W(x.t4part) != prof.lastT4Part) return false;
+            return true;
+        };
+        bool physEq = physRead && SerEq(pv.t1ser, prof.lastT1Ser) && SerEq(pv.t1sku, prof.lastT1Sku) && SerEq(pv.t2ser, prof.lastT2Ser) && SerEq(pv.t4ser, prof.lastT4Ser) && cpuEq(pv);
+        bool rsmbEq = rsmbOk && SerEq(rv.t1ser, prof.lastT1Ser) && SerEq(rv.t1sku, prof.lastT1Sku) && SerEq(rv.t2ser, prof.lastT2Ser) && SerEq(rv.t4ser, prof.lastT4Ser) && cpuEq(rv);
+        bool rawEq = w.rawOk && SerEq(w.raw.t1ser, prof.lastT1Ser) && SerEq(w.raw.t1sku, prof.lastT1Sku) && SerEq(w.raw.t2ser, prof.lastT2Ser) && SerEq(w.raw.t4ser, prof.lastT4Ser) && cpuEq(w.raw);
         bool wmiBios = prof.lastT1Ser.empty() || SerEq(w.bios, prof.lastT1Ser);
         bool wmiBb = prof.lastT2Ser.empty() || SerEq(w.bb, prof.lastT2Ser);
         bool pass = applied && physEq && rsmbEq && rawEq && wmiBios && wmiBb;

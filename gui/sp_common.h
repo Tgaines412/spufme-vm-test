@@ -550,6 +550,7 @@ struct GpuTgt {
     std::wstring name; uint32_t bus = 0, vendor = 0, device = 0, subVendor = 0, subSystem = 0, revision = 0;
     uint32_t nSubVendor = 0, nSubSystem = 0, nRevision = 0, hits = 0; bool dxgiChanged = false;
 };
+struct CpuSmbExtra { std::wstring mfg, ver, asset, part; };
 struct Prof {
     uint32_t version = 2;
     std::wstring origMachineGuid, origProductId, origHwProfileGuid, origMachineId, origAdapterUuid;
@@ -579,6 +580,7 @@ struct Prof {
     std::vector<RenameTgt> usbRenames;
     std::vector<MntTgt> mnts;
     std::vector<GpuTgt> gpus;
+    std::wstring lastT4Mfg, lastT4Ver, lastT4Asset, lastT4Part;
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -632,6 +634,7 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
         PutU32(b, g.bus); PutU32(b, g.vendor); PutU32(b, g.device); PutU32(b, g.subVendor); PutU32(b, g.subSystem); PutU32(b, g.revision);
         PutU32(b, g.nSubVendor); PutU32(b, g.nSubSystem); PutU32(b, g.nRevision); PutU32(b, g.hits); PutU32(b, g.dxgiChanged ? 1 : 0);
     }
+    PutWStr(b, pr.lastT4Mfg); PutWStr(b, pr.lastT4Ver); PutWStr(b, pr.lastT4Asset); PutWStr(b, pr.lastT4Part);
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -681,6 +684,8 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
         g.nSubVendor = r.U32(); g.nSubSystem = r.U32(); g.nRevision = r.U32(); g.hits = r.U32(); g.dxgiChanged = r.U32() != 0;
         pr.gpus.push_back(g);
     }
+    if (r.ok && r.Rem() < 4) return true;
+    pr.lastT4Mfg = r.WStr(); pr.lastT4Ver = r.WStr(); pr.lastT4Asset = r.WStr(); pr.lastT4Part = r.WStr();
     return r.ok;
 }
 static bool DpapiCrypt(bool protect, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
@@ -780,7 +785,7 @@ static std::string SmbStr(const std::vector<uint8_t>& t, int off, uint8_t idxFie
     if (o == (size_t)-1) return "";
     return std::string((const char*)t.data() + o, l);
 }
-struct SmbVals { bool ok = false; std::string uuid, t1ser, t1sku, t2ser, t4ser, t3ser, t3asset; std::vector<std::string> memMfg, memSer, memAsset, memPart; };
+struct SmbVals { bool ok = false; std::string uuid, t1ser, t1sku, t2ser, t4ser, t3ser, t3asset; std::string t4mfg, t4ver, t4asset, t4part; std::vector<std::string> memMfg, memSer, memAsset, memPart; };
 static SmbVals ReadSmbVals(const std::vector<uint8_t>& t) {
     SmbVals v; SmbInfo si = WalkSmbios(t); v.ok = si.type1 >= 0;
     if (si.type1 >= 0) {
@@ -788,7 +793,8 @@ static SmbVals ReadSmbVals(const std::vector<uint8_t>& t) {
         v.t1ser = SmbStr(t, si.type1, 0x07); v.t1sku = SmbStr(t, si.type1, 0x19);
     }
     v.t2ser = SmbStr(t, si.type2, 0x07);
-    v.t4ser = SmbStr(t, si.type4, 0x20);
+    v.t4ser = SmbStr(t, si.type4, 0x1F); v.t4asset = SmbStr(t, si.type4, 0x20); v.t4part = SmbStr(t, si.type4, 0x21);
+    v.t4ver = SmbStr(t, si.type4, 0x0F); v.t4mfg = SmbStr(t, si.type4, 0x06);
     if (si.type3 >= 0) { v.t3ser = SmbStr(t, si.type3, 0x07); v.t3asset = SmbStr(t, si.type3, 0x08); }
     for (int off : si.type17) {
         v.memMfg.push_back(SmbStr(t, off, 0x17));
@@ -813,6 +819,7 @@ static bool ReadRsmbRaw(std::vector<uint8_t>& raw, std::vector<uint8_t>* table =
 struct SmbTargets {
     uint8_t uuid[16] = {};
     std::string t1ser, t1sku, t2ser, t4ser;
+    std::string t4mfg, t4ver, t4asset, t4part;
     std::string t3ser, t3asset;
     std::vector<std::string> memMfg, memSer, memAsset, memPart;
 };
@@ -824,6 +831,7 @@ static void MakeSmbTargets(const std::vector<uint8_t>& origTable, SmbTargets& tg
     if (!v.ok) return;
     auto rz = [](const std::string& in) { return in.empty() ? std::string() : RandomizeLike(in); };
     tg.t1ser = rz(v.t1ser); tg.t1sku = rz(v.t1sku); tg.t2ser = rz(v.t2ser); tg.t4ser = rz(v.t4ser);
+    tg.t4mfg = rz(v.t4mfg); tg.t4ver = rz(v.t4ver); tg.t4asset = rz(v.t4asset); tg.t4part = rz(v.t4part);
     tg.t3ser = rz(v.t3ser); tg.t3asset = rz(v.t3asset);
     for (size_t i = 0; i < v.memSer.size(); i++) {
         tg.memMfg.push_back(rz(v.memMfg[i])); tg.memSer.push_back(rz(v.memSer[i]));
@@ -846,7 +854,7 @@ static SmbApplyRes ApplySmbTargets(std::vector<uint8_t>& t, const SmbTargets& tg
     r.t1 = rep(si.type1, 0x07, tg.t1ser);
     r.t1sku = rep(si.type1, 0x19, tg.t1sku);
     r.t2 = rep(si.type2, 0x07, tg.t2ser);
-    r.t4 = rep(si.type4, 0x20, tg.t4ser);
+    r.t4 = rep(si.type4, 0x1F, tg.t4ser) & rep(si.type4, 0x20, tg.t4asset) & rep(si.type4, 0x21, tg.t4part) & rep(si.type4, 0x0F, tg.t4ver) & rep(si.type4, 0x06, tg.t4mfg);
     if (si.type3 >= 0) {
         if (rep(si.type3, 0x07, tg.t3ser)) r.t3++; if (rep(si.type3, 0x08, tg.t3asset)) r.t3++;
     }
