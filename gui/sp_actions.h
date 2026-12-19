@@ -2,6 +2,7 @@
 #pragma once
 #include "sp_common.h"
 #include "sp_ids.h"
+#include "sp_gpu.h"
 #include "sp_kernel.h"
 #include "sp_wmi.h"
 

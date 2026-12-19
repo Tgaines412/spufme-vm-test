@@ -668,7 +668,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool boot = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--boot") == 0;
     bool restoreOnce = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--restore-once") == 0;
     bool sysJob = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--sysjob") == 0;
+    bool gpuInfo = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--gpuinfo") == 0;
     if (argv) LocalFree(argv);
+    if (gpuInfo) return RunGpuInfoCli();
     if (boot) return RunHeadless();
     if (restoreOnce) return RunRestoreOnce();
     if (sysJob) return RunSysJobHelper();
