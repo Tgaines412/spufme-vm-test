@@ -57,7 +57,7 @@ static int RunHookTestCli() {
     std::wstring o;
     auto emit = [&]() { std::string s = W2U(o + L"\r\n"); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0; if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr); };
     auto pageText = [](const uint8_t* d, int n) { std::wstring s; for (int i = 4; i < 4 + n && i < 28; i++) { wchar_t c = (wchar_t)d[i]; s += (c >= 32 && c < 127) ? c : L'.'; } return s; };
-    auto dbg = [](const std::wstring& t) { WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", W2U(t + L"\r\n"), false); };
+    auto dbg = [](const std::wstring& t) { WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", W2U(t + L"\r\n"), false); Sleep(900); };
     WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", "start\r\n", true);
     uint8_t inq0[512] = {}; int got0 = 0;
     bool inqOk0 = PtScsiInquiry(0, true, 0x80, inq0, 512, got0);
