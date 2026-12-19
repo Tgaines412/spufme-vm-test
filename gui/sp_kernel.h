@@ -24,7 +24,7 @@ static const KernelProfile kKernelProfiles[] = {
     // Windows 10 22H2 (19045.6456), ntoskrnl 10.0.19041.6456
     { L"10.0.19041.6456", L"10.0.19041.1", L"10.0.19041.6456", L"10.0.19041.5438",
       0x411000ULL, 0xA161C0ULL, 0xD2D100ULL, 0xD2D044ULL, 0xD2D068ULL, 0xC2A420ULL,
-      0x7400u, 0x7440u, 0x200u, 0x70u, 0x78u, 0x554E4954u },
+      0x7400u, 0x7440u, 0x200u, 0x70u, 0x78u, 1u },   // Win10 storport unit ext: ObjectType dword = 1 (observed)
 };
 struct KernelCompat { bool ok = false; bool diskOk = false; const KernelProfile* prof = nullptr; std::wstring ntVer, storportVer, mssVer, classpnpVer; };
 static std::wstring FileVersionOf(const std::wstring& path) {
