@@ -7,13 +7,15 @@ struct PtScsiHdr {
     USHORT Length; UCHAR ScsiStatus, PathId, TargetId, Lun, CdbLength, SenseInfoLength, DataIn;
     ULONG DataTransferLength, TimeOutValue; ULONG_PTR DataBufferOffset; ULONG SenseInfoOffset; UCHAR Cdb[16];
 };
+static DWORD g_ptLastErr = 0; static int g_ptScsiStatus = -1; static DWORD g_ptRet = 0; static DWORD g_ptHdrSize = 0; static int g_ptOpened = 0;
 // Sends a SCSI INQUIRY (non-direct IOCTL_SCSI_PASS_THROUGH) to the given physical drive. Returns bytes read.
 static bool PtScsiInquiry(int drive, bool evpd, uint8_t page, uint8_t* out, int outCap, int& got, const uint8_t* customCdb = nullptr, int cdbLen = 0) {
-    got = 0;
+    got = 0; g_ptLastErr = 0; g_ptScsiStatus = -1; g_ptRet = 0; g_ptHdrSize = sizeof(PtScsiHdr); g_ptOpened = 0;
     wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", drive);
-    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) { g_ptLastErr = GetLastError(); return false; }
+    g_ptOpened = 1;
     struct Buf { PtScsiHdr h; uint8_t sense[32]; uint8_t data[512]; } b{};
     int want = outCap > 512 ? 512 : outCap;
     b.h.Length = sizeof(PtScsiHdr); b.h.CdbLength = 6; b.h.SenseInfoLength = 32; b.h.DataIn = 1;
@@ -24,6 +26,7 @@ static bool PtScsiInquiry(int drive, bool evpd, uint8_t page, uint8_t* out, int 
     else { b.h.Cdb[1] = evpd ? 1 : 0; b.h.Cdb[2] = page; b.h.Cdb[4] = (UCHAR)want; }
     DWORD ret = 0;
     BOOL ok = DeviceIoControl(h, 0x0004D004, &b, sizeof(b), &b, sizeof(b), &ret, nullptr);
+    g_ptLastErr = ok ? 0 : GetLastError(); g_ptScsiStatus = b.h.ScsiStatus; g_ptRet = ret;
     CloseHandle(h);
     if (!ok || b.h.ScsiStatus != 0) return false;
     int n = (int)b.h.DataTransferLength; if (n > want) n = want; if (n > outCap) n = outCap;
@@ -38,7 +41,7 @@ static int RunHookTestCli() {
     uint8_t inq0[512] = {}; int got0 = 0;
     bool inqOk0 = PtScsiInquiry(0, true, 0x80, inq0, 512, got0);
     uint8_t inqStd[512] = {}; int gotStd0 = 0; bool stdOk0 = PtScsiInquiry(0, false, 0, inqStd, 512, gotStd0);
-    o += L"HOOKTEST inquiry_vpd80_before=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L"\n";
+    o += L"HOOKTEST inquiry_vpd80_before=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L" err=" + std::to_wstring(g_ptLastErr) + L" scsi=" + std::to_wstring(g_ptScsiStatus) + L" ret=" + std::to_wstring(g_ptRet) + L" open=" + std::to_wstring(g_ptOpened) + L" hdrsz=" + std::to_wstring(g_ptHdrSize) + L"\n";
     KernelCompat kc = CheckKernelCompat(); KernelLayer kl; bool up = kc.ok && kl.Load();
     if (!up) { o += L"HOOKTEST load_failed"; emit(); return 1; }
     bool resolved = kl.ResolveBase(kc.prof);
