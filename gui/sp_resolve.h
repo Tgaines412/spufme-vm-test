@@ -159,6 +159,23 @@ static bool TpiFindStruct(const TpiView& tpi, const char* name, uint32_t& fieldL
     }
     return false;
 }
+static bool TpiStructFieldList(const TpiView& tpi, uint32_t ti, uint32_t& fl) {
+    uint32_t len = 0; uint16_t kind = 0; const uint8_t* pl = tpi.Rec(ti, len, kind);
+    if (!pl) return false;
+    if (kind == 0x1001 && len >= 4) return TpiStructFieldList(tpi, HyRd32(pl, 0), fl);   // LF_MODIFIER
+    if (kind != 0x1505 && kind != 0x1507) return false;
+    if (len < 18) return false;
+    uint16_t count = HyRd16(pl, 0); uint32_t f = HyRd32(pl, 4);
+    if (count > 0 && f) { fl = f; return true; }
+    // forward reference: resolve the real definition by name
+    size_t q = 16; uint32_t sz = 0; if (!TpiNum(pl, len, q, sz)) return false;
+    size_t nl = 0; while (q + nl < len && pl[q + nl]) nl++;
+    if (!nl) return false;
+    std::string nm((const char*)pl + q, nl);
+    uint32_t f2 = 0, sz2 = 0; uint16_t k2 = 0;
+    if (TpiFindStruct(tpi, nm.c_str(), f2, sz2, k2)) { fl = f2; return true; }
+    return false;
+}
 static bool TpiFindMember(const TpiView& tpi, uint32_t fl, const char* fname, uint32_t base, uint32_t depth, uint32_t& outOff, uint32_t& outType) {
     if (depth > 5) return false;
     uint32_t len = 0; uint16_t kind = 0; const uint8_t* pl = tpi.Rec(fl, len, kind); if (!pl || kind != 0x1203) return false;
@@ -248,9 +265,9 @@ static bool ResolveDynamicProfile(KernelCompat& kc, const std::wstring& cacheDir
     { uint32_t fl = 0, sz = 0; uint16_t k = 0; uint32_t idOff = 0, idType = 0;
       if (!TpiFindStruct(tsp, "_RAID_UNIT_EXTENSION", fl, sz, k)) { log = L"_RAID_UNIT_EXTENSION missing"; return false; }
       if (!TpiFindMember(tsp, fl, "Identity", 0, 0, idOff, idType)) { log = L"Identity missing"; return false; }
-      uint32_t ilen = 0; uint16_t ikind = 0; const uint8_t* ipl = tsp.Rec(idType, ilen, ikind);
-      if (!ipl || (ikind != 0x1505 && ikind != 0x1507) || ilen < 16) { log = L"Identity type not a struct"; return false; }
-      uint32_t ifl = HyRd32(ipl, 4); uint32_t serOff = 0, serType = 0;
+      uint32_t ifl = 0;
+      if (!TpiStructFieldList(tsp, idType, ifl)) { log = L"Identity type unresolved"; return false; }
+      uint32_t serOff = 0, serType = 0;
       if (!TpiFindMember(tsp, ifl, "SerialNumber", 0, 0, serOff, serType)) { log = L"SerialNumber missing"; return false; }
       kp.unitSerialLen = idOff + serOff; kp.unitSerialBuf = idOff + serOff + 8; kp.unitTag = 0; }
     out = kp;
