@@ -32,35 +32,48 @@ static int RunSivProbeCli() {
     bool up = kl.Load();
     ProbePost(L"load ok=" + std::to_wstring(up ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode));
     if (!up) { ProbePost(L"probe end: load failed"); return 1; }
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    auto nowMs = [&]() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)t.QuadPart * 1000.0 / (double)fq.QuadPart; };
+    bool rb = kl.ResolveBase(kc.prof);
+    ProbePost(L"resolve ok=" + std::to_wstring(rb ? 1 : 0) + L" base=" + HexW(kl.ntBase));
     kl.EnsureRanges();
-    std::vector<uint8_t> b(0x1000, 0);
-    auto testPage = [&](uint64_t pa) -> bool {
-        DWORD ret = 0; SetLastError(0);
-        return DeviceIoControl(kl.dev, 0x13, &pa, 8, b.data(), 0x1000, &ret, nullptr) && ret == 0x1000;
-    };
-    auto count2M = [&](const wchar_t* tag) {
-        int ok = 0, fail = 0;
-        for (size_t ri = 0; ri < kl.ranges.size(); ri++) {
-            auto& r = kl.ranges[ri];
-            if (r.size < 0x400000) continue;
-            uint64_t rb = (r.base + 0x1FFFFF) & ~0x1FFFFFULL; uint64_t re = r.base + r.size;
-            for (uint64_t pa = rb; pa + 0x2000 < re; pa += 0x200000) { if (testPage(pa + 0x2000)) ok++; else fail++; }
-        }
-        wchar_t s[200]; swprintf(s, 200, L"count2M %ls ok=%d fail=%d total=%d", tag, ok, fail, ok + fail);
-        ProbePost(s);
-    };
-    count2M(L"before");
-    size_t big = 0x80000000ULL; // 2 GB
-    uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, big, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!buf) { big = 0x40000000ULL; buf = (uint8_t*)VirtualAlloc(nullptr, big, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
+
+    uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (buf) {
-        for (size_t i = 0; i < big; i += 0x1000) buf[i] = (uint8_t)(i >> 12);
-        ProbePost(L"alloc touched MB=" + std::to_wstring(big >> 20));
-        count2M(L"after");
+        std::vector<uint8_t> pat(24), npat(24); RandFill(pat.data(), 24); npat = pat; npat[0] ^= 0x5A; npat[8] ^= 0xA5; npat[16] ^= 0x3C;
+        memcpy(buf + 0x800, pat.data(), 24);
+        double t0 = nowMs();
+        std::vector<uint64_t> hits; std::wstring why;
+        bool sc = kl.ScanPhys(pat, hits, 24, why);
+        double t1 = nowMs();
+        wchar_t s[300]; swprintf(s, 300, L"scan24 ok=%d hits=%u why=%ls ms=%.0f", sc ? 1 : 0, (unsigned)hits.size(), why.c_str(), t1 - t0);
+        ProbePost(s);
+        if (sc) {
+            bool w = true; for (uint64_t h : hits) if (!kl.PhysWriteVerify(h, npat.data(), 24)) { w = false; break; }
+            bool ch = memcmp(buf + 0x800, npat.data(), 24) == 0;
+            for (uint64_t h : hits) kl.PhysWrite(h, pat.data(), 24);
+            bool rs2 = memcmp(buf + 0x800, pat.data(), 24) == 0;
+            swprintf(s, 300, L"write24 w=%d changed=%d restored=%d", w ? 1 : 0, ch ? 1 : 0, rs2 ? 1 : 0);
+            ProbePost(s);
+        }
         VirtualFree(buf, 0, MEM_RELEASE);
-        ProbePost(L"freed");
-        count2M(L"freed");
-    } else ProbePost(L"alloc failed");
+    }
+    {
+        uint64_t t0 = GetTickCount64(); (void)t0;
+        double q0 = nowMs();
+        uint32_t vOrig = 0, vSpoof = 0; std::wstring vWhy;
+        bool ok = kl.PatchVolumeSerial('C', vOrig, vSpoof, vWhy);
+        double q1 = nowMs();
+        wchar_t s[300]; swprintf(s, 300, L"volume C: ok=%d orig=%08X spoof=%08X why=%ls ms=%.0f", ok ? 1 : 0, vOrig, vSpoof, vWhy.c_str(), q1 - q0);
+        ProbePost(s);
+    }
+    {
+        double q0 = nowMs();
+        bool rr = kl.RestartDriver();
+        double q1 = nowMs();
+        wchar_t s[200]; swprintf(s, 200, L"restart ok=%d ms=%.0f msr=%llX", rr ? 1 : 0, q1 - q0, (unsigned long long)kl.ReadMsr(0xC0000082));
+        ProbePost(s);
+    }
     kl.Unload();
     ProbePost(L"probe end ok");
     return 0;

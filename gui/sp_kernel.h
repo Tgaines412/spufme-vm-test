@@ -473,7 +473,41 @@ struct KernelLayer {
         return !ranges.empty();
     }
 
-    // Scans all physical RAM for the exact pattern. Returns every match (up to maxHits).
+    // Iterates usable 2MB physical blocks, skipping free/unmappable regions with a cheap probe read.
+    template <typename Fn>
+    void ForEachUsedRegion(size_t overlap, Fn fn) {
+        EnsureRanges();
+        const uint64_t REG = 0x200000;
+        std::vector<uint8_t> probePage(0x1000);
+        std::vector<uint8_t> buf;
+        for (auto& r : ranges) {
+            uint64_t pos = r.base, end = r.base + r.size;
+            while (pos < end) {
+                uint64_t nb = (pos & ~(REG - 1)) + REG; if (nb <= pos) nb = pos + REG;
+                uint64_t blockEnd = nb < end ? nb : end;
+                uint64_t blockLen = blockEnd - pos;
+                bool use = false;
+                if (blockLen <= 0x1000) use = true;
+                else {
+                    uint64_t p1 = pos + 0x1000; if (p1 + 0x1000 > blockEnd) p1 = pos;
+                    if (PhysReadTry(p1, probePage.data(), 0x1000)) use = true;
+                    else {
+                        uint64_t p2 = pos + (blockLen > 0x100000 ? 0x100000 : 0);
+                        if (p2 + 0x1000 <= blockEnd && p2 != p1 && PhysReadTry(p2, probePage.data(), 0x1000)) use = true;
+                    }
+                }
+                if (use) {
+                    uint64_t rd = blockLen + overlap; if (rd > end - pos) rd = end - pos;
+                    buf.resize((size_t)rd);
+                    PhysRead(pos, buf.data(), (uint32_t)rd);
+                    fn(pos, blockLen, buf.data(), (uint32_t)rd);
+                }
+                pos = blockEnd;
+            }
+        }
+    }
+
+    // Scans all in-use physical memory blocks for the exact pattern. Returns every match (up to maxHits).
     bool ScanPhys(const std::vector<uint8_t>& pat, std::vector<uint64_t>& hits, size_t maxHits, std::wstring& why) {
         hits.clear(); why.clear();
         const size_t plen = pat.size();
@@ -490,39 +524,30 @@ struct KernelLayer {
         }
         if (best < 0) { anc = 0; for (size_t a = 1; a + aw <= plen; a++) if (pat[a] != 0 && pat[a] != 0xFF) { anc = a; break; } }
         uint8_t first = pat[anc];
-        const uint64_t CH = 0x400000;
-        std::vector<uint8_t> buf;
-        for (auto& r : ranges) {
-            if (r.size < plen) continue;
-            uint64_t pos = r.base, end = r.base + r.size;
-            while (pos + plen <= end) {
-                uint64_t rem = end - pos;
-                uint64_t rd = CH + plen - 1; if (rd > rem) rd = rem;
-                if (rd < plen) break;
-                buf.resize((size_t)rd);
-                PhysRead(pos, buf.data(), (uint32_t)rd);
-                uint64_t starts = rd - plen + 1; if (starts > CH) starts = CH;
-                size_t limit = (size_t)(starts + anc); if (limit > rd) limit = (size_t)rd;
-                size_t js = anc;
-                while (js < limit) {
-                    void* p = memchr(buf.data() + js, first, limit - js);
-                    if (!p) break;
-                    size_t j = (size_t)((uint8_t*)p - buf.data());
-                    size_t cand = j - anc;
-                    if (cand >= starts) break;
-                    bool ok = true;
-                    for (size_t k = 0; k < aw; k++) if (buf[cand + anc + k] != pat[anc + k]) { ok = false; break; }
-                    if (ok) for (size_t k = 0; k < anc; k++) if (buf[cand + k] != pat[k]) { ok = false; break; }
-                    if (ok) for (size_t k = anc + aw; k < plen; k++) if (buf[cand + k] != pat[k]) { ok = false; break; }
-                    if (ok) {
-                        hits.push_back(pos + cand);
-                        if (hits.size() > maxHits) { why = L"too many pattern matches"; hits.clear(); return false; }
-                    }
-                    js = j + 1;
+        bool tooMany = false;
+        ForEachUsedRegion(plen - 1, [&](uint64_t blockPos, uint64_t blockLen, const uint8_t* data, uint32_t rd) {
+            if (tooMany || rd < plen) return;
+            uint64_t starts = rd - plen + 1; if (starts > blockLen) starts = blockLen;
+            size_t limit = (size_t)(starts + anc); if (limit > rd) limit = (size_t)rd;
+            size_t js = anc;
+            while (js < limit) {
+                void* p = memchr(data + js, first, limit - js);
+                if (!p) break;
+                size_t j = (size_t)((const uint8_t*)p - data);
+                size_t cand = j - anc;
+                if (cand >= starts) break;
+                bool ok = true;
+                for (size_t k = 0; k < aw; k++) if (data[cand + anc + k] != pat[anc + k]) { ok = false; break; }
+                if (ok) for (size_t k = 0; k < anc; k++) if (data[cand + k] != pat[k]) { ok = false; break; }
+                if (ok) for (size_t k = anc + aw; k < plen; k++) if (data[cand + k] != pat[k]) { ok = false; break; }
+                if (ok) {
+                    hits.push_back(blockPos + cand);
+                    if (hits.size() > maxHits) { tooMany = true; return; }
                 }
-                pos += CH;
+                js = j + 1;
             }
-        }
+        });
+        if (tooMany) { why = L"too many pattern matches"; hits.clear(); return false; }
         if (hits.empty()) { why = L"pattern not found in physical memory"; return false; }
         return true;
     }
@@ -607,37 +632,28 @@ struct KernelLayer {
         for (int t = 0; t < 16 && ns == cur; t++) { uint8_t r[4]; RandFill(r, 4); memcpy(&ns, r, 4); if (ns == 0) ns = 1; }
         if (!EnsureRanges()) { why = L"no memory map"; return false; }
         std::vector<uint64_t> cand;   // addresses of the serial dword inside VPB-like records
-        const uint64_t CH = 0x400000;
-        std::vector<uint8_t> buf;
+        bool tooMany = false;
         auto r16 = [](const uint8_t* q) { uint16_t v; memcpy(&v, q, 2); return v; };
         auto r32 = [](const uint8_t* q) { uint32_t v; memcpy(&v, q, 4); return v; };
         auto r64 = [](const uint8_t* q) { uint64_t v; memcpy(&v, q, 8); return v; };
-        for (auto& r : ranges) {
-            if (r.size < 0x40) continue;
-            uint64_t pos = r.base, end = r.base + r.size;
-            while (pos + 0x20 <= end) {
-                uint64_t rem = end - pos; uint64_t rd = CH + 0x40; if (rd > rem) rd = rem;
-                if (rd < 0x20) break;
-                buf.resize((size_t)rd);
-                PhysRead(pos, buf.data(), (uint32_t)rd);
-                uint64_t span = rd - 0x20;
-                if (span > CH) span = CH;
-                for (uint64_t off = 0; off < span; off += 4) {
-                    if (r32(buf.data() + off + 0x18) != cur) continue;
-                    const uint8_t* v = buf.data() + off;
-                    uint16_t type = r16(v), size = r16(v + 2);
-                    if (type == 0 || type > 0x40 || size < 0x40 || size > 0x200 || (size & 7)) continue;
-                    uint64_t dev = r64(v + 8), real = r64(v + 0x10);
-                    if ((dev >> 48) != 0xFFFF || (real >> 48) != 0xFFFF) continue;
-                    uint32_t refc = r32(v + 0x1C);
-                    if (refc == 0 || refc > 0x100000) continue;
-                    uint64_t sa = pos + off + 0x18;
-                    if (cand.empty() || cand.back() != sa) cand.push_back(sa);
-                    if (cand.size() > 32) { why = L"too many volume candidates"; return false; }
-                }
-                pos += CH;
+        ForEachUsedRegion(0x40, [&](uint64_t blockPos, uint64_t blockLen, const uint8_t* data, uint32_t rd) {
+            if (tooMany) return;
+            uint64_t span = blockLen; if (span + 0x20 > rd) span = rd >= 0x20 ? rd - 0x20 : 0;
+            for (uint64_t off = 0; off < span; off += 4) {
+                if (r32(data + off + 0x18) != cur) continue;
+                const uint8_t* v = data + off;
+                uint16_t type = r16(v), size = r16(v + 2);
+                if (type == 0 || type > 0x40 || size < 0x40 || size > 0x200 || (size & 7)) continue;
+                uint64_t dev = r64(v + 8), real = r64(v + 0x10);
+                if ((dev >> 48) != 0xFFFF || (real >> 48) != 0xFFFF) continue;
+                uint32_t refc = r32(v + 0x1C);
+                if (refc == 0 || refc > 0x100000) continue;
+                uint64_t sa = blockPos + off + 0x18;
+                if (cand.empty() || cand.back() != sa) cand.push_back(sa);
+                if (cand.size() > 32) { tooMany = true; return; }
             }
-        }
+        });
+        if (tooMany) { why = L"too many volume candidates"; return false; }
         if (cand.empty()) { why = L"volume record not found"; return false; }
         bool wok = true;
         for (uint64_t p : cand) if (!PhysWrite(p, &ns, 4)) { wok = false; break; }
