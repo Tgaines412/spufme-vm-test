@@ -715,9 +715,18 @@ static bool ProbeNvmeAdapterChain(HANDLE dev, HANDLE h, const char* label, int d
     uint64_t pde = *(const uint64_t*)(aeb.data() + 0x178 + 0xF0);
     Log("NVMEADAPT %s[%d] ext=0x%llX RAID_MINIPORT.PrivateDeviceExt(ext+0x268)=0x%llX", label, di, (unsigned long long)ext, (unsigned long long)pde);
     if (!IsKernelVa(pde)) return false;
-    uint64_t meVa = pde + 0x10;
+    // locate the miniport adapter extension by its self-reference: _NVME_ADAPTER_EXTENSION.DeviceObject (+0x08) == adapter devobj
+    uint8_t pd[0x200] = {};
+    if (!KRead(dev, pde, pd, sizeof(pd))) { Log("NVMEADAPT: KRead PrivateDeviceExt 0x%llX failed", (unsigned long long)pde); return false; }
+    LogF("NVMEADAPT pde dump 0x100: %s", Hex(pd, 0x100).c_str());
+    uint64_t meVa = 0;
+    for (size_t q = 0; q + 8 <= sizeof(pd); q += 8) {
+        if (*(uint64_t*)(pd + q) == devObj) { meVa = pde + q - 8; break; }
+    }
+    Log("NVMEADAPT %s[%d] devobj self-ref scan in PrivateDeviceExt -> ext candidate 0x%llX", label, di, (unsigned long long)meVa);
+    if (!meVa) return false;
     std::vector<uint8_t> me(0x590, 0);
-    if (!KRead(dev, meVa, me.data(), (uint32_t)me.size())) { Log("NVMEADAPT: KRead HwDeviceExtension 0x%llX failed", (unsigned long long)meVa); return false; }
+    if (!KRead(dev, meVa, me.data(), (uint32_t)me.size())) { Log("NVMEADAPT: KRead candidate ext 0x%llX failed", (unsigned long long)meVa); return false; }
     uint64_t devAt = *(const uint64_t*)(me.data() + 0x08);
     Log("NVMEADAPT %s[%d] HwDeviceExtension=0x%llX ObjectType=%u DeviceObject=0x%llX (want 0x%llX) AdapterGuid=%08x-%04x-%04x", label, di,
         (unsigned long long)meVa, *(const uint32_t*)me.data(), (unsigned long long)devAt, (unsigned long long)devObj,
