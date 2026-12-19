@@ -116,6 +116,7 @@ jobs:
           schtasks.exe /Delete /TN SeedUsb /F | Out-Null
           Say ("usb_seed_done=" + (Test-Path "$env:WINDIR\Temp\seedusb.done"))
           $env:SPUFME_RESOLVE = '1'
+          $env:SPUFME_DIAG = '1'
           Say "SPUFME_RESOLVE=$env:SPUFME_RESOLVE (exercise runtime PDB resolver)"
           $p = Start-Process -FilePath "$wt\spufme.exe" -PassThru
           $top = [IntPtr]::Zero

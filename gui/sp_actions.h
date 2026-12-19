@@ -1,6 +1,7 @@
 // sp_actions.h — Apply / Verify / Revert / boot task actions (UI-agnostic via UiSink).
 #pragma once
 #include "sp_common.h"
+#include "sp_diag.h"
 #include "sp_ids.h"
 #include "sp_kernel.h"
 #include "sp_gpu.h"
@@ -147,6 +148,7 @@ struct ApplyResult { int failed = 0; int pass = 0; int na = 0; bool kernelUnavai
 
 static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     ApplyResult res;
+    DIAG(L"apply begin");
     ui->OnBanner(false);
     ui->OnDetail(L"", true);
     for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_PENDING, L"pending");
@@ -165,6 +167,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     };
     if (!EnsureProfile(prof, created)) { ui->OnLog(L"could not save original values"); ui->OnLog(L"protected profile unavailable"); failAll(); return res; }
     ui->OnLog(created ? L"original values saved to protected profile" : L"protected profile loaded");
+    DIAG(L"profile ready created=" + std::to_wstring(created ? 1 : 0) + L" origTbl=" + std::to_wstring(prof.origTable.size()));
 
     SmbTargetSets tg; MakeRunTargets(prof, tg);
     SmbVals origVals = ReadSmbVals(prof.origTable);
@@ -183,7 +186,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     KernelCompat kc = CheckKernelCompat();
     KernelLayer kl;
     Trace(L"compat ok=%d diskOk=%d nt=%ls", kc.ok ? 1 : 0, kc.diskOk ? 1 : 0, kc.ntVer.c_str());
+    DIAG(L"kernel load begin");
     bool kernelUp = kc.ok && kl.Load();
+    DIAG(L"kernel load ok=" + std::to_wstring(kernelUp ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode) + L" diag:" + kl.diag);
     Trace(L"kernel load ok=%d code=%u", kernelUp ? 1 : 0, kl.lastCode);
     if (!kernelUp) {
         res.kernelUnavailable = true; res.code = kc.ok ? kl.lastCode : 0xE100;
@@ -210,6 +215,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         kaslrAttempted = true;
         Trace(L"kaslr begin");
         kaslrOk = kl.ResolveBase(kc.prof); kbase = kl.ntBase;
+        DIAG(L"kaslr ok=" + std::to_wstring(kaslrOk ? 1 : 0) + L" base=" + HexW(kbase));
         Trace(L"kaslr ok=%d base=0x%llX", kaslrOk ? 1 : 0, (unsigned long long)kbase);
         if (kaslrOk) {
             ui->OnLog(L"kernel layer ready");
@@ -229,7 +235,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             if (origTbl.size() >= 0x1E && origTbl.size() <= 0x2000) {
                 patchedTbl = origTbl; smbAr = ApplySmbTargets(patchedTbl, tg.smb);
                 std::vector<uint64_t> hits; std::wstring why;
+                DIAG(L"smbios scan begin len=" + std::to_wstring(origTbl.size()));
                 bool scanOk = kl.ScanPhys(origTbl, hits, 32, why);
+                DIAG(L"smbios scan done ok=" + std::to_wstring(scanOk ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
                 Trace(L"smbios table scan ok=%d hits=%u why=%ls", scanOk ? 1 : 0, (unsigned)hits.size(), why.c_str());
                 if (scanOk) {
                     int patchedN = 0;
@@ -251,6 +259,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     mssSerOk = physSerOk;
                     if (physTableOk) patchedTable = patchedTbl;
                     Trace(L"smbios copies patched=%d/%u reread=%d", patchedN, (unsigned)hits.size(), rdOk ? 1 : 0);
+                    DIAG(L"smbios writes done patched=" + std::to_wstring(patchedN) + L" rdOk=" + std::to_wstring(rdOk ? 1 : 0));
                     if (physTableOk) {
                         setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" B)");
                         ui->OnDetail(L"Physical Map   : SMBIOS table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" bytes, " + std::to_wstring(hits.size()) + L" copy/copies, re-read match)");
@@ -278,17 +287,22 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 std::vector<uint64_t> hits;
                 bool ok = false;
                 Trace(L"disk %d patch begin (serial='%s' len=%u)", di, serial.c_str(), (unsigned)serial.size());
+                DIAG(L"disk " + std::to_wstring(di) + L" begin serial=" + U2W(serial));
                 if (spoof.size() != serial.size()) { why = L"serial shape unsupported"; }
                 else {
                     std::vector<uint8_t> pat(serial.begin(), serial.end());
-                    if (kl.ScanPhys(pat, hits, 64, why)) {
+                    bool dsOk = kl.ScanPhys(pat, hits, 64, why);
+                    DIAG(L"disk " + std::to_wstring(di) + L" scan ok=" + std::to_wstring(dsOk ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
+                    if (dsOk) {
                         bool wok = true;
                         for (uint64_t hp : hits) if (!kl.PhysWriteVerify(hp, spoof.data(), (uint32_t)serial.size())) { wok = false; break; }
+                        DIAG(L"disk " + std::to_wstring(di) + L" write wok=" + std::to_wstring(wok ? 1 : 0));
                         if (!wok) {
                             for (uint64_t hp : hits) kl.PhysWrite(hp, serial.data(), (uint32_t)serial.size());
                             why = L"physical write failed";
                         } else {
                             std::string after = TrimSp(DiskSerialAt(di));
+                            DIAG(L"disk " + std::to_wstring(di) + L" requery=" + U2W(after));
                             if (after == spoof || (!NormSerial(after).empty() && NormSerial(after) == NormSerial(spoof))) ok = true;
                             else {
                                 for (uint64_t hp : hits) kl.PhysWrite(hp, serial.data(), (uint32_t)serial.size());
@@ -339,7 +353,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
                     seen++;
                     uint32_t o = 0, sp = 0; std::wstring why;
+                    DIAG(std::wstring(L"vol ") + L + L" begin");
                     bool ok = kl.PatchVolumeSerial(L, o, sp, why);
+                    DIAG(std::wstring(L"vol ") + L + L" done ok=" + std::to_wstring(ok ? 1 : 0));
                     Trace(L"vol %c patch done ok=%d orig=0x%08X spoof=0x%08X why=%ls", L, ok ? 1 : 0, o, sp, why.c_str());
                     if (ok) {
                         okN++; volTg.push_back({ std::wstring(1, L), o, sp });
@@ -362,7 +378,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         {
             std::vector<GpuTgt> gt; int gok = 0, gfail = 0, gna = 0; std::wstring gdet, gwhy;
             bool gran = false;
+            DIAG(L"gpu begin");
             if (kaslrOk) gran = DoGpuApply(kl, gt, gok, gfail, gna, gdet, gwhy);
+            DIAG(L"gpu done ok=" + std::to_wstring(gok) + L" fail=" + std::to_wstring(gfail) + L" na=" + std::to_wstring(gna));
             Trace(L"gpu done ok=%d fail=%d na=%d ran=%d", gok, gfail, gna, gran ? 1 : 0);
             if (!kaslrOk) { setL(L_GPU, ST_FAIL, L"kernel base unresolved"); ui->OnDetail(L"GPU Adapter ID : unavailable (kernel base unresolved)"); }
             else if (gna && gok == 0 && gfail == 0) { prof.gpus.clear(); setL(L_GPU, ST_NA, L"no hardware GPU adapter"); ui->OnDetail(L"GPU Adapter ID : " + gdet); }
@@ -371,7 +389,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         }
         Trace(L"gpu end");
         Trace(L"unload begin");
+        DIAG(L"unload begin");
         kl.Unload();
+        DIAG(L"unload done");
         Trace(L"unload end");
         ui->OnLog(L"kernel layer unloaded");
     }
@@ -381,12 +401,15 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     Trace(L"reg smbios begin");
     bool regSmbOk = PatchRegistrySmbios(tg.smb, regUuidOk, regSerOk);
     Trace(L"reg smbios done ok=%d", regSmbOk ? 1 : 0);
+    DIAG(L"reg smbios done ok=" + std::to_wstring(regSmbOk ? 1 : 0));
 
     // ---------- refresh system management cache, re-read via WMI / RSMB ----------
     Trace(L"wmi refresh begin");
+    DIAG(L"wmi refresh begin");
     WmiSnap w;
     RefreshWmiSnap(w, &tg.uuidStr, &tg.smb.t1ser, &tg.smb.t2ser);
     Trace(L"wmi refresh end wmiUuid=%s", w.uuid.c_str());
+    DIAG(L"wmi refresh end");
     ui->OnLog(L"system management cache refreshed");
     std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
     std::string expUuidU = UpperA(tg.uuidStr);
@@ -446,6 +469,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
 
     // ---------- MAC address ----------
     Trace(L"mac begin");
+    DIAG(L"mac begin");
     {
         std::vector<std::wstring> keys;
         auto liveBefore = EnumLiveNics();
@@ -493,6 +517,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     }
 
     Trace(L"mac end; registry begin");
+    DIAG(L"mac end; registry begin");
     // ---------- registry identifiers ----------
     {
         DWORD e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0;
@@ -542,6 +567,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     }
 
     Trace(L"edid begin");
+    DIAG(L"edid begin");
     // ---------- Display / Monitor ID (EDID serial) ----------
     {
         if (prof.edids.empty()) {
@@ -566,6 +592,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     }
 
     Trace(L"mounted begin");
+    DIAG(L"mounted begin");
     // ---------- MountedDevices volume labels (names only; mapping data never altered) ----------
     {
         Phase1Res mr; if (bootMode) { mr.any = false; mr.detail = L"not applied in boot mode"; } else mr = DoMountedApply(prof);
@@ -575,6 +602,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         else { setL(L_MOUNT, ST_FAIL, std::to_wstring(mr.fail) + L" of " + std::to_wstring(mr.ok + mr.fail) + L" failed"); ui->OnDetail(L"Mounted Volume ID : " + mr.detail + (mr.why.empty() ? L"" : L"  (" + mr.why + L")")); }
     }
     Trace(L"usb begin");
+    DIAG(L"usb begin");
     // ---------- USBSTOR / USB serial instance names ----------
     {
         Phase1Res ur; if (bootMode) { ur.any = false; ur.detail = L"not applied in boot mode"; } else ur = DoUsbApply(prof);
@@ -585,6 +613,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     }
 
     Trace(L"registry end; tpm begin");
+    DIAG(L"tpm begin");
     // ---------- TPM presence ----------
     {
         if (prof.origTpmPresent) {
@@ -613,7 +642,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     prof.lastComputerName = lastName;
     prof.lastSmbTable = physTableOk ? patchedTable : std::vector<uint8_t>{};
     prof.lastStamp = (uint64_t)time(nullptr);
+    DIAG(L"save profile");
     SaveProfile(prof);
+    DIAG(L"apply done");
 
     if (!bootMode) {
         if (BootTaskInstalled()) { RunHidden(L"schtasks.exe /Delete /TN SpufmeReset /F", 15000); ui->OnLog(L"boot task active \u2014 automatic reset disabled"); }
