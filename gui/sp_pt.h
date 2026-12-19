@@ -55,7 +55,7 @@ static int RunKCheckCli() {
 // Diagnostic: installs the SCSI/ATA/NVMe hooks with the shared blob, verifies INQUIRY VPD 0x80 is rewritten, then unhooks.
 static int RunHookTestCli() {
     std::wstring o;
-    auto emit = [&]() { std::string s = W2U(o + L"\r\n"); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0; if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr); };
+    auto emit = [&]() { if (g_hookDbg) WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", W2U(o + L"\r\n"), false); std::string s = W2U(o + L"\r\n"); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0; if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr); };
     auto pageText = [](const uint8_t* d, int n) { std::wstring s; for (int i = 4; i < 4 + n && i < 28; i++) { wchar_t c = (wchar_t)d[i]; s += (c >= 32 && c < 127) ? c : L'.'; } return s; };
     auto dbg = [](const std::wstring& t) { WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", W2U(t + L"\r\n"), false); Sleep(900); };
     WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", "start\r\n", true);
