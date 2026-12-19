@@ -18,6 +18,7 @@
 #include <ipifcons.h>
 #include <tlhelp32.h>
 #include <sddl.h>
+#include <shlobj.h>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdint>
@@ -63,21 +64,43 @@ static std::wstring JoinW(const std::vector<std::wstring>& v, const std::wstring
     std::wstring o; for (size_t i = 0; i < v.size(); i++) { if (i) o += sep; o += v[i]; } return o;
 }
 
-// ---------------- crash trace (neutral progress markers, written through to disk so they survive a bugcheck) ----------------
+// ---------------- crash log: written through to disk so it survives a bugcheck; mirrored to the Desktop ----------------
+static void WriteThroughFile(const std::wstring& path, const std::string& data, bool recreate) {
+    HANDLE h = CreateFileW(path.c_str(), recreate ? GENERIC_WRITE : FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           recreate ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    if (!data.empty()) WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+static std::wstring DesktopLogPath() {
+    wchar_t buf[MAX_PATH] = L"";
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, buf)) && buf[0]) return std::wstring(buf) + L"\\spufme-log.txt";
+    wchar_t up[MAX_PATH] = L""; DWORD n = GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
+    if (n && up[0]) return std::wstring(up, n) + L"\\Desktop\\spufme-log.txt";
+    return L"C:\\Users\\Public\\Desktop\\spufme-log.txt";
+}
+static std::wstring LogStamp() {
+    SYSTEMTIME st{}; GetLocalTime(&st); wchar_t b[64];
+    swprintf(b, 64, L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
 static void TraceReset() {
     CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
-    HANDLE h = CreateFileW(L"C:\\ProgramData\\Spufme\\trace.log", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (h != INVALID_HANDLE_VALUE) { DWORD wr = 0; const char* m = "trace start\r\n"; WriteFile(h, m, 13, &wr, nullptr); FlushFileBuffers(h); CloseHandle(h); }
+    std::string head = W2U(L"spufme log  build 1.10  " + LogStamp() + L"\r\n");
+    WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", head, true);
+    WriteThroughFile(DesktopLogPath(), head, true);
 }
 static void Trace(const wchar_t* fmt, ...) {
     wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
     std::string u = W2U(std::wstring(buf) + L"\r\n");
-    HANDLE h = CreateFileW(L"C:\\ProgramData\\Spufme\\trace.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
-        h = CreateFileW(L"C:\\ProgramData\\Spufme\\trace.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
-    }
-    if (h != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(h, u.data(), (DWORD)u.size(), &wr, nullptr); FlushFileBuffers(h); CloseHandle(h); }
+    WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", u, false);
+    WriteThroughFile(DesktopLogPath(), u, false);
+}
+static void DeskLog(const std::wstring& line) {
+    WriteThroughFile(DesktopLogPath(), W2U(line) + "\r\n", false);
 }
 
 // ---------------- RNG ----------------
