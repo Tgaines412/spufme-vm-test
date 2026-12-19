@@ -318,7 +318,7 @@ static std::string DiskSerialAt(int drive) {
 }
 // _RAID_UNIT_EXTENSION.Identity (_STOR_IDENTITY at +0x70): SerialNumber _STRING at +0x78 (Length u16, MaxLength u16), Buffer ptr at +0x80.
 static std::wstring HexU32(uint32_t v) { wchar_t b[16]; swprintf(b, 16, L"0x%08X", v); return b; }
-static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std::string& orig, const std::string& spoof, const KernelProfile* kp, std::wstring& why) {
+static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std::string& orig, const KernelProfile* kp, std::string& spoofOut, std::wstring& why) {
     why.clear();
     if (!kp) { why = L"no profile"; return false; }
     uint8_t d[0x60];
@@ -336,16 +336,26 @@ static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std:
     std::vector<uint8_t> sb(slen, 0);
     if (!KRead(dev, sbuf, sb.data(), slen)) { why = L"tag=ok len=" + std::to_wstring(slen) + L" buf unreadable"; return false; }
     std::string cur((const char*)sb.data(), slen);
-    if (TrimSp(cur) != orig) { why = L"tag=ok len=" + std::to_wstring(slen) + L" cur='" + U2W(TrimSp(cur)) + L"'"; return false; }
-    std::string rep = spoof; while (rep.size() < slen) rep.push_back(' ');
+    std::string curT = TrimSp(cur);
+    std::string nCur = NormSerial(curT), nOrig = NormSerial(orig);
+    if (nCur.empty() || (curT != orig && nCur != nOrig)) {
+        why = L"tag=ok len=" + std::to_wstring(slen) + L" cur='" + U2W(curT) + L"' orig='" + U2W(orig) + L"'";
+        return false;
+    }
+    // spoof in the same shape as the buffer text
+    std::string sp = RandomizeLike(curT);
+    if (sp == curT) sp = RandomizeLike(orig);
+    std::string rep = sp; while (rep.size() < slen) rep.push_back(' ');
     if (rep.size() > slen) rep.resize(slen);
     if (!KWrite(dev, sbuf, rep.data(), slen)) { why = L"write failed"; return false; }
     std::string after;
-    if (SerialQuery(h, after) && TrimSp(after) == spoof) { why = L"ok"; return true; }
+    bool qok = SerialQuery(h, after);
+    std::string aT = TrimSp(after);
+    if (qok && (aT == sp || (!NormSerial(aT).empty() && NormSerial(aT) == NormSerial(sp)))) { spoofOut = sp; why = L"ok"; return true; }
     KWrite(dev, sbuf, cur.data(), slen);
-    why = L"tag=ok len=" + std::to_wstring(slen) + L" requery='" + U2W(TrimSp(after)) + L"'"; return false;
+    why = L"tag=ok len=" + std::to_wstring(slen) + L" requery='" + U2W(aT) + L"' wrote='" + U2W(sp) + L"'"; return false;
 }
-static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const std::string& spoof, const KernelProfile* kp, std::wstring& why) {
+static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const KernelProfile* kp, std::string& spoofOut, std::wstring& why) {
     why.clear();
     if (!kp) { why = L"no profile"; return false; }
     uint64_t fobj = FindFileObject(h); if (!IsKernelVa(fobj)) { why = L"no file object"; return false; }
@@ -356,27 +366,30 @@ static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, con
     uint64_t lowerPdo = 0; if (!KRead64(dev, ext + kp->fdoLowerPdo, lowerPdo) || !IsKernelVa(lowerPdo)) { why = L"no lower device"; return false; }
     Trace(L"  disk fobj=0x%llX dobj=0x%llX ext=0x%llX lowerPdo=0x%llX", (unsigned long long)fobj, (unsigned long long)dobj, (unsigned long long)ext, (unsigned long long)lowerPdo);
     std::wstring w1, w2;
-    if (PatchUnitExtSerial(dev, h, lowerPdo, orig, spoof, kp, w1)) { why = L"ok"; return true; }
+    if (PatchUnitExtSerial(dev, h, lowerPdo, orig, kp, spoofOut, w1)) { why = L"ok"; return true; }
     why = L"pdo: " + w1;
     uint8_t p[0x60];
     if (KRead(dev, lowerPdo, p, sizeof(p))) {
         uint64_t att = *(uint64_t*)(p + 0x18);
         Trace(L"    pdo why=%ls; attached=0x%llX", w1.c_str(), (unsigned long long)att);
-        if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, spoof, kp, w2)) { why = L"ok"; return true; }
+        if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, kp, spoofOut, w2)) { why = L"ok"; return true; }
         if (!w2.empty()) why += L"; attached: " + w2;
         // last resort: cached serial bytes inside the lower PDO extension
         uint64_t pe = *(uint64_t*)(p + 0x40);
         Trace(L"    scan pe=0x%llX", (unsigned long long)pe);
-        std::vector<uint8_t> eb(0x2000, 0);
-        if (IsKernelVa(pe) && KRead(dev, pe, eb.data(), (uint32_t)eb.size())) {
-            std::string needle = orig; needle.push_back('\0'); std::string rep = spoof; rep.push_back('\0');
-            for (size_t k = 0; k + needle.size() <= eb.size(); k++) {
-                if (memcmp(&eb[k], needle.data(), needle.size()) == 0) {
-                    if (KWrite(dev, pe + k, rep.data(), (uint32_t)rep.size())) {
-                        std::string after;
-                        if (SerialQuery(h, after) && TrimSp(after) == spoof) { why = L"ok(scan)"; return true; }
-                        KWrite(dev, pe + k, orig.data(), (uint32_t)orig.size());
-                        why += L"; scan requery='" + U2W(TrimSp(after)) + L"'";
+        if (IsKernelVa(pe) && NormSerial(orig).size() >= 6) {
+            std::vector<uint8_t> eb(0x2000, 0);
+            if (KRead(dev, pe, eb.data(), (uint32_t)eb.size())) {
+                std::string ssp = RandomizeLike(orig);
+                std::string needle = TrimSp(orig); std::string rep = ssp;
+                for (size_t k = 0; k + needle.size() <= eb.size(); k++) {
+                    if (memcmp(&eb[k], needle.data(), needle.size()) == 0) {
+                        if (KWrite(dev, pe + k, rep.data(), (uint32_t)rep.size())) {
+                            std::string after;
+                            if (SerialQuery(h, after) && TrimSp(after) == ssp) { spoofOut = ssp; why = L"ok(scan)"; return true; }
+                            KWrite(dev, pe + k, needle.data(), (uint32_t)needle.size());
+                            why += L"; scan requery='" + U2W(TrimSp(after)) + L"'";
+                        }
                     }
                 }
             }

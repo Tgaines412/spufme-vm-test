@@ -275,21 +275,23 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         int disksSeen = 0, disksOk = 0, disksFail = 0; std::wstring diskWhy;
         if (kaslrOk && kc.diskOk) {
             for (int di = 0; di < 8; di++) {
+                Trace(L"disk probe %d", di);
                 wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", di);
                 HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
                 if (h == INVALID_HANDLE_VALUE) continue;
                 std::string serial = TrimSp(DiskSerialProp(h));
                 if (serial.empty()) { CloseHandle(h); continue; }
                 disksSeen++;
-                std::string spoof = RandomizeLike(serial);
+                std::string spoof;
                 std::wstring why;
-                Trace(L"disk %d patch begin (serial len=%u)", di, (unsigned)serial.size());
-                bool ok = PatchDiskViaStack(kl.dev, h, serial, spoof, kc.prof, why);
-                Trace(L"disk %d patch done ok=%d why=%ls", di, ok ? 1 : 0, why.c_str());
+                Trace(L"disk %d patch begin (serial='%s' len=%u)", di, serial.c_str(), (unsigned)serial.size());
+                bool ok = PatchDiskViaStack(kl.dev, h, serial, kc.prof, spoof, why);
+                Trace(L"disk %d patch done ok=%d spoof='%s' why=%ls", di, ok ? 1 : 0, spoof.c_str(), why.c_str());
                 CloseHandle(h);
                 if (ok) {
                     std::string after = TrimSp(DiskSerialAt(di));
-                    if (after != spoof) { ok = false; why = L"requery='" + U2W(after) + L"'"; }
+                    Trace(L"disk %d requery='%s'", di, after.c_str());
+                    if (!(after == spoof || (!NormSerial(after).empty() && NormSerial(after) == NormSerial(spoof)))) { ok = false; why = L"requery='" + U2W(after) + L"'"; }
                 }
                 if (ok) {
                     disksOk++; diskTg.push_back({ (uint32_t)di, U2W(serial), U2W(spoof) });
@@ -305,6 +307,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             ui->OnDetail(L"Disk Serial    : unavailable (storage driver build " + kc.storportVer + L" / " + kc.classpnpVer + L" is not supported)");
         }
         if (kaslrOk && kc.diskOk) {
+            Trace(L"disk row update (seen=%d ok=%d fail=%d)", disksSeen, disksOk, disksFail);
             if (disksSeen == 0) {
                 setL(L_DISK, ST_NA, L"no disk serial exposed");
                 ui->OnDetail(L"Disk Serial    : not exposed by this system");
@@ -322,6 +325,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 if (!diskWhy.empty()) d += L"  (" + diskWhy + L")";
                 ui->OnDetail(d);
             }
+            Trace(L"disk row done");
         }
         Trace(L"unload begin");
         kl.Unload();
@@ -580,7 +584,7 @@ static int DoVerify(UiSink* ui) {
             for (size_t k = 0; k < prof.lastDisks.size(); k++) {
                 auto& dt = prof.lastDisks[k];
                 std::string cur = TrimSp(DiskSerialAt((int)dt.index));
-                bool eq = SerEq(cur, W2U(dt.spoof));
+                bool eq = SerEq(cur, W2U(dt.spoof)) || (!NormSerial(cur).empty() && NormSerial(cur) == NormSerial(W2U(dt.spoof)));
                 if (!eq) all = false;
                 if (k) d += L" | ";
                 d += L"drive " + std::to_wstring(dt.index) + L" StorageQuery '" + U2W(cur) + L"' expected '" + dt.spoof + L"' (original '" + dt.orig + L"')";

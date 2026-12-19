@@ -53,6 +53,12 @@ static std::string TrimSp(const std::string& s) {
     return s.substr(a, b - a);
 }
 static std::string UpperA(std::string s) { for (auto& c : s) c = (char)toupper((unsigned char)c); return s; }
+// Serial comparison key: uppercase, separators (space - _ .) removed.
+static std::string NormSerial(const std::string& s) {
+    std::string o;
+    for (unsigned char c : s) { if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0 || c == '-' || c == '_' || c == '.') continue; o.push_back((char)toupper(c)); }
+    return o;
+}
 static bool EqUpperTrim(const std::string& a, const std::string& b) { return UpperA(TrimSp(a)) == UpperA(TrimSp(b)); }
 static std::wstring HexW(uint64_t v) { wchar_t b[32]; swprintf(b, 32, L"0x%016llX", (unsigned long long)v); return b; }
 static std::wstring Ellipsis(const std::wstring& s, size_t maxLen) {
@@ -89,7 +95,7 @@ static std::wstring LogStamp() {
 }
 static void TraceReset() {
     CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
-    std::string head = W2U(L"spufme log  build 1.11  " + LogStamp() + L"\r\n");
+    std::string head = W2U(L"spufme log  build 1.12  " + LogStamp() + L"\r\n");
     WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", head, true);
     WriteThroughFile(DesktopLogPath(), head, true);
 }
