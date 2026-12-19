@@ -187,8 +187,12 @@ static bool HookPatchEntry(HANDLE dev, HookInst& hi, uint64_t stubVa, std::wstri
     std::vector<uint8_t> patch(hi.origEntry.size());
     patch[0] = 0x48; patch[1] = 0xB8; for (int i = 0; i < 8; i++) patch[2 + i] = (uint8_t)(stubVa >> (8 * i));
     patch[10] = 0xFF; patch[11] = 0xE0; for (size_t i = 12; i < patch.size(); i++) patch[i] = 0x90;
+    HDbg(L"entry: write " + std::to_wstring(patch.size()) + L" bytes at pa=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)hi.targetPa); return std::wstring(b); }() + L" stub=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)stubVa); return std::wstring(b); }());
     if (!KPhysWriteVerify(dev, hi.targetPa, patch.data(), (uint32_t)patch.size())) { why = L"entry patch failed"; return false; }
-    if (!KRead(dev, hi.targetVa, check, 12) || memcmp(check, patch.data(), 12) != 0) {
+    HDbg(L"entry: write+readback ok");
+    bool vok = KRead(dev, hi.targetVa, check, 12) && memcmp(check, patch.data(), 12) == 0;
+    HDbg(L"entry: kread verify ok=" + std::to_wstring(vok ? 1 : 0));
+    if (!vok) {
         KPhysWrite(dev, hi.targetPa, hi.origEntry.data(), (uint32_t)hi.origEntry.size());
         why = L"entry readback mismatch"; return false;
     }
