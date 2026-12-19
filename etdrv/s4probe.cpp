@@ -863,6 +863,74 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
                 }
             }
         }
+        // Walk every DEVICE_OBJECT of the lower driver (DRIVER_OBJECT.DeviceObject -> NextDevice) and search
+        // each DeviceExtension for the serial (ASCII) or raw NGUID bytes (all byte orders). The miniport's
+        // adapter device often holds the Identify Controller copy (SN + NGUID) that the query path rebuilds from.
+        if (!patched) {
+            uint64_t drvObj = *(uint64_t*)(dobj + 0x08);
+            uint8_t ng2[16] = {}, ngSpoof2[16] = {}; bool haveNg = false;
+            if (serial.size() == 40 && serial[4] == '_' && serial.back() == '.') {
+                auto ph16 = [](const std::string& str, uint8_t out[16]) -> bool {
+                    std::string hx; for (char c : str) if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) hx += c;
+                    if (hx.size() != 32) return false;
+                    auto hv = [](char c) -> int { if (c <= '9') return c - '0'; c = (char)toupper(c); return c - 'A' + 10; };
+                    for (int i = 0; i < 16; i++) out[i] = (uint8_t)((hv(hx[i * 2]) << 4) | hv(hx[i * 2 + 1]));
+                    return true;
+                };
+                haveNg = ph16(serial, ng2) && ph16(spoof, ngSpoof2);
+            }
+            uint64_t cur = 0; uint8_t drb[0x40];
+            if (IsKernelVa(drvObj) && KRead(dev, drvObj, drb, sizeof(drb))) cur = *(uint64_t*)(drb + 0x08);
+            for (int di = 0; di < 12 && IsKernelVa(cur) && !patched; di++) {
+                uint8_t d2[0x60];
+                if (!KRead(dev, cur, d2, sizeof(d2))) break;
+                uint64_t next = *(uint64_t*)(d2 + 0x10), ext2 = *(uint64_t*)(d2 + 0x40);
+                uint16_t t2 = *(uint16_t*)(d2 + 0), sz2 = *(uint16_t*)(d2 + 2); uint32_t dt2 = *(uint32_t*)(d2 + 0x48);
+                Log("DRVDEV %s[%d] devobj=0x%llX type=%u size=0x%X devType=0x%X ext=0x%llX", label, di, (unsigned long long)cur, t2, sz2, dt2, (unsigned long long)ext2);
+                if (IsKernelVa(ext2)) {
+                    std::vector<uint8_t> eb2(0x8000, 0);
+                    if (KRead(dev, ext2, eb2.data(), 0x8000)) {
+                        // 1) ASCII serial (+NUL)
+                        std::string needle = serial; needle.push_back('\0');
+                        std::string rep = spoof; rep.push_back('\0');
+                        for (size_t k = 0; k + needle.size() <= eb2.size() && !patched; k++) {
+                            if (eb2[k] == (uint8_t)serial[0] && memcmp(&eb2[k], needle.data(), needle.size()) == 0) {
+                                Log("DRVDEV %s[%d] serial-ascii hit ext+0x%llX", label, di, (unsigned long long)k);
+                                bool w = KWrite(dev, ext2 + k, rep.data(), (uint32_t)rep.size());
+                                std::string after; bool qok = SerialQuery(h, after);
+                                bool good = qok && after == spoof;
+                                Log("DRVDEV %s[%d] PATCH-ASCII ext+0x%llX write=%d requery='%s' => %s", label, di, (unsigned long long)k, w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+                                if (good) patched = true; else KWrite(dev, ext2 + k, serial.data(), (uint32_t)serial.size());
+                            }
+                        }
+                        // 2) raw NGUID in 4 byte orders
+                        if (!patched && haveNg) {
+                            for (int ord = 0; ord < 4 && !patched; ord++) {
+                                uint8_t a[16], b[16];
+                                for (int i = 0; i < 16; i++) {
+                                    int src = i;
+                                    if (ord == 1) src = i ^ 1;                    // swap bytes in 16-bit words
+                                    else if (ord == 2) src = i ^ 3;               // reverse each 32-bit dword
+                                    else if (ord == 3) src = 15 - i;              // full reverse
+                                    a[i] = ng2[src]; b[i] = ngSpoof2[src];
+                                }
+                                for (size_t k = 0; k + 16 <= eb2.size() && !patched; k++) {
+                                    if (memcmp(&eb2[k], a, 16) == 0) {
+                                        Log("DRVDEV %s[%d] NGUID hit ext+0x%llX order=%d", label, di, (unsigned long long)k, ord);
+                                        bool w = KWrite(dev, ext2 + k, b, 16);
+                                        std::string after; bool qok = SerialQuery(h, after);
+                                        bool good = qok && after == spoof;
+                                        Log("DRVDEV %s[%d] PATCH-NGUID ext+0x%llX order=%d write=%d requery='%s' => %s", label, di, (unsigned long long)k, ord, w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+                                        if (good) patched = true; else KWrite(dev, ext2 + k, a, 16);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = next;
+            }
+        }
         if (!patched) {
             LogF("LOWER[%s dump 0x200] %s", label, Hex(eb.data(), 0x200).c_str());
         }
