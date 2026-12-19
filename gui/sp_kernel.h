@@ -379,6 +379,30 @@ static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std:
     KWrite(dev, sbuf, cur.data(), slen);
     why = L"tag=ok len=" + std::to_wstring(slen) + L" requery='" + U2W(aT) + L"' wrote='" + U2W(sp) + L"'"; return false;
 }
+// ---------------- volume serial (VPB->SerialNumber, memory-resident; clears on restart) ----------------
+// FILE_OBJECT: +0x08 DeviceObject, +0x10 Vpb.  VPB: +0x08 DeviceObject, +0x18 SerialNumber (ULONG).
+static bool PatchVolumeSerial(HANDLE dev, wchar_t letter, uint32_t& origOut, uint32_t& spoofOut, std::wstring& why) {
+    why.clear();
+    wchar_t path[16]; swprintf(path, 16, L"\\\\.\\%c:", letter);
+    HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = L"open failed"; return false; }
+    uint64_t fobj = FindFileObject(h); if (!IsKernelVa(fobj)) { CloseHandle(h); why = L"no file object"; return false; }
+    uint8_t fo[0x18]; if (!KRead(dev, fobj, fo, sizeof(fo))) { CloseHandle(h); why = L"file object unreadable"; return false; }
+    uint64_t dobj = *(uint64_t*)(fo + 0x08), vpb = *(uint64_t*)(fo + 0x10);
+    CloseHandle(h);
+    if (!IsKernelVa(vpb)) { why = L"no vpb"; return false; }
+    uint64_t vdev = 0; if (!KRead64(dev, vpb + 0x08, vdev) || vdev != dobj) { why = L"vpb device mismatch"; return false; }
+    uint32_t cur = 0; if (!KRead32(dev, vpb + 0x18, cur)) { why = L"vpb serial unreadable"; return false; }
+    wchar_t root[8]; swprintf(root, 8, L"%c:\\", letter);
+    DWORD vs = 0; if (!GetVolumeInformationW(root, nullptr, 0, &vs, nullptr, nullptr, nullptr, 0)) { why = L"query failed"; return false; }
+    if (cur != vs) { wchar_t b[96]; swprintf(b, 96, L"vpb 0x%08X != api 0x%08X", cur, vs); why = b; return false; }
+    uint32_t ns = cur;
+    for (int t = 0; t < 8 && ns == cur; t++) { uint8_t r[4]; RandFill(r, 4); memcpy(&ns, r, 4); if (ns == 0) ns = 1; }
+    if (!KWrite(dev, vpb + 0x18, &ns, 4)) { why = L"write failed"; return false; }
+    DWORD vs2 = 0; GetVolumeInformationW(root, nullptr, 0, &vs2, nullptr, nullptr, nullptr, 0);
+    if (vs2 != ns) { KWrite(dev, vpb + 0x18, &cur, 4); why = L"api verify failed"; return false; }
+    origOut = cur; spoofOut = ns; why = L"ok"; return true;
+}
 static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const KernelProfile* kp, std::string& spoofOut, std::wstring& why) {
     why.clear();
     if (!kp) { why = L"no profile"; return false; }

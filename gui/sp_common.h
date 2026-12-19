@@ -95,7 +95,7 @@ static std::wstring LogStamp() {
 }
 static void TraceReset() {
     CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
-    std::string head = W2U(L"spufme log  build 1.17  " + LogStamp() + L"\r\n");
+    std::string head = W2U(L"spufme log  build 1.20  " + LogStamp() + L"\r\n");
     WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", head, true);
     WriteThroughFile(DesktopLogPath(), head, true);
 }
@@ -229,6 +229,16 @@ static bool RegKeyExists(const wchar_t* path) {
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
     RegCloseKey(hk); return true;
 }
+static const wchar_t* kResetTaskName = L"SpufmeReset";
+static const wchar_t* kRegWu = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate";
+struct NameVal { std::wstring path, name, val; };
+struct EdidOrig { std::wstring keyRel; std::vector<uint8_t> orig; };
+static const NameVal kWinNameDefs[] = {
+    { L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", L"ComputerName", L"" },
+    { L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", L"ComputerName", L"" },
+    { L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", L"Hostname", L"" },
+    { L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", L"NV Hostname", L"" },
+};
 static bool EnablePrivilege(const wchar_t* name) {
     HANDLE tok = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
@@ -281,6 +291,86 @@ static bool DelValWithFix(const wchar_t* path, const wchar_t* name) {
     if (RegDelVal(path, name)) return true;
     ForceKeyWritable(path);
     return RegDelVal(path, name);
+}
+static LONG RegSetBinRet(const wchar_t* path, const wchar_t* name, const std::vector<uint8_t>& v) {
+    HKEY hk;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &hk);
+    if (r != ERROR_SUCCESS) return r;
+    r = RegSetValueExW(hk, name, 0, REG_BINARY, v.data(), (DWORD)v.size());
+    RegCloseKey(hk); return r;
+}
+static bool SetBinWithFix(const wchar_t* path, const wchar_t* name, const std::vector<uint8_t>& v, DWORD* errOut = nullptr) {
+    LONG r = RegSetBinRet(path, name, v);
+    if (r != ERROR_SUCCESS) { ForceKeyWritable(path); r = RegSetBinRet(path, name, v); }
+    if (errOut) *errOut = (DWORD)r;
+    if (r != ERROR_SUCCESS) return false;
+    std::vector<uint8_t> got; return RegGetBin(path, name, got) && got == v;
+}
+static wchar_t RandNameChar() {
+    static const wchar_t* set = L"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    uint8_t r; RandFill(&r, 1); return set[r % 32];
+}
+// randomize a wide name/string keeping character classes and length
+static std::wstring RandomizeNameLike(const std::wstring& in) {
+    std::wstring out = in;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        for (size_t i = 0; i < in.size(); i++) {
+            wchar_t c = in[i]; uint8_t r; RandFill(&r, 1);
+            if (c >= L'0' && c <= L'9') out[i] = (wchar_t)(L'0' + (r % 10));
+            else if (c >= L'A' && c <= L'Z') out[i] = (wchar_t)(L'A' + (r % 26));
+            else if (c >= L'a' && c <= L'z') out[i] = (wchar_t)(L'a' + (r % 26));
+            else out[i] = c;
+        }
+        if (out != in) break;
+    }
+    return out;
+}
+static std::vector<EdidOrig> EnumEdids() {
+    std::vector<EdidOrig> out; HKEY hk;
+    const wchar_t* base = L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, base, 0, KEY_READ, &hk) != ERROR_SUCCESS) return out;
+    for (DWORD i = 0; ; i++) {
+        wchar_t m[256]; DWORD ml = 256;
+        if (RegEnumKeyExW(hk, i, m, &ml, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        std::wstring mpath = std::wstring(base) + L"\\" + m; HKEY hm;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, mpath.c_str(), 0, KEY_READ, &hm) != ERROR_SUCCESS) continue;
+        for (DWORD j = 0; ; j++) {
+            wchar_t inst[256]; DWORD il = 256;
+            if (RegEnumKeyExW(hm, j, inst, &il, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            std::wstring kp = mpath + L"\\" + inst + L"\\Device Parameters";
+            std::vector<uint8_t> v;
+            if (RegGetBin(kp.c_str(), L"EDID", v) && v.size() >= 128) out.push_back({ kp, v });
+        }
+        RegCloseKey(hm);
+    }
+    RegCloseKey(hk);
+    return out;
+}
+static uint32_t EdidSerial(const std::vector<uint8_t>& d) { uint32_t v = 0; if (d.size() >= 16) memcpy(&v, d.data() + 0x0C, 4); return v; }
+// random serial number + serial string descriptor, EDID checksum fixed
+static std::vector<uint8_t> PatchEdid(const std::vector<uint8_t>& in) {
+    std::vector<uint8_t> d = in;
+    if (d.size() < 128) return d;
+    uint32_t old = EdidSerial(d); uint32_t ns = old;
+    for (int t = 0; t < 16 && ns == old; t++) { uint8_t r[4]; RandFill(r, 4); memcpy(&ns, r, 4); if (ns == 0) ns = 1; }
+    memcpy(&d[0x0C], &ns, 4);
+    for (int off : { 0x36, 0x48, 0x5A, 0x6C }) {
+        if (off + 18 > 128) break;
+        if (d[off + 3] == 0xFF) {
+            for (int i = 0; i < 13; i++) {
+                unsigned char c = d[off + 5 + i];
+                if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) d[off + 5 + i] = (unsigned char)RandNameChar();
+            }
+        }
+    }
+    uint8_t sum = 0; for (int i = 0; i < 127; i++) sum = (uint8_t)(sum + d[i]);
+    d[127] = (uint8_t)((256 - sum) & 0xFF);
+    return d;
+}
+static bool EdidChecksumOk(const std::vector<uint8_t>& d) {
+    if (d.size() < 128) return false;
+    uint8_t sum = 0; for (int i = 0; i < 128; i++) sum = (uint8_t)(sum + d[i]);
+    return sum == 0;
 }
 
 // ---------------- process / shell helpers ----------------
@@ -453,6 +543,7 @@ static const wchar_t* kDataDir = L"C:\\ProgramData\\Spufme";
 static const wchar_t* kProfPath = L"C:\\ProgramData\\Spufme\\profile.bin";
 
 struct DiskTgt { uint32_t index = 0; std::wstring orig, spoof; };
+struct VolTgt { std::wstring drive; uint32_t orig = 0, spoof = 0; };
 struct Prof {
     uint32_t version = 2;
     std::wstring origMachineGuid, origProductId, origHwProfileGuid, origMachineId, origAdapterUuid;
@@ -468,6 +559,17 @@ struct Prof {
     std::wstring lastMachineGuid, lastProductId, lastHwProfileGuid, lastMachineId, lastAdapterUuid;
     bool lastTpmDisabled = false;
     uint64_t lastStamp = 0;
+    // v20 additions (appended at end of stream)
+    bool origSusClientIdPresent = false; std::wstring origSusClientId;
+    bool origDpPresent = false; std::vector<uint8_t> origDigitalProductId;
+    bool origDp4Present = false; std::vector<uint8_t> origDigitalProductId4;
+    std::vector<NameVal> origNames;
+    std::vector<EdidOrig> edids;
+    bool lastSusPresent = false; std::wstring lastSusClientId;
+    bool lastDpPresent = false; std::vector<uint8_t> lastDigitalProductId;
+    bool lastDp4Present = false; std::vector<uint8_t> lastDigitalProductId4;
+    std::wstring lastComputerName;
+    std::vector<VolTgt> lastVols;
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -497,6 +599,19 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     for (auto& d : pr.lastDisks) { PutU32(b, d.index); PutWStr(b, d.orig); PutWStr(b, d.spoof); }
     PutWStr(b, pr.lastMachineGuid); PutWStr(b, pr.lastProductId); PutWStr(b, pr.lastHwProfileGuid); PutWStr(b, pr.lastMachineId); PutWStr(b, pr.lastAdapterUuid);
     PutU32(b, pr.lastTpmDisabled ? 1 : 0); PutU64(b, pr.lastStamp);
+    PutU32(b, pr.origSusClientIdPresent ? 1 : 0); PutWStr(b, pr.origSusClientId);
+    PutU32(b, pr.origDpPresent ? 1 : 0); PutBytes(b, pr.origDigitalProductId);
+    PutU32(b, pr.origDp4Present ? 1 : 0); PutBytes(b, pr.origDigitalProductId4);
+    PutU32(b, (uint32_t)pr.origNames.size());
+    for (auto& n : pr.origNames) { PutWStr(b, n.path); PutWStr(b, n.name); PutWStr(b, n.val); }
+    PutU32(b, (uint32_t)pr.edids.size());
+    for (auto& e : pr.edids) { PutWStr(b, e.keyRel); PutBytes(b, e.orig); }
+    PutU32(b, pr.lastSusPresent ? 1 : 0); PutWStr(b, pr.lastSusClientId);
+    PutU32(b, pr.lastDpPresent ? 1 : 0); PutBytes(b, pr.lastDigitalProductId);
+    PutU32(b, pr.lastDp4Present ? 1 : 0); PutBytes(b, pr.lastDigitalProductId4);
+    PutWStr(b, pr.lastComputerName);
+    PutU32(b, (uint32_t)pr.lastVols.size());
+    for (auto& v : pr.lastVols) { PutWStr(b, v.drive); PutU32(b, v.orig); PutU32(b, v.spoof); }
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -519,6 +634,19 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
     for (uint32_t i = 0; i < nd && r.ok; i++) { DiskTgt d; d.index = r.U32(); d.orig = r.WStr(); d.spoof = r.WStr(); pr.lastDisks.push_back(d); }
     pr.lastMachineGuid = r.WStr(); pr.lastProductId = r.WStr(); pr.lastHwProfileGuid = r.WStr(); pr.lastMachineId = r.WStr(); pr.lastAdapterUuid = r.WStr();
     pr.lastTpmDisabled = r.U32() != 0; pr.lastStamp = r.U64();
+    pr.origSusClientIdPresent = r.U32() != 0; pr.origSusClientId = r.WStr();
+    pr.origDpPresent = r.U32() != 0; pr.origDigitalProductId = r.Bytes();
+    pr.origDp4Present = r.U32() != 0; pr.origDigitalProductId4 = r.Bytes();
+    uint32_t nn2 = r.U32(); pr.origNames.clear();
+    for (uint32_t i = 0; i < nn2 && r.ok; i++) { NameVal n; n.path = r.WStr(); n.name = r.WStr(); n.val = r.WStr(); pr.origNames.push_back(n); }
+    uint32_t ne = r.U32(); pr.edids.clear();
+    for (uint32_t i = 0; i < ne && r.ok; i++) { EdidOrig e; e.keyRel = r.WStr(); e.orig = r.Bytes(); pr.edids.push_back(e); }
+    pr.lastSusPresent = r.U32() != 0; pr.lastSusClientId = r.WStr();
+    pr.lastDpPresent = r.U32() != 0; pr.lastDigitalProductId = r.Bytes();
+    pr.lastDp4Present = r.U32() != 0; pr.lastDigitalProductId4 = r.Bytes();
+    pr.lastComputerName = r.WStr();
+    uint32_t nv = r.U32(); pr.lastVols.clear();
+    for (uint32_t i = 0; i < nv && r.ok; i++) { VolTgt v; v.drive = r.WStr(); v.orig = r.U32(); v.spoof = r.U32(); pr.lastVols.push_back(v); }
     return r.ok;
 }
 static bool DpapiCrypt(bool protect, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
@@ -563,7 +691,7 @@ static bool LoadProfileFile(const std::wstring& path, Prof& pr) {
 static bool LoadProfile(Prof& pr) { return LoadProfileFile(kProfPath, pr); }
 
 // ---------------- SMBIOS helpers ----------------
-struct SmbInfo { bool ok = false; int type1 = -1, type2 = -1, type4 = -1; };
+struct SmbInfo { bool ok = false; int type1 = -1, type2 = -1, type3 = -1, type4 = -1; std::vector<int> type17; };
 static size_t SmbStrOff(const std::vector<uint8_t>& t, size_t strStart, uint8_t idx, size_t& outLen) {
     outLen = 0; if (idx == 0) return (size_t)-1;
     size_t p = strStart; uint8_t cur = 1;
@@ -583,7 +711,9 @@ static SmbInfo WalkSmbios(const std::vector<uint8_t>& t) {
         size_t strStart = off + slen; if (strStart > t.size()) break;
         if (type == 1 && r.type1 < 0) r.type1 = (int)off;
         else if (type == 2 && r.type2 < 0) r.type2 = (int)off;
+        else if (type == 3 && r.type3 < 0) r.type3 = (int)off;
         else if (type == 4 && r.type4 < 0) r.type4 = (int)off;
+        else if (type == 17 && slen >= 0x15) r.type17.push_back((int)off);
         if (type == 127) { r.ok = true; break; }
         size_t next = strStart;
         while (next + 1 < t.size() && !(t[next] == 0 && t[next + 1] == 0)) next++;
@@ -610,17 +740,28 @@ static bool HexToBytes(const std::string& h, std::vector<uint8_t>& out) {
     for (size_t i = 0; i < h.size(); i += 2) { int a = hv(h[i]), b = hv(h[i + 1]); if (a < 0 || b < 0) return false; out.push_back((uint8_t)((a << 4) | b)); }
     return true;
 }
-struct SmbVals { bool ok = false; std::string uuid, t1ser, t1sku, t2ser, t4ser; };
+static std::string SmbStr(const std::vector<uint8_t>& t, int off, uint8_t idxField) {
+    if (off < 0) return "";
+    const uint8_t* p = t.data() + off; size_t l = 0, o = SmbStrOff(t, off + p[1], p[idxField], l);
+    if (o == (size_t)-1) return "";
+    return std::string((const char*)t.data() + o, l);
+}
+struct SmbVals { bool ok = false; std::string uuid, t1ser, t1sku, t2ser, t4ser, t3ser, t3asset; std::vector<std::string> memMfg, memSer, memAsset, memPart; };
 static SmbVals ReadSmbVals(const std::vector<uint8_t>& t) {
     SmbVals v; SmbInfo si = WalkSmbios(t); v.ok = si.type1 >= 0;
     if (si.type1 >= 0) {
         const uint8_t* p = t.data() + si.type1; v.uuid = GuidStr(p + 0x08);
-        size_t l = 0, o;
-        o = SmbStrOff(t, si.type1 + p[1], p[0x07], l); if (o != (size_t)-1) v.t1ser.assign((const char*)t.data() + o, l);
-        o = SmbStrOff(t, si.type1 + p[1], p[0x19], l); if (o != (size_t)-1) v.t1sku.assign((const char*)t.data() + o, l);
+        v.t1ser = SmbStr(t, si.type1, 0x07); v.t1sku = SmbStr(t, si.type1, 0x19);
     }
-    if (si.type2 >= 0) { const uint8_t* p = t.data() + si.type2; size_t l = 0, o = SmbStrOff(t, si.type2 + p[1], p[0x07], l); if (o != (size_t)-1) v.t2ser.assign((const char*)t.data() + o, l); }
-    if (si.type4 >= 0) { const uint8_t* p = t.data() + si.type4; size_t l = 0, o = SmbStrOff(t, si.type4 + p[1], p[0x20], l); if (o != (size_t)-1) v.t4ser.assign((const char*)t.data() + o, l); }
+    v.t2ser = SmbStr(t, si.type2, 0x07);
+    v.t4ser = SmbStr(t, si.type4, 0x20);
+    if (si.type3 >= 0) { v.t3ser = SmbStr(t, si.type3, 0x07); v.t3asset = SmbStr(t, si.type3, 0x08); }
+    for (int off : si.type17) {
+        v.memMfg.push_back(SmbStr(t, off, 0x17));
+        v.memSer.push_back(SmbStr(t, off, 0x18));
+        v.memAsset.push_back(SmbStr(t, off, 0x19));
+        v.memPart.push_back(SmbStr(t, off, 0x1A));
+    }
     return v;
 }
 static bool ReadRsmbRaw(std::vector<uint8_t>& raw, std::vector<uint8_t>* table = nullptr) {
@@ -635,19 +776,27 @@ static bool ReadRsmbRaw(std::vector<uint8_t>& raw, std::vector<uint8_t>* table =
     }
     return true;
 }
-struct SmbTargets { uint8_t uuid[16] = {}; std::string t1ser, t1sku, t2ser, t4ser; };
+struct SmbTargets {
+    uint8_t uuid[16] = {};
+    std::string t1ser, t1sku, t2ser, t4ser;
+    std::string t3ser, t3asset;
+    std::vector<std::string> memMfg, memSer, memAsset, memPart;
+};
 static void MakeSmbTargets(const std::vector<uint8_t>& origTable, SmbTargets& tg) {
     RandFill(tg.uuid, 16);
     tg.uuid[7] = (uint8_t)((tg.uuid[7] & 0x0F) | 0x40);  // version 4 (SMBIOS little-endian d3 high byte)
     tg.uuid[8] = (uint8_t)((tg.uuid[8] & 0x3F) | 0x80);  // RFC 4122 variant
     SmbVals v = ReadSmbVals(origTable);
     if (!v.ok) return;
-    if (!v.t1ser.empty()) tg.t1ser = RandomizeLike(v.t1ser);
-    if (!v.t1sku.empty()) tg.t1sku = RandomizeLike(v.t1sku);
-    if (!v.t2ser.empty()) tg.t2ser = RandomizeLike(v.t2ser);
-    if (!v.t4ser.empty()) tg.t4ser = RandomizeLike(v.t4ser);
+    auto rz = [](const std::string& in) { return in.empty() ? std::string() : RandomizeLike(in); };
+    tg.t1ser = rz(v.t1ser); tg.t1sku = rz(v.t1sku); tg.t2ser = rz(v.t2ser); tg.t4ser = rz(v.t4ser);
+    tg.t3ser = rz(v.t3ser); tg.t3asset = rz(v.t3asset);
+    for (size_t i = 0; i < v.memSer.size(); i++) {
+        tg.memMfg.push_back(rz(v.memMfg[i])); tg.memSer.push_back(rz(v.memSer[i]));
+        tg.memAsset.push_back(rz(v.memAsset[i])); tg.memPart.push_back(rz(v.memPart[i]));
+    }
 }
-struct SmbApplyRes { bool uuid = false, t1 = true, t1sku = true, t2 = true, t4 = true; };
+struct SmbApplyRes { bool uuid = false, t1 = true, t1sku = true, t2 = true, t4 = true; int t3 = 0, t17 = 0; };
 // Write targets into a SMBIOS table copy (string lengths must match; replaced in place).
 static SmbApplyRes ApplySmbTargets(std::vector<uint8_t>& t, const SmbTargets& tg) {
     SmbApplyRes r; SmbInfo si = WalkSmbios(t);
@@ -664,5 +813,13 @@ static SmbApplyRes ApplySmbTargets(std::vector<uint8_t>& t, const SmbTargets& tg
     r.t1sku = rep(si.type1, 0x19, tg.t1sku);
     r.t2 = rep(si.type2, 0x07, tg.t2ser);
     r.t4 = rep(si.type4, 0x20, tg.t4ser);
+    if (si.type3 >= 0) {
+        if (rep(si.type3, 0x07, tg.t3ser)) r.t3++; if (rep(si.type3, 0x08, tg.t3asset)) r.t3++;
+    }
+    for (size_t i = 0; i < si.type17.size() && i < tg.memSer.size(); i++) {
+        int off = si.type17[i];
+        if (rep(off, 0x17, tg.memMfg[i])) r.t17++; if (rep(off, 0x18, tg.memSer[i])) r.t17++;
+        if (rep(off, 0x19, tg.memAsset[i])) r.t17++; if (rep(off, 0x1A, tg.memPart[i])) r.t17++;
+    }
     return r;
 }

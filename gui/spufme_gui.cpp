@@ -187,7 +187,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.17", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.20", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[5] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Blocklist / SAC \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 5; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -640,7 +640,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lParam;
-        mm->ptMinTrackSize.x = S(920); mm->ptMinTrackSize.y = S(900);
+        mm->ptMinTrackSize.x = S(920); mm->ptMinTrackSize.y = S(960);
         return 0;
     }
     case WM_CLOSE:
@@ -666,8 +666,10 @@ static int RunHeadless() {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool boot = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--boot") == 0;
+    bool restoreOnce = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--restore-once") == 0;
     if (argv) LocalFree(argv);
     if (boot) return RunHeadless();
+    if (restoreOnce) return RunRestoreOnce();
     g_inst = hInst;
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     typedef BOOL(WINAPI* pSetCtx)(HANDLE);
@@ -681,7 +683,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wc.hIconSm = wc.hIcon;
     if (!RegisterClassExW(&wc)) return 1;
     g_hwnd = CreateWindowExW(0, L"SpufmeWnd", L"Spufme", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                             MulDiv(1000, g_dpi, 96), MulDiv(1020, g_dpi, 96), nullptr, nullptr, hInst, nullptr);
+                             MulDiv(1000, g_dpi, 96), MulDiv(1080, g_dpi, 96), nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
     ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd);
     MSG msg;

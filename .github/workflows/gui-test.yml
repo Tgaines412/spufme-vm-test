@@ -132,7 +132,23 @@ jobs:
           [W]::Click($top, 1008); Start-Sleep -Milliseconds 500
           $applyEn = [W]::IsWindowEnabled([W]::Find($top, 1001))
           Say "apply_enabled_after_ack=$applyEn"
+          function ExtraChecks($tag) {
+            try { Say "VOL[$tag]=" + ((cmd /c vol C: 2>&1 | Out-String) -replace '\s+', ' ').Trim() } catch { Say "VOL[$tag]=err $($_.Exception.Message)" }
+            Say "SUS[$tag]=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -ErrorAction SilentlyContinue).SusClientId
+            Say "DP[$tag]=" + [BitConverter]::ToString((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).DigitalProductId)
+            Say "CNAME[$tag]=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue).ComputerName + " / " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName' -ErrorAction SilentlyContinue).ComputerName + " / " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction SilentlyContinue).Hostname
+            Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY' -ErrorAction SilentlyContinue | ForEach-Object {
+              $m = $_.PSChildName
+              Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+                $e = (Get-ItemProperty (Join-Path $_.PSPath 'Device Parameters') -Name EDID -ErrorAction SilentlyContinue).EDID
+                if ($e -and $e.Length -ge 16) { $ser = [BitConverter]::ToUInt32($e, 12); $sum = 0; for ($i = 0; $i -lt 128 -and $i -lt $e.Length; $i++) { $sum = ($sum + $e[$i]) -band 0xFF }; Say ("EDID[$tag]=" + $m + " serial=0x" + $ser.ToString('X8') + " len=" + $e.Length + " csum=" + $sum) }
+              }
+            }
+            try { Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop | ForEach-Object { Say "RAM[$tag]=$($_.DeviceLocator) | $($_.SerialNumber) | $($_.PartNumber) | $($_.Manufacturer)" } } catch { Say "RAM[$tag]=err $($_.Exception.Message)" }
+            try { Say "CHASSIS[$tag]=" + (Get-CimInstance Win32_SystemEnclosure -ErrorAction Stop).SerialNumber } catch { Say "CHASSIS[$tag]=err $($_.Exception.Message)" }
+          }
           Say "==== INDEPENDENT CHECKS BEFORE APPLY ===="
+          ExtraChecks "before"
           Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-BEFORE $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status) | $($_.InterfaceGuid)" }
           Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-BEFORE $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)" } }
           Shot $top "artifacts\shot_initial.png"
@@ -165,6 +181,9 @@ jobs:
             try { Get-Disk -ErrorAction Stop | ForEach-Object { Say "GETDISK $($_.Number):$($_.SerialNumber)" } } catch { Say "getdisk_err: $($_.Exception.Message)" }
             Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-AFTER $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status) | $($_.InterfaceGuid)" }
             Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-AFTER $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)" } }
+            ExtraChecks "after"
+            $rt = schtasks.exe /Query /TN SpufmeReset /FO LIST 2>&1 | Out-String
+            Say ("reset_task_after_apply=" + ($rt -match 'SpufmeReset'))
             Say "profile_exists=$(Test-Path 'C:\ProgramData\Spufme\profile.bin')"
             [W]::Click($top, 1002)
             Start-Sleep -Seconds 3
@@ -178,6 +197,15 @@ jobs:
               Start-Sleep -Seconds 5
             }
             Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-MANUAL $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status)" }
+            Say "==== AUTO-RESET TASK TEST (simulated restart) ===="
+            schtasks.exe /Run /TN SpufmeReset 2>&1 | Out-Host
+            Start-Sleep -Seconds 35
+            Say ("reset_task_still_present=" + [bool](schtasks.exe /Query /TN SpufmeReset 2>$null))
+            try { Say ("RESETLOG=" + ((Get-Content 'C:\ProgramData\Spufme\reset.log' -ErrorAction SilentlyContinue) -join ' || ')) } catch {}
+            ExtraChecks "after_reset"
+            Say ("REG MachineGuid[reset]=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid)
+            Say ("REG ProductId[reset]=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductId)
+            Say ("REG TPM.Start[reset]=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start)
             [W]::Click($top, 1004); Start-Sleep -Seconds 7
             Say ("boot_btn_after_install=" + [W]::Get($top, 1004))
             schtasks.exe /Query /TN SpufmeBoot /FO LIST 2>&1 | Out-Host

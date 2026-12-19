@@ -4,12 +4,14 @@
 #include "sp_kernel.h"
 #include "sp_wmi.h"
 
-enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_MAC, L_REG, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
+enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MAC, L_REG, L_EXTRA, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
 enum LStatus { ST_PENDING = 0, ST_PASS, ST_FAIL, ST_NA };
 static const wchar_t* kLayerNames[L_COUNT] = {
-    L"SMBIOS UUID", L"SMBIOS Serials", L"Disk Serial", L"MAC Address",
-    L"Registry ID", L"TPM Presence", L"Kernel Base (KASLR)", L"Physical Map"
+    L"SMBIOS UUID", L"SMBIOS Serials", L"Disk Serial", L"Volume Serial", L"MAC Address",
+    L"Registry ID", L"Display / Monitor ID", L"TPM Presence", L"Kernel Base (KASLR)", L"Physical Map"
 };
+static bool BootTaskInstalled();
+static bool InstallResetTask();
 
 struct UiSink {
     virtual ~UiSink() {}
@@ -70,6 +72,12 @@ static bool EnsureProfile(Prof& pr, bool& created) {
     if (ReadRsmbRaw(pr.origRsmb, &table)) pr.origTable = table;
     pr.nics = EnumNicKeys(true);
     for (auto& n : pr.nics) n.spoofMac.clear();
+    // v20: Windows IDs, computer names, monitor EDIDs
+    pr.origSusClientIdPresent = RegGetStr(kRegWu, L"SusClientId", pr.origSusClientId);
+    pr.origDpPresent = RegGetBin(kRegPi, L"DigitalProductId", pr.origDigitalProductId);
+    pr.origDp4Present = RegGetBin(kRegPi, L"DigitalProductId4", pr.origDigitalProductId4);
+    for (auto& d : kWinNameDefs) { std::wstring v; if (RegGetStr(d.path.c_str(), d.name.c_str(), v)) pr.origNames.push_back({ d.path, d.name, v }); }
+    pr.edids = EnumEdids();
     CreateDirectoryW(kDataDir, nullptr);
     if (!SaveProfile(pr)) return false;
     created = true;
@@ -165,6 +173,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     bool mssUuidOk = false, mssSerOk = false;
     uint64_t physAddr = 0; uint32_t physLen = 0;
     std::vector<DiskTgt> diskTg;
+    std::vector<uint8_t> patchedTable;
+    std::wstring lastSus, lastName; std::vector<uint8_t> lastDp, lastDp4;
+    std::vector<VolTgt> volTg;
 
     // ---------- kernel phase ----------
     KernelCompat kc = CheckKernelCompat();
@@ -222,6 +233,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     physAddr = phys; physLen = tlen;
                     physUuidOk = wrOk && ar.uuid; physSerOk = wrOk && ar.t1 && ar.t1sku && ar.t2 && ar.t4;
                     physTableOk = wrOk;
+                    if (wrOk) patchedTable = patched;
                     Trace(L"phys write ok=%d", wrOk ? 1 : 0);
                     if (wrOk) {
                         setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" B)");
@@ -327,6 +339,34 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             }
             Trace(L"disk row done");
         }
+        // volume serials (VPB, memory-resident)
+        Trace(L"vol begin");
+        {
+            int seen = 0, okN = 0, failN = 0; std::wstring whyAll, dd = L"Volume Serial  : ";
+            if (kaslrOk) {
+                for (wchar_t L = 'A'; L <= 'Z'; L++) {
+                    wchar_t root[8]; swprintf(root, 8, L"%c:\\", L);
+                    if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
+                    seen++;
+                    uint32_t o = 0, sp = 0; std::wstring why;
+                    bool ok = PatchVolumeSerial(kl.dev, L, o, sp, why);
+                    Trace(L"vol %c patch done ok=%d orig=0x%08X spoof=0x%08X why=%ls", L, ok ? 1 : 0, o, sp, why.c_str());
+                    if (ok) {
+                        okN++; volTg.push_back({ std::wstring(1, L), o, sp });
+                        wchar_t b[96]; swprintf(b, 96, L"%c: 0x%08X \u2192 0x%08X", L, o, sp);
+                        if (okN > 1) dd += L" | "; dd += b;
+                    } else {
+                        failN++;
+                        whyAll += std::wstring(whyAll.empty() ? L"" : L" | ") + std::wstring(1, L) + L": " + why;
+                    }
+                }
+            }
+            if (!kaslrOk) { setL(L_VOL, ST_FAIL, L"kernel layer unavailable"); ui->OnDetail(L"Volume Serial  : unavailable (kernel layer unresolved)"); }
+            else if (seen == 0) { setL(L_VOL, ST_NA, L"no fixed volume found"); ui->OnDetail(L"Volume Serial  : no fixed volume found"); }
+            else if (failN == 0) { setL(L_VOL, ST_PASS, volTg[0].drive + L": " + HexU32(volTg[0].spoof)); ui->OnDetail(dd + L"  (GetVolumeInformation verified; clears on restart)"); ui->OnLog(L"volume serial updated"); }
+            else { setL(L_VOL, ST_FAIL, std::to_wstring(failN) + L" of " + std::to_wstring(seen) + L" volumes failed"); ui->OnDetail(dd + (whyAll.empty() ? L"" : L"  (" + whyAll + L")")); }
+        }
+        Trace(L"vol end");
         Trace(L"unload begin");
         kl.Unload();
         Trace(L"unload end");
@@ -347,6 +387,12 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     ui->OnLog(L"system management cache refreshed");
     std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
     std::string expUuidU = UpperA(tg.uuidStr);
+    SmbVals tv; tv.ok = true; tv.uuid = tg.uuidStr; tv.t1ser = tg.smb.t1ser; tv.t1sku = tg.smb.t1sku; tv.t2ser = tg.smb.t2ser; tv.t4ser = tg.smb.t4ser;
+    tv.t3ser = tg.smb.t3ser; tv.t3asset = tg.smb.t3asset; tv.memMfg = tg.smb.memMfg; tv.memSer = tg.smb.memSer; tv.memAsset = tg.smb.memAsset; tv.memPart = tg.smb.memPart;
+    auto sveq = [](const SmbVals& a, const SmbVals& b) {
+        return a.t1ser == b.t1ser && a.t1sku == b.t1sku && a.t2ser == b.t2ser && a.t4ser == b.t4ser && a.t3ser == b.t3ser && a.t3asset == b.t3asset &&
+               a.memSer == b.memSer && a.memMfg == b.memMfg && a.memAsset == b.memAsset && a.memPart == b.memPart;
+    };
 
     // SMBIOS UUID row
     {
@@ -365,8 +411,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     }
     // SMBIOS Serials row
     {
-        bool rsmbEq = rsmbOk && SerEq(rv.t1ser, tg.smb.t1ser) && SerEq(rv.t1sku, tg.smb.t1sku) && SerEq(rv.t2ser, tg.smb.t2ser) && SerEq(rv.t4ser, tg.smb.t4ser);
-        bool wmiRawEq = w.rawOk && SerEq(w.raw.t1ser, tg.smb.t1ser) && SerEq(w.raw.t1sku, tg.smb.t1sku) && SerEq(w.raw.t2ser, tg.smb.t2ser) && SerEq(w.raw.t4ser, tg.smb.t4ser);
+        bool rsmbEq = rsmbOk && sveq(rv, tv);
+        bool wmiRawEq = w.rawOk && sveq(w.raw, tv);
         bool wmiBios = tg.smb.t1ser.empty() || SerEq(w.bios, tg.smb.t1ser);
         bool wmiBb = tg.smb.t2ser.empty() || SerEq(w.bb, tg.smb.t2ser);
         bool pass = !res.kernelUnavailable && physSerOk && mssSerOk && regSmbOk && regSerOk && rsmbEq && wmiRawEq && wmiBios && wmiBb;
@@ -375,6 +421,12 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         d += L" | SKU " + U2W(origVals.t1sku) + L" \u2192 " + U2W(tg.smb.t1sku);
         d += L" | BB " + U2W(origVals.t2ser) + L" \u2192 " + U2W(tg.smb.t2ser);
         d += L" | T4 " + U2W(origVals.t4ser) + L" \u2192 " + U2W(tg.smb.t4ser);
+        if (!origVals.t3ser.empty() || !tg.smb.t3ser.empty()) d += L" | Chassis " + U2W(origVals.t3ser) + L" \u2192 " + U2W(tg.smb.t3ser);
+        for (size_t mi = 0; mi < tg.smb.memSer.size() && mi < 6; mi++) {
+            if (tg.smb.memSer[mi].empty() && tg.smb.memPart[mi].empty()) continue;
+            d += L" | RAM" + std::to_wstring(mi) + L" " + U2W(origVals.memSer[mi]) + L" \u2192 " + U2W(tg.smb.memSer[mi]);
+            if (!tg.smb.memPart[mi].empty()) d += L" (part " + U2W(origVals.memPart[mi]) + L" \u2192 " + U2W(tg.smb.memPart[mi]) + L")";
+        }
         if (pass) {
             setL(L_SERS, ST_PASS, Ellipsis(U2W(tg.smb.t1ser), 30));
             ui->OnDetail(d + L"  (physical, RSMB, WMI verified)");
@@ -442,12 +494,32 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         bool r3 = SetStrWithFix(kRegHp, L"HwProfileGuid", tg.hwProfileGuid, &e3, &f3);
         bool r4 = SetStrWithFix(kRegMi, L"MachineId", tg.machineId, &e4, &f4);
         bool r5 = SetStrWithFix(kRegGpu, L"AdapterUUID", tg.adapterUuid, &e5, &f5);
-        bool pass = r1 && r2 && r3 && r4 && r5;
+        // --- Windows session IDs: SusClientId, DigitalProductId(4), ComputerName / Hostname ---
+        DWORD e6 = 0, e7 = 0, e8 = 0, e9 = 0;
+        bool wSus = true, wDp = true, wDp4 = true, wNames = true;
+        if (prof.origSusClientIdPresent) {
+            lastSus = RandomGUID(prof.origSusClientId.size() && prof.origSusClientId[0] == L'{', HasLowerW(prof.origSusClientId));
+            wSus = SetStrWithFix(kRegWu, L"SusClientId", lastSus, &e6);
+        }
+        if (prof.origDpPresent) { lastDp = prof.origDigitalProductId; RandFill(lastDp.data(), lastDp.size()); wDp = SetBinWithFix(kRegPi, L"DigitalProductId", lastDp, &e7); }
+        if (prof.origDp4Present) { lastDp4 = prof.origDigitalProductId4; RandFill(lastDp4.data(), lastDp4.size()); wDp4 = SetBinWithFix(kRegPi, L"DigitalProductId4", lastDp4, &e8); }
+        if (!prof.origNames.empty()) {
+            lastName = RandomizeNameLike(prof.origNames[0].val);
+            for (auto& nv : prof.origNames) {
+                std::wstring got; DWORD e = 0;
+                if (!SetStrWithFix(nv.path.c_str(), nv.name.c_str(), lastName, &e) || !RegGetStr(nv.path.c_str(), nv.name.c_str(), got) || got != lastName) { wNames = false; e9 = e; }
+            }
+        }
+        bool pass = r1 && r2 && r3 && r4 && r5 && wSus && wDp && wDp4 && wNames;
         std::wstring d = L"Registry ID    : MachineGuid " + prof.origMachineGuid + L" \u2192 " + tg.machineGuid +
             L" | ProductId " + prof.origProductId + L" \u2192 " + tg.productId +
             L" | HwProfileGuid " + prof.origHwProfileGuid + L" \u2192 " + tg.hwProfileGuid +
             L" | MachineId " + prof.origMachineId + L" \u2192 " + tg.machineId +
             L" | GPU AdapterUUID " + (prof.origAdapterUuidPresent ? prof.origAdapterUuid : std::wstring(L"(absent)")) + L" \u2192 " + tg.adapterUuid;
+        if (prof.origSusClientIdPresent) d += L" | SusClientId " + prof.origSusClientId + L" \u2192 " + lastSus;
+        if (prof.origDpPresent) d += L" | DigitalProductId \u2192 random (" + std::to_wstring(prof.origDigitalProductId.size()) + L" B)";
+        if (prof.origDp4Present) d += L" | DigitalProductId4 \u2192 random";
+        if (!prof.origNames.empty()) d += L" | ComputerName " + prof.origNames[0].val + L" \u2192 " + lastName;
         if (pass) { setL(L_REG, ST_PASS, L"MachineGuid " + tg.machineGuid.substr(0, 8) + L"\u2026"); ui->OnDetail(d); }
         else {
             std::wstring g1, g2, g3, g4, g5;
@@ -456,7 +528,33 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             ui->OnDetail(d + L"  (verify=" + std::to_wstring(r1) + std::to_wstring(r2) + std::to_wstring(r3) + std::to_wstring(r4) + std::to_wstring(r5) +
                 L" err=" + std::to_wstring(e1) + L"/" + std::to_wstring(e2) + L"/" + std::to_wstring(e3) + L"/" + std::to_wstring(e4) + L"/" + std::to_wstring(e5) +
                 L" fix=" + std::to_wstring(f1) + L"/" + std::to_wstring(f2) + L"/" + std::to_wstring(f3) + L"/" + std::to_wstring(f4) + L"/" + std::to_wstring(f5) +
+                L" win=" + std::to_wstring(wSus ? 1 : 0) + std::to_wstring(wDp ? 1 : 0) + std::to_wstring(wDp4 ? 1 : 0) + std::to_wstring(wNames ? 1 : 0) +
+                L" winerr=" + std::to_wstring(e6) + L"/" + std::to_wstring(e7) + L"/" + std::to_wstring(e8) + L"/" + std::to_wstring(e9) +
                 L" got=[" + g1 + L"][" + g2 + L"][" + g3 + L"][" + g4 + L"][" + g5 + L"])");
+        }
+    }
+
+    Trace(L"edid begin");
+    // ---------- Display / Monitor ID (EDID serial) ----------
+    {
+        if (prof.edids.empty()) {
+            setL(L_EXTRA, ST_NA, L"no monitor EDID found");
+            ui->OnDetail(L"Display / Monitor ID : no monitor EDID (EDID) found on this system");
+        } else {
+            int okN = 0, failN = 0; std::wstring d = L"Display / Monitor ID : ";
+            for (size_t i = 0; i < prof.edids.size(); i++) {
+                const auto& eo = prof.edids[i];
+                std::vector<uint8_t> now; bool have = RegGetBin(eo.keyRel.c_str(), L"EDID", now) && now.size() >= 128;
+                std::vector<uint8_t> patched = PatchEdid(eo.orig);
+                DWORD e = 0; bool w = have && SetBinWithFix(eo.keyRel.c_str(), L"EDID", patched, &e);
+                std::vector<uint8_t> back; bool rb = RegGetBin(eo.keyRel.c_str(), L"EDID", back) && back == patched;
+                if (w && rb) okN++; else failN++;
+                if (i) d += L" | ";
+                wchar_t b1[32], b2[32]; swprintf(b1, 32, L"0x%08X", EdidSerial(eo.orig)); swprintf(b2, 32, L"0x%08X", EdidSerial(patched));
+                d += L"monitor " + std::to_wstring(i) + L": serial " + b1 + L" \u2192 " + b2 + (w && rb ? L" (ok)" : L" (failed err=" + std::to_wstring(e) + L")");
+            }
+            if (failN == 0) { setL(L_EXTRA, ST_PASS, L"EDID serial randomized (" + std::to_wstring(okN) + L")"); ui->OnDetail(d); }
+            else { setL(L_EXTRA, ST_FAIL, L"EDID write failed"); ui->OnDetail(d); }
         }
     }
 
@@ -478,11 +576,21 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     prof.lastUuid = tg.uuidStr; prof.lastUuidHex = HexStr(tg.smb.uuid, 16);
     prof.lastT1Ser = tg.smb.t1ser; prof.lastT1Sku = tg.smb.t1sku; prof.lastT2Ser = tg.smb.t2ser; prof.lastT4Ser = tg.smb.t4ser;
     prof.lastDisks = diskTg;
+    prof.lastVols = volTg;
     prof.lastMachineGuid = tg.machineGuid; prof.lastProductId = tg.productId; prof.lastHwProfileGuid = tg.hwProfileGuid;
     prof.lastMachineId = tg.machineId; prof.lastAdapterUuid = tg.adapterUuid;
     prof.lastTpmDisabled = prof.origTpmPresent;
+    prof.lastSusPresent = prof.origSusClientIdPresent; prof.lastSusClientId = lastSus;
+    prof.lastDpPresent = prof.origDpPresent; prof.lastDigitalProductId = lastDp;
+    prof.lastDp4Present = prof.origDp4Present; prof.lastDigitalProductId4 = lastDp4;
+    prof.lastComputerName = lastName;
     prof.lastStamp = (uint64_t)time(nullptr);
     SaveProfile(prof);
+
+    if (!bootMode) {
+        if (BootTaskInstalled()) { RunHidden(L"schtasks.exe /Delete /TN SpufmeReset /F", 15000); ui->OnLog(L"boot task active \u2014 automatic reset disabled"); }
+        else { bool rok = InstallResetTask(); ui->OnLog(rok ? L"automatic reset on restart scheduled" : L"could not schedule automatic reset"); }
+    }
 
     int pass = 0, fail = 0, na = 0;
     for (int i = 0; i < L_COUNT; i++) { if (st[i] == ST_PASS) pass++; else if (st[i] == ST_FAIL) fail++; else if (st[i] == ST_NA) na++; else { st[i] = ST_FAIL; fail++; ui->OnLayer(i, ST_FAIL, L"not applied"); } }
@@ -595,6 +703,30 @@ static int DoVerify(UiSink* ui) {
             det[L_DISK] = d;
         }
     }
+    // Volume serial
+    {
+        if (prof.lastVols.empty()) {
+            st[L_VOL] = applied ? ST_NA : ST_FAIL;
+            prv[L_VOL] = applied ? L"no volume recorded" : L"not applied";
+            det[L_VOL] = L"Volume Serial  : no recorded volume targets";
+        } else {
+            bool all = true; std::wstring d = L"Volume Serial  : ";
+            for (size_t k = 0; k < prof.lastVols.size(); k++) {
+                auto& vt = prof.lastVols[k];
+                wchar_t root[8]; swprintf(root, 8, L"%ls", vt.drive.c_str()); wcscat(root, L":\\");
+                DWORD vs = 0; bool q = GetVolumeInformationW(root, nullptr, 0, &vs, nullptr, nullptr, nullptr, 0) != 0;
+                bool eq = q && vs == vt.spoof;
+                if (!eq) all = false;
+                wchar_t b1[32], b2[32], b3[32]; swprintf(b1, 32, L"0x%08X", vt.orig); swprintf(b2, 32, L"0x%08X", vt.spoof); swprintf(b3, 32, L"0x%08X", vs);
+                if (k) d += L" | ";
+                d += vt.drive + L": original " + b1 + L" now " + b3 + L" expected " + b2 + (eq ? L" (spoofed)" : L" (not spoofed)");
+            }
+            bool pass = applied && all;
+            st[L_VOL] = pass ? ST_PASS : ST_FAIL;
+            prv[L_VOL] = pass ? (prof.lastVols[0].drive + L": " + HexU32(prof.lastVols[0].spoof)) : L"not spoofed";
+            det[L_VOL] = d;
+        }
+    }
     // MAC
     {
         if (prof.nics.empty()) {
@@ -627,7 +759,12 @@ static int DoVerify(UiSink* ui) {
         std::wstring g1, g2, g3, g4, g5;
         RegGetStr(kRegMg, L"MachineGuid", g1); RegGetStr(kRegPi, L"ProductId", g2); RegGetStr(kRegHp, L"HwProfileGuid", g3);
         RegGetStr(kRegMi, L"MachineId", g4); RegGetStr(kRegGpu, L"AdapterUUID", g5);
-        bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid;
+        bool susOk = true, dpOk = true, dp4Ok = true, nameOk = true;
+        { std::wstring gs; if (prof.lastSusPresent) susOk = RegGetStr(kRegWu, L"SusClientId", gs) && gs == prof.lastSusClientId; }
+        { std::vector<uint8_t> gd; if (prof.lastDpPresent) dpOk = RegGetBin(kRegPi, L"DigitalProductId", gd) && gd == prof.lastDigitalProductId; }
+        { std::vector<uint8_t> gd; if (prof.lastDp4Present) dp4Ok = RegGetBin(kRegPi, L"DigitalProductId4", gd) && gd == prof.lastDigitalProductId4; }
+        if (!prof.lastComputerName.empty()) { for (auto& nv : prof.origNames) { std::wstring g; if (!RegGetStr(nv.path.c_str(), nv.name.c_str(), g) || g != prof.lastComputerName) nameOk = false; } }
+        bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid && susOk && dpOk && dp4Ok && nameOk;
         st[L_REG] = pass ? ST_PASS : ST_FAIL;
         prv[L_REG] = pass ? L"MachineGuid " + prof.lastMachineGuid.substr(0, 8) + L"\u2026" : L"mismatch";
         det[L_REG] = L"Registry ID    : MachineGuid '" + g1 + L"' expected '" + prof.lastMachineGuid + L"' | ProductId '" + g2 + L"' expected '" + prof.lastProductId +
@@ -642,6 +779,22 @@ static int DoVerify(UiSink* ui) {
             st[L_TPM] = pass ? ST_PASS : ST_FAIL;
             prv[L_TPM] = pass ? L"hidden (Start=0)" : L"visible";
             det[L_TPM] = L"TPM Presence   : Start readback " + std::to_wstring(rb ? got : 0xFFFFFFFF) + L" expected 0 (original " + std::to_wstring(prof.origTpmStart) + L")";
+        }
+    }
+    // Display / Monitor ID
+    {
+        if (prof.edids.empty()) { st[L_EXTRA] = ST_NA; prv[L_EXTRA] = L"no monitor EDID found"; det[L_EXTRA] = L"Display / Monitor ID : no monitor EDID found"; }
+        else {
+            bool all = true; std::wstring d = L"Display / Monitor ID : ";
+            for (size_t i = 0; i < prof.edids.size(); i++) {
+                const auto& eo = prof.edids[i]; std::vector<uint8_t> now; bool have = RegGetBin(eo.keyRel.c_str(), L"EDID", now) && now.size() >= 128;
+                bool ch = have && EdidSerial(now) != EdidSerial(eo.orig) && EdidChecksumOk(now);
+                if (!ch) all = false;
+                if (i) d += L" | ";
+                wchar_t b1[32], b2[32]; swprintf(b1, 32, L"0x%08X", EdidSerial(eo.orig)); swprintf(b2, 32, L"0x%08X", have ? EdidSerial(now) : 0u);
+                d += L"monitor " + std::to_wstring(i) + L": original " + b1 + L" now " + b2 + (ch ? L" (spoofed)" : L" (not spoofed)");
+            }
+            bool ok = applied && all; st[L_EXTRA] = ok ? ST_PASS : ST_FAIL; prv[L_EXTRA] = ok ? L"EDID serial spoofed" : L"not spoofed"; det[L_EXTRA] = d;
         }
     }
     // KASLR
@@ -722,6 +875,27 @@ static int DoRevert(UiSink* ui) {
         bool good = ok && rb && got == prof.origSmbiosReg; good ? pass++ : fail++;
         ui->OnDetail(L"Restore SMBIOS registry data: " + std::to_wstring(prof.origSmbiosReg.size()) + L" bytes  (" + (good ? L"restored" : L"failed") + L")");
     } else ui->OnDetail(L"Restore SMBIOS registry data: no original saved \u2014 skipped");
+    // --- v20: Windows session IDs / names / monitor EDIDs ---
+    for (auto& nv : prof.origNames) chkStr(nv.name.c_str(), nv.path.c_str(), nv.name.c_str(), nv.val);
+    if (prof.origSusClientIdPresent) chkStr(L"SusClientId", kRegWu, L"SusClientId", prof.origSusClientId);
+    else ui->OnDetail(L"Restore SusClientId: not present originally \u2014 skipped");
+    if (prof.origDpPresent) {
+        bool ok = SetBinWithFix(kRegPi, L"DigitalProductId", prof.origDigitalProductId); std::vector<uint8_t> got; bool rb = RegGetBin(kRegPi, L"DigitalProductId", got);
+        bool good = ok && rb && got == prof.origDigitalProductId; good ? pass++ : fail++;
+        ui->OnDetail(L"Restore DigitalProductId: " + std::to_wstring(prof.origDigitalProductId.size()) + L" bytes  (" + (good ? L"restored" : L"failed") + L")");
+    }
+    if (prof.origDp4Present) {
+        bool ok = SetBinWithFix(kRegPi, L"DigitalProductId4", prof.origDigitalProductId4); std::vector<uint8_t> got; bool rb = RegGetBin(kRegPi, L"DigitalProductId4", got);
+        bool good = ok && rb && got == prof.origDigitalProductId4; good ? pass++ : fail++;
+        ui->OnDetail(L"Restore DigitalProductId4: " + std::to_wstring(prof.origDigitalProductId4.size()) + L" bytes  (" + (good ? L"restored" : L"failed") + L")");
+    }
+    for (size_t i = 0; i < prof.edids.size(); i++) {
+        auto& eo = prof.edids[i];
+        bool ok = SetBinWithFix(eo.keyRel.c_str(), L"EDID", eo.orig); std::vector<uint8_t> got; bool rb = RegGetBin(eo.keyRel.c_str(), L"EDID", got);
+        bool good = ok && rb && got == eo.orig; good ? pass++ : fail++;
+        ui->OnDetail(L"Restore Monitor EDID[" + std::to_wstring(i) + L"]: " + std::to_wstring(eo.orig.size()) + L" bytes  (" + (good ? L"restored" : L"failed") + L")");
+    }
+    RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 15000);
     ui->OnLog(L"persistent values restored: " + std::to_wstring(pass) + L"/" + std::to_wstring(pass + fail));
     if (!touched.empty()) { ui->OnLog(L"restarting network adapters"); RestartAdaptersForKeys(touched, 4000); }
     bool hadTask = BootTaskInstalled();
@@ -739,7 +913,25 @@ static int DoRevert(UiSink* ui) {
     return fail;
 }
 
-// ======================= BOOT TASK =======================
+static bool InstallResetTask() {
+    CreateDirectoryW(kDataDir, nullptr);
+    wchar_t exe[MAX_PATH] = L""; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dstExe = std::wstring(kDataDir) + L"\\spufme.exe";
+    if (_wcsicmp(exe, dstExe.c_str()) != 0) { if (!CopyFileW(exe, dstExe.c_str(), FALSE)) return false; }
+    std::wstring dstCmd = std::wstring(kDataDir) + L"\\reset.cmd";
+    std::string cmd = W2U(L"@echo off\r\n\"" + dstExe + L"\" --restore-once > \"" + std::wstring(kDataDir) + L"\\reset.log\" 2>&1\r\n");
+    FILE* f = _wfopen(dstCmd.c_str(), L"wb"); if (!f) return false; fwrite(cmd.data(), 1, cmd.size(), f); fclose(f);
+    std::wstring create = L"schtasks.exe /Create /TN " + std::wstring(kResetTaskName) + L" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"cmd.exe /c " + dstCmd + L"\" /F";
+    return RunHidden(create, 30000) && RunHidden(L"schtasks.exe /Query /TN " + std::wstring(kResetTaskName), 15000);
+}
+// headless: restore all saved originals (run once at next boot by SpufmeReset), then delete the task itself
+static int RunRestoreOnce() {
+    HeadlessSink hs;
+    hs.Out(L"spufme automatic reset");
+    DoRevert(&hs);
+    RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 15000);
+    return 0;
+}
 static bool InstallBootTask() {
     CreateDirectoryW(kDataDir, nullptr);
     Prof prof; bool created = false;
@@ -754,6 +946,7 @@ static bool InstallBootTask() {
     FILE* f = _wfopen(dstCmd.c_str(), L"wb"); if (!f) return false; fwrite(cmd.data(), 1, cmd.size(), f); fclose(f);
     std::wstring create = L"schtasks.exe /Create /TN " + std::wstring(kTaskName) + L" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"cmd.exe /c " + dstCmd + L"\" /F";
     bool sc = RunHidden(create, 30000);
+    if (sc) RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 10000);
     return sc && BootTaskInstalled();
 }
 static bool UninstallBootTask() {
