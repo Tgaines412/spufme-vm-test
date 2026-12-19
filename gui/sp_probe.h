@@ -28,7 +28,7 @@ static int RunSivProbeCli() {
     KernelCompat kc = CheckKernelCompat();
     ProbePost(L"compat ok=" + std::to_wstring(kc.ok ? 1 : 0) + L" nt=" + kc.ntVer + L" mss=" + kc.mssVer);
     if (!kc.ok) { ProbePost(L"probe end: unsupported build"); return 1; }
-    KernelLayer kl;
+    KernelLayer kl; kl.restartEvery = 0x7FFFFFFF;
     bool up = kl.Load();
     ProbePost(L"load ok=" + std::to_wstring(up ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode) + L" diag:" + kl.diag);
     if (!up) { ProbePost(L"probe end: load failed"); return 1; }
