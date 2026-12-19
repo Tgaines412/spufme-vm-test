@@ -278,6 +278,7 @@ static std::string SpoofSameLen(const std::string& in) {
 
 static std::vector<uint8_t> g_smbOrig, g_smbPatched;
 static std::vector<uint64_t> g_serialHits;
+static uint64_t g_storportBase = 0;
 
 // search for needle in buffer; returns all offsets
 static std::vector<size_t> FindAll(const std::vector<uint8_t>& hay, const std::string& needle) {
@@ -801,6 +802,64 @@ static void ScanPtrsForNvme(HANDLE dev, HANDLE h, const std::vector<uint8_t>& bu
     Log("NVME_PTR %s: checked=%d tagged=%d patched=%d", label, checked, tags, patched ? 1 : 0);
 }
 
+
+// storport .data (RVA 0x177000, size 0x1a38) holds circular LIST_ENTRY list heads. A head at H whose
+// Flink points to pool entry E with Blink(E)==H links objects whose list entry sits at E:
+//   _NVME_CONTROLLER.ListEntry +0x40 / AdapterListEntry +0x50 / StorMQAdapterListEntry +0x70
+//   _NVME_NAMESPACE_EXTENSION.ListEntry +0x18 / NamespaceTableEntry +0x28
+static void TryListEntryAsNvme(HANDLE dev, HANDLE h, uint64_t entry, uint64_t head, const std::string& serial, const std::string& spoof, bool& patched) {
+    if (!IsKernelVa(entry)) return;
+    // controller list entries
+    for (uint64_t eo : { 0x40ULL, 0x50ULL, 0x70ULL }) {
+        uint64_t obj = entry - eo;
+        if (!IsKernelVa(obj)) continue;
+        uint8_t cb[0x2C0] = {};
+        if (!KRead(dev, obj, cb, sizeof(cb))) continue;
+        uint64_t idc = *(const uint64_t*)(cb + 0x250), nsfl = *(const uint64_t*)(cb + 0x280), adap = *(const uint64_t*)(cb + 0x80);
+        bool plausible = IsKernelVa(idc) && (IsKernelVa(nsfl)) && IsKernelVa(adap) && *(const uint16_t*)(cb + 0x18) <= 0x1000;
+        if (plausible) {
+            Log("STORLIST head=0x%llX entry=0x%llX -> _NVME_CONTROLLER 0x%llX (ListEntry+0x%llX) NamespaceCount=%u", (unsigned long long)head, (unsigned long long)entry, (unsigned long long)obj, (unsigned long long)eo, *(const uint16_t*)(cb + 0x18));
+            HandleNvmeController(dev, h, obj, serial, spoof, patched);
+            return;
+        }
+    }
+    // namespace list entries
+    for (uint64_t eo : { 0x18ULL, 0x28ULL }) {
+        uint64_t obj = entry - eo;
+        if (!IsKernelVa(obj)) continue;
+        uint8_t nb[0x2C0] = {};
+        if (!KRead(dev, obj, nb, sizeof(nb))) continue;
+        uint64_t ctrl = *(const uint64_t*)(nb + 0x10), ins = *(const uint64_t*)(nb + 0xB0);
+        if (IsKernelVa(ctrl) && IsKernelVa(ins) && *(const uint32_t*)(nb + 0x38) != 0 && *(const uint32_t*)(nb + 0x38) < 0x10000) {
+            Log("STORLIST head=0x%llX entry=0x%llX -> _NVME_NAMESPACE_EXTENSION 0x%llX (entry+0x%llX) NvmeController=0x%llX", (unsigned long long)head, (unsigned long long)entry, (unsigned long long)obj, (unsigned long long)eo, (unsigned long long)ctrl);
+            HandleNvmeNamespaceObj(dev, h, obj, "storlist", serial, spoof, patched);
+            return;
+        }
+    }
+}
+
+static void ScanStorportDataForNvme(HANDLE dev, HANDLE h, const std::string& serial, const std::string& spoof) {
+    if (!IsKernelVa(g_storportBase)) return;
+    const uint64_t dataAda = g_storportBase + 0x177000; const uint32_t dataLen = 0x1a38;
+    std::vector<uint8_t> dd(dataLen, 0);
+    if (!KRead(dev, dataAda, dd.data(), dataLen)) { Log("STORLIST: cannot read storport .data at 0x%llX", (unsigned long long)dataAda); return; }
+    bool patched = false; int heads = 0, checked = 0;
+    for (size_t q = 0; q + 8 <= dataLen && !patched; q += 8) {
+        uint64_t e = *(const uint64_t*)(dd.data() + q);
+        if (e < 0xFFFF800000000000ULL || e >= 0xFFFFF00000000000ULL || (e & 7)) continue;
+        if (KGetPa(dev, e) == 0) continue;
+        checked++;
+        uint64_t blink = 0;
+        if (!KRead64(dev, e + 8, blink)) continue;
+        uint64_t head = dataAda + q;
+        if (blink != head) continue;
+        heads++;
+        LogF("STORLIST candidate head 0x%llX (rva 0x%llX) entry 0x%llX", (unsigned long long)head, (unsigned long long)(0x177000 + q), (unsigned long long)e);
+        TryListEntryAsNvme(dev, h, e, head, serial, spoof, patched);
+    }
+    Log("STORLIST scan: ptrs_checked=%d circular_heads=%d patched=%d", checked, heads, patched ? 1 : 0);
+}
+
 static bool ProbeNvmeAdapterChain(HANDLE dev, HANDLE h, const char* label, int di, uint64_t devObj, uint64_t ext,
                                   const std::vector<uint8_t>& aeb, const std::string& serial, const std::string& spoof) {
     if (aeb.size() < 0x1880 + 0x590) return false;
@@ -1200,7 +1259,7 @@ static void StepDisk(HANDLE dev) {
         std::string serial = DiskSerialProp(h);
         Log("DISK Drive%d handle=0x%p serial='%s'", i, h, serial.c_str());
         if (serial.empty()) { Log("DISK Drive%d: StorageQuery exposes no serial on this VM image - skip", i); CloseHandle(h); continue; }
-        // physical RAM scan disabled: poison pages (e.g. 0x280000) block the sync IOCTL forever. Uses VA paths instead.
+        { std::string sp = SpoofSameLen(serial); ScanStorportDataForNvme(dev, h, serial, sp); }
         uint64_t fobj = FindFileObject(h);
         Log("DISK Drive%d FILE_OBJECT=0x%llX", i, (unsigned long long)fobj);
         if (IsKernelVa(fobj)) {
@@ -1306,6 +1365,7 @@ int wmain(int argc, wchar_t** argv) {
     // module list
     auto mods = WalkModules(dev, kbase);
     Log("MODLIST: entries=%u", (unsigned)mods.size());
+    for (auto& m : mods) { std::string nm = W2U(m.name); for (auto& c : nm) c = (char)tolower((unsigned char)c); if (nm == "storport.sys") { g_storportBase = m.base; Log("STORPORT base=0x%llX size=0x%X", (unsigned long long)m.base, m.size); } }
     for (auto& m : mods) {
         std::string nm = W2U(m.name);
         LogF("MOD %-32s base=0x%016llX size=0x%X", nm.c_str(), (unsigned long long)m.base, m.size);
