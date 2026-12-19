@@ -279,6 +279,7 @@ static std::string SpoofSameLen(const std::string& in) {
 static std::vector<uint8_t> g_smbOrig, g_smbPatched;
 static std::vector<uint64_t> g_serialHits;
 static uint64_t g_storportBase = 0;
+static bool IsPoolVa(uint64_t va) { return va >= 0xFFFF800000000000ULL && va < 0xFFFFF00000000000ULL; }
 
 // search for needle in buffer; returns all offsets
 static std::vector<size_t> FindAll(const std::vector<uint8_t>& hay, const std::string& needle) {
@@ -737,6 +738,7 @@ static void HandleNvmeNamespaceObj(HANDLE dev, HANDLE h, uint64_t nsExt, const c
 }
 
 static void HandleNvmeController(HANDLE dev, HANDLE h, uint64_t ctrl, const std::string& serial, const std::string& spoof, bool& patched) {
+    if (!IsPoolVa(ctrl)) { Log("NVME_CTRL: 0x%llX is not a pool VA - rejected", (unsigned long long)ctrl); return; }
     std::vector<uint8_t> cb(0x700, 0);
     if (!KRead(dev, ctrl, cb.data(), (uint32_t)cb.size())) { Log("NVME_CTRL: KRead 0x%llX failed", (unsigned long long)ctrl); return; }
     uint64_t idc = *(const uint64_t*)(cb.data() + 0x250);
@@ -816,7 +818,8 @@ static void TryListEntryAsNvme(HANDLE dev, HANDLE h, uint64_t entry, uint64_t he
         uint8_t cb[0x2C0] = {};
         if (!KRead(dev, obj, cb, sizeof(cb))) continue;
         uint64_t idc = *(const uint64_t*)(cb + 0x250), nsfl = *(const uint64_t*)(cb + 0x280), adap = *(const uint64_t*)(cb + 0x80);
-        bool plausible = IsKernelVa(idc) && (IsKernelVa(nsfl)) && IsKernelVa(adap) && *(const uint16_t*)(cb + 0x18) <= 0x1000;
+        LogF("STORLIST entry 0x%llX eo+0x%llX: idc=0x%llX nsfl=0x%llX adap=0x%llX nsCount=%u", (unsigned long long)entry, (unsigned long long)eo, (unsigned long long)idc, (unsigned long long)nsfl, (unsigned long long)adap, *(const uint16_t*)(cb + 0x18));
+        bool plausible = IsPoolVa(idc) && IsPoolVa(nsfl) && IsPoolVa(adap) && *(const uint16_t*)(cb + 0x18) >= 1 && *(const uint16_t*)(cb + 0x18) <= 0x100;
         if (plausible) {
             Log("STORLIST head=0x%llX entry=0x%llX -> _NVME_CONTROLLER 0x%llX (ListEntry+0x%llX) NamespaceCount=%u", (unsigned long long)head, (unsigned long long)entry, (unsigned long long)obj, (unsigned long long)eo, *(const uint16_t*)(cb + 0x18));
             HandleNvmeController(dev, h, obj, serial, spoof, patched);
@@ -830,7 +833,8 @@ static void TryListEntryAsNvme(HANDLE dev, HANDLE h, uint64_t entry, uint64_t he
         uint8_t nb[0x2C0] = {};
         if (!KRead(dev, obj, nb, sizeof(nb))) continue;
         uint64_t ctrl = *(const uint64_t*)(nb + 0x10), ins = *(const uint64_t*)(nb + 0xB0);
-        if (IsKernelVa(ctrl) && IsKernelVa(ins) && *(const uint32_t*)(nb + 0x38) != 0 && *(const uint32_t*)(nb + 0x38) < 0x10000) {
+        LogF("STORLIST entry 0x%llX eo+0x%llX: ctrl=0x%llX ins=0x%llX nsid=%u", (unsigned long long)entry, (unsigned long long)eo, (unsigned long long)ctrl, (unsigned long long)ins, *(const uint32_t*)(nb + 0x38));
+        if (IsPoolVa(ctrl) && IsPoolVa(ins) && *(const uint32_t*)(nb + 0x38) != 0 && *(const uint32_t*)(nb + 0x38) < 0x10000) {
             Log("STORLIST head=0x%llX entry=0x%llX -> _NVME_NAMESPACE_EXTENSION 0x%llX (entry+0x%llX) NvmeController=0x%llX", (unsigned long long)head, (unsigned long long)entry, (unsigned long long)obj, (unsigned long long)eo, (unsigned long long)ctrl);
             HandleNvmeNamespaceObj(dev, h, obj, "storlist", serial, spoof, patched);
             return;
