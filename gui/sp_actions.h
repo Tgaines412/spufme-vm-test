@@ -116,6 +116,22 @@ static void TakeWmiSnap(WmiSnap& w) {
     wmi.Close();
 }
 
+// Kill every WMI provider host (with debug privilege, waiting until they are really gone),
+// then poll the fresh provider until the cimv2 classes report the expected values.
+static void RefreshWmiSnap(WmiSnap& w, const std::string* wantUuid, const std::string* wantBios, const std::string* wantBb) {
+    for (int attempt = 0; attempt < 6; attempt++) {
+        KillWmiProvidersAndWait();
+        Sleep(500 + attempt * 250);
+        w = WmiSnap{};
+        TakeWmiSnap(w);
+        if (!wantUuid) break;
+        bool okU = UpperA(TrimSp(w.uuid)) == UpperA(TrimSp(*wantUuid));
+        bool okB = !wantBios || wantBios->empty() || SerEq(w.bios, *wantBios);
+        bool okBb = !wantBb || wantBb->empty() || SerEq(w.bb, *wantBb);
+        if (okU && okB && okBb) break;
+    }
+}
+
 // ======================= APPLY =======================
 struct ApplyResult { int failed = 0; int pass = 0; int na = 0; bool kernelUnavailable = false; uint32_t code = 0; };
 
@@ -243,7 +259,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             }
         }
         // disk serials (lower LUN extension Identity.SerialNumber)
-        int disksSeen = 0, disksOk = 0, disksFail = 0;
+        int disksSeen = 0, disksOk = 0, disksFail = 0; std::wstring diskWhy;
         if (kaslrOk && kc.diskOk) {
             for (int di = 0; di < 8; di++) {
                 wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", di);
@@ -253,17 +269,19 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 if (serial.empty()) { CloseHandle(h); continue; }
                 disksSeen++;
                 std::string spoof = RandomizeLike(serial);
-                bool ok = PatchDiskViaStack(kl.dev, h, serial, spoof, kc.prof);
+                std::wstring why;
+                bool ok = PatchDiskViaStack(kl.dev, h, serial, spoof, kc.prof, why);
                 CloseHandle(h);
                 if (ok) {
                     std::string after = TrimSp(DiskSerialAt(di));
-                    if (after != spoof) ok = false;
+                    if (after != spoof) { ok = false; why = L"requery='" + U2W(after) + L"'"; }
                 }
                 if (ok) {
                     disksOk++; diskTg.push_back({ (uint32_t)di, U2W(serial), U2W(spoof) });
                     ui->OnLog(L"disk serial patched (drive " + std::to_wstring(di) + L")");
                 } else {
-                    disksFail++; ui->OnLog(L"disk serial not patched (drive " + std::to_wstring(di) + L")");
+                    diskWhy += std::wstring(diskWhy.empty() ? L"" : L" | ") + L"drive " + std::to_wstring(di) + L": " + why;
+                    ui->OnLog(L"disk serial not patched (drive " + std::to_wstring(di) + L")");
                 }
             }
         }
@@ -285,7 +303,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 std::wstring d = L"Disk Serial    : ";
                 for (size_t k = 0; k < diskTg.size(); k++) { if (k) d += L" | "; d += L"drive " + std::to_wstring(diskTg[k].index) + L": " + diskTg[k].orig + L" \u2192 " + diskTg[k].spoof; }
                 if (!diskTg.empty()) d += L" | ";
-                d += std::to_wstring(disksFail) + L" drive(s) failed verification";
+                d += std::to_wstring(disksFail) + L" drive(s) failed";
+                if (!diskWhy.empty()) d += L"  (" + diskWhy + L")";
                 ui->OnDetail(d);
             }
         }
@@ -298,9 +317,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     bool regSmbOk = PatchRegistrySmbios(tg.smb, regUuidOk, regSerOk);
 
     // ---------- refresh system management cache, re-read via WMI / RSMB ----------
-    KillProcessByName(L"wmiprvse.exe"); Sleep(700);
+    WmiSnap w;
+    RefreshWmiSnap(w, &tg.uuidStr, &tg.smb.t1ser, &tg.smb.t2ser);
     ui->OnLog(L"system management cache refreshed");
-    WmiSnap w; TakeWmiSnap(w);
     std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
     std::string expUuidU = UpperA(tg.uuidStr);
 
@@ -390,11 +409,12 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
 
     // ---------- registry identifiers ----------
     {
-        bool r1 = SetStrChk(kRegMg, L"MachineGuid", tg.machineGuid);
-        bool r2 = SetStrChk(kRegPi, L"ProductId", tg.productId);
-        bool r3 = SetStrChk(kRegHp, L"HwProfileGuid", tg.hwProfileGuid);
-        bool r4 = SetStrChk(kRegMi, L"MachineId", tg.machineId);
-        bool r5 = SetStrChk(kRegGpu, L"AdapterUUID", tg.adapterUuid);
+        DWORD e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0;
+        bool r1 = SetStrWithFix(kRegMg, L"MachineGuid", tg.machineGuid, &e1);
+        bool r2 = SetStrWithFix(kRegPi, L"ProductId", tg.productId, &e2);
+        bool r3 = SetStrWithFix(kRegHp, L"HwProfileGuid", tg.hwProfileGuid, &e3);
+        bool r4 = SetStrWithFix(kRegMi, L"MachineId", tg.machineId, &e4);
+        bool r5 = SetStrWithFix(kRegGpu, L"AdapterUUID", tg.adapterUuid, &e5);
         bool pass = r1 && r2 && r3 && r4 && r5;
         std::wstring d = L"Registry ID    : MachineGuid " + prof.origMachineGuid + L" \u2192 " + tg.machineGuid +
             L" | ProductId " + prof.origProductId + L" \u2192 " + tg.productId +
@@ -402,7 +422,14 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             L" | MachineId " + prof.origMachineId + L" \u2192 " + tg.machineId +
             L" | GPU AdapterUUID " + (prof.origAdapterUuidPresent ? prof.origAdapterUuid : std::wstring(L"(absent)")) + L" \u2192 " + tg.adapterUuid;
         if (pass) { setL(L_REG, ST_PASS, L"MachineGuid " + tg.machineGuid.substr(0, 8) + L"\u2026"); ui->OnDetail(d); }
-        else { setL(L_REG, ST_FAIL, L"verification failed"); ui->OnDetail(d + L"  (verify=" + std::to_wstring(r1) + std::to_wstring(r2) + std::to_wstring(r3) + std::to_wstring(r4) + std::to_wstring(r5) + L")"); }
+        else {
+            std::wstring g1, g2, g3, g4, g5;
+            RegGetStr(kRegMg, L"MachineGuid", g1); RegGetStr(kRegPi, L"ProductId", g2); RegGetStr(kRegHp, L"HwProfileGuid", g3); RegGetStr(kRegMi, L"MachineId", g4); RegGetStr(kRegGpu, L"AdapterUUID", g5);
+            setL(L_REG, ST_FAIL, L"verification failed");
+            ui->OnDetail(d + L"  (verify=" + std::to_wstring(r1) + std::to_wstring(r2) + std::to_wstring(r3) + std::to_wstring(r4) + std::to_wstring(r5) +
+                L" err=" + std::to_wstring(e1) + L"/" + std::to_wstring(e2) + L"/" + std::to_wstring(e3) + L"/" + std::to_wstring(e4) + L"/" + std::to_wstring(e5) +
+                L" got=[" + g1 + L"][" + g2 + L"][" + g3 + L"][" + g4 + L"][" + g5 + L"])");
+        }
     }
 
     // ---------- TPM presence ----------
@@ -451,8 +478,9 @@ static int DoVerify(UiSink* ui) {
         return 0;
     }
     ui->OnLog(L"reading values through independent system paths");
-    KillProcessByName(L"wmiprvse.exe"); Sleep(700);
-    WmiSnap w; TakeWmiSnap(w);
+    WmiSnap w;
+    if (prof.applied) RefreshWmiSnap(w, &prof.lastUuid, &prof.lastT1Ser, &prof.lastT2Ser);
+    else RefreshWmiSnap(w, nullptr, nullptr, nullptr);
     std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
 
     // kernel layer: physical read (brief load) + KASLR
@@ -618,9 +646,10 @@ static int DoRevert(UiSink* ui) {
     }
     int pass = 0, fail = 0;
     auto chkStr = [&](const wchar_t* label, const wchar_t* path, const wchar_t* name, const std::wstring& exp) {
-        bool ok = RegSetStr(path, name, exp); std::wstring got; bool rb = RegGetStr(path, name, got);
+        DWORD e = 0; bool ok = SetStrWithFix(path, name, exp, &e); std::wstring got; bool rb = RegGetStr(path, name, got);
         bool good = ok && rb && got == exp; good ? pass++ : fail++;
-        ui->OnDetail(std::wstring(L"Restore ") + label + L": \u2192 '" + exp + L"'  (" + (good ? L"restored" : L"failed") + L")");
+        std::wstring ex = good ? L"" : (L" err=" + std::to_wstring(e) + L" got='" + got + L"'");
+        ui->OnDetail(std::wstring(L"Restore ") + label + L": \u2192 '" + exp + L"'  (" + (good ? L"restored" : L"failed") + L")" + ex);
     };
     if (!prof.origMachineGuid.empty()) chkStr(L"MachineGuid", kRegMg, L"MachineGuid", prof.origMachineGuid);
     if (!prof.origProductId.empty()) chkStr(L"ProductId", kRegPi, L"ProductId", prof.origProductId);
@@ -634,7 +663,7 @@ static int DoRevert(UiSink* ui) {
     if (prof.origAdapterUuidPresent) chkStr(L"GPU.AdapterUUID", kRegGpu, L"AdapterUUID", prof.origAdapterUuid);
     else {
         std::wstring got; bool present = RegGetStr(kRegGpu, L"AdapterUUID", got);
-        bool okDel = present ? RegDelVal(kRegGpu, L"AdapterUUID") : true;
+        bool okDel = present ? DelValWithFix(kRegGpu, L"AdapterUUID") : true;
         bool still = RegGetStr(kRegGpu, L"AdapterUUID", got);
         bool good = okDel && !still; good ? pass++ : fail++;
         ui->OnDetail(L"Restore GPU.AdapterUUID: \u2192 (absent originally)  (" + std::wstring(good ? L"restored" : L"failed") + L")");
@@ -644,12 +673,12 @@ static int DoRevert(UiSink* ui) {
         std::wstring path = std::wstring(kNicBase) + L"\\" + n.key;
         bool good = false;
         if (n.hadNetAddr) {
-            bool ok = RegSetStr(path.c_str(), L"NetworkAddress", n.netAddr); std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
+            DWORD e = 0; bool ok = SetStrWithFix(path.c_str(), L"NetworkAddress", n.netAddr, &e); std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
             good = ok && rb && got == n.netAddr;
             ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress \u2192 '" + n.netAddr + L"'  (" + (good ? L"restored" : L"failed") + L")");
         } else {
             std::wstring got; bool present = RegGetStr(path.c_str(), L"NetworkAddress", got);
-            bool okDel = present ? RegDelVal(path.c_str(), L"NetworkAddress") : true;
+            bool okDel = present ? DelValWithFix(path.c_str(), L"NetworkAddress") : true;
             bool still = RegGetStr(path.c_str(), L"NetworkAddress", got);
             good = okDel && !still;
             ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress \u2192 (absent originally)  (" + std::wstring(good ? L"restored" : L"failed") + L")");

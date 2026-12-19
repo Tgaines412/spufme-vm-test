@@ -17,6 +17,7 @@
 #include <iptypes.h>
 #include <ipifcons.h>
 #include <tlhelp32.h>
+#include <sddl.h>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdint>
@@ -182,6 +183,51 @@ static bool RegKeyExists(const wchar_t* path) {
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
     RegCloseKey(hk); return true;
 }
+static bool EnablePrivilege(const wchar_t* name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    TOKEN_PRIVILEGES tp{}; LUID luid; bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, name, &luid)) {
+        tp.PrivilegeCount = 1; tp.Privileges[0].Luid = luid; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ok = AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr) != 0 && GetLastError() == ERROR_SUCCESS;
+    }
+    CloseHandle(tok); return ok;
+}
+static LONG RegSetStrRet(const wchar_t* path, const wchar_t* name, const std::wstring& v) {
+    HKEY hk;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &hk);
+    if (r != ERROR_SUCCESS) return r;
+    r = RegSetValueExW(hk, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk); return r;
+}
+// Reset key owner/DACL to Administrators+SYSTEM full control, Users read (only used after a normal write was refused).
+static bool ForceKeyWritable(const wchar_t* path) {
+    EnablePrivilege(SE_TAKE_OWNERSHIP_NAME); EnablePrivilege(SE_RESTORE_NAME); EnablePrivilege(SE_BACKUP_NAME);
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, WRITE_OWNER | WRITE_DAC | READ_CONTROL, &hk) != ERROR_SUCCESS) {
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, WRITE_OWNER, &hk) != ERROR_SUCCESS) return false;
+    }
+    PSECURITY_DESCRIPTOR sd = nullptr; bool ok = false;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:PAI(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CI;KR;;;BU)", SDDL_REVISION_1, &sd, nullptr)) {
+        LONG r = RegSetKeySecurity(hk, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+        ok = r == ERROR_SUCCESS;
+        LocalFree(sd);
+    }
+    RegCloseKey(hk);
+    return ok;
+}
+static bool SetStrWithFix(const wchar_t* path, const wchar_t* name, const std::wstring& val, DWORD* errOut = nullptr) {
+    LONG r = RegSetStrRet(path, name, val);
+    if (r != ERROR_SUCCESS) { ForceKeyWritable(path); r = RegSetStrRet(path, name, val); }
+    if (errOut) *errOut = (DWORD)r;
+    if (r != ERROR_SUCCESS) return false;
+    std::wstring got; return RegGetStr(path, name, got) && got == val;
+}
+static bool DelValWithFix(const wchar_t* path, const wchar_t* name) {
+    if (RegDelVal(path, name)) return true;
+    ForceKeyWritable(path);
+    return RegDelVal(path, name);
+}
 
 // ---------------- process / shell helpers ----------------
 static bool RunHidden(const std::wstring& cmdline, DWORD timeoutMs) {
@@ -193,6 +239,24 @@ static bool RunHidden(const std::wstring& cmdline, DWORD timeoutMs) {
     DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return w == WAIT_OBJECT_0 && code == 0;
+}
+static int KillProcessByName(const wchar_t* exeName);
+static int KillWmiProvidersAndWait() {
+    EnablePrivilege(SE_DEBUG_NAME);
+    int killed = 0;
+    for (int round = 0; round < 16; round++) {
+        killed += KillProcessByName(L"wmiprvse.exe");
+        bool any = false;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) do { if (_wcsicmp(pe.szExeFile, L"wmiprvse.exe") == 0) { any = true; break; } } while (Process32NextW(snap, &pe));
+            CloseHandle(snap);
+        }
+        if (!any) break;
+        Sleep(200);
+    }
+    return killed;
 }
 static int KillProcessByName(const wchar_t* exeName) {
     int killed = 0;
@@ -236,7 +300,8 @@ static bool IsRealNicDesc(const std::wstring& d) {
     for (int i = 0; skip[i]; i++) if (d.find(skip[i]) != std::wstring::npos) return false;
     static const wchar_t* keep[] = { L"Ethernet", L"Wi-Fi", L"Wireless", L"802.11", L"Mellanox", L"ConnectX", L"Hyper-V Network",
         L"Hyper-V Virtual Ethernet", L"Azure Network Adapter", L"NetVSC", L"Realtek", L"Intel", L"Broadcom", L"Atheros", L"Marvell", L"Qualcomm",
-        L"NVIDIA", L"Killer", L"Rivet", L"Virtio", L"Xen", L"VMware", L"VirtualBox", L"DEC", L"TAP", nullptr };
+        L"NVIDIA", L"Killer", L"Rivet", L"Virtio", L"Xen", L"VMware", L"VirtualBox", L"DEC", L"TAP", L"Remote NDIS", L"RNDIS", L"Tether",
+        L"USB Ethernet", L"CDC", L"ASIX", L"AX88", L"Mobile", nullptr };
     for (int i = 0; keep[i]; i++) if (d.find(keep[i]) != std::wstring::npos) return true;
     return false;
 }
@@ -289,7 +354,6 @@ static void RestartAdaptersForKeys(const std::vector<std::wstring>& keys, int se
     struct Cand { std::wstring name, desc; int prio; };
     std::vector<Cand> cands;
     for (auto& a : live) {
-        if (!a.up) continue;
         for (auto& k : keysNow) {
             if (!k.guid.empty() && _wcsicmp(k.guid.c_str(), a.guid.c_str()) == 0) {
                 bool want = false; for (auto& wk : keys) if (wk == k.key) want = true;

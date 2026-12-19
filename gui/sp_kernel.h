@@ -304,41 +304,49 @@ static std::string DiskSerialAt(int drive) {
     std::string s = DiskSerialProp(h); CloseHandle(h); return s;
 }
 // _RAID_UNIT_EXTENSION.Identity (_STOR_IDENTITY at +0x70): SerialNumber _STRING at +0x78 (Length u16, MaxLength u16), Buffer ptr at +0x80.
-static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std::string& orig, const std::string& spoof, const KernelProfile* kp) {
-    if (!kp) return false;
+static std::wstring HexU32(uint32_t v) { wchar_t b[16]; swprintf(b, 16, L"0x%08X", v); return b; }
+static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std::string& orig, const std::string& spoof, const KernelProfile* kp, std::wstring& why) {
+    why.clear();
+    if (!kp) { why = L"no profile"; return false; }
     uint8_t d[0x60];
-    if (!KRead(dev, devObj, d, sizeof(d))) return false;
-    uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) return false;
-    uint32_t tag = 0; if (!KRead32(dev, ext, tag) || tag != kp->unitTag) return false;   // only touch a known LUN extension object
+    if (!KRead(dev, devObj, d, sizeof(d))) { why = L"devobj unreadable"; return false; }
+    uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) { why = L"no extension"; return false; }
+    uint32_t tag = 0; if (!KRead32(dev, ext, tag)) { why = L"tag unreadable"; return false; }
+    if (tag != kp->unitTag) { why = L"tag=" + HexU32(tag); return false; }   // only touch a known LUN extension object
     uint16_t slen = 0; uint64_t sbuf = 0;
-    if (!KRead(dev, ext + kp->unitSerialLen, &slen, 2)) return false;
-    if (!KRead64(dev, ext + kp->unitSerialBuf, sbuf)) return false;
-    if (slen == 0 || slen >= 0x200 || !IsPoolVa(sbuf)) return false;
+    if (!KRead(dev, ext + kp->unitSerialLen, &slen, 2)) { why = L"len unreadable"; return false; }
+    if (!KRead64(dev, ext + kp->unitSerialBuf, sbuf)) { why = L"bufptr unreadable"; return false; }
+    if (slen == 0 || slen >= 0x200) { why = L"tag=ok len=" + std::to_wstring(slen); return false; }
+    if (!IsPoolVa(sbuf)) { why = L"tag=ok len=" + std::to_wstring(slen) + L" bufptr not pool"; return false; }
     std::vector<uint8_t> sb(slen, 0);
-    if (!KRead(dev, sbuf, sb.data(), slen)) return false;
+    if (!KRead(dev, sbuf, sb.data(), slen)) { why = L"tag=ok len=" + std::to_wstring(slen) + L" buf unreadable"; return false; }
     std::string cur((const char*)sb.data(), slen);
-    if (TrimSp(cur) != orig) return false;
+    if (TrimSp(cur) != orig) { why = L"tag=ok len=" + std::to_wstring(slen) + L" cur='" + U2W(TrimSp(cur)) + L"'"; return false; }
     std::string rep = spoof; while (rep.size() < slen) rep.push_back(' ');
     if (rep.size() > slen) rep.resize(slen);
-    if (!KWrite(dev, sbuf, rep.data(), slen)) return false;
+    if (!KWrite(dev, sbuf, rep.data(), slen)) { why = L"write failed"; return false; }
     std::string after;
-    if (SerialQuery(h, after) && TrimSp(after) == spoof) return true;
+    if (SerialQuery(h, after) && TrimSp(after) == spoof) { why = L"ok"; return true; }
     KWrite(dev, sbuf, cur.data(), slen);
-    return false;
+    why = L"tag=ok len=" + std::to_wstring(slen) + L" requery='" + U2W(TrimSp(after)) + L"'"; return false;
 }
-static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const std::string& spoof, const KernelProfile* kp) {
-    if (!kp) return false;
-    uint64_t fobj = FindFileObject(h); if (!IsKernelVa(fobj)) return false;
-    uint8_t fo[0x40]; if (!KRead(dev, fobj, fo, sizeof(fo))) return false;
-    uint64_t dobj = *(uint64_t*)(fo + 0x08); if (!IsKernelVa(dobj)) return false;
-    uint8_t d[0x60]; if (!KRead(dev, dobj, d, sizeof(d))) return false;
-    uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) return false;
-    uint64_t lowerPdo = 0; if (!KRead64(dev, ext + kp->fdoLowerPdo, lowerPdo) || !IsKernelVa(lowerPdo)) return false;
-    if (PatchUnitExtSerial(dev, h, lowerPdo, orig, spoof, kp)) return true;
+static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const std::string& spoof, const KernelProfile* kp, std::wstring& why) {
+    why.clear();
+    if (!kp) { why = L"no profile"; return false; }
+    uint64_t fobj = FindFileObject(h); if (!IsKernelVa(fobj)) { why = L"no file object"; return false; }
+    uint8_t fo[0x40]; if (!KRead(dev, fobj, fo, sizeof(fo))) { why = L"file object unreadable"; return false; }
+    uint64_t dobj = *(uint64_t*)(fo + 0x08); if (!IsKernelVa(dobj)) { why = L"no device object"; return false; }
+    uint8_t d[0x60]; if (!KRead(dev, dobj, d, sizeof(d))) { why = L"device object unreadable"; return false; }
+    uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) { why = L"no disk extension"; return false; }
+    uint64_t lowerPdo = 0; if (!KRead64(dev, ext + kp->fdoLowerPdo, lowerPdo) || !IsKernelVa(lowerPdo)) { why = L"no lower device"; return false; }
+    std::wstring w1, w2;
+    if (PatchUnitExtSerial(dev, h, lowerPdo, orig, spoof, kp, w1)) { why = L"ok"; return true; }
+    why = L"pdo: " + w1;
     uint8_t p[0x60];
     if (KRead(dev, lowerPdo, p, sizeof(p))) {
         uint64_t att = *(uint64_t*)(p + 0x18);
-        if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, spoof, kp)) return true;
+        if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, spoof, kp, w2)) { why = L"ok"; return true; }
+        if (!w2.empty()) why += L"; attached: " + w2;
         // last resort: cached serial bytes inside the lower PDO extension
         uint64_t pe = *(uint64_t*)(p + 0x40);
         std::vector<uint8_t> eb(0x2000, 0);
@@ -348,8 +356,9 @@ static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, con
                 if (memcmp(&eb[k], needle.data(), needle.size()) == 0) {
                     if (KWrite(dev, pe + k, rep.data(), (uint32_t)rep.size())) {
                         std::string after;
-                        if (SerialQuery(h, after) && TrimSp(after) == spoof) return true;
+                        if (SerialQuery(h, after) && TrimSp(after) == spoof) { why = L"ok(scan)"; return true; }
                         KWrite(dev, pe + k, orig.data(), (uint32_t)orig.size());
+                        why += L"; scan requery='" + U2W(TrimSp(after)) + L"'";
                     }
                 }
             }
