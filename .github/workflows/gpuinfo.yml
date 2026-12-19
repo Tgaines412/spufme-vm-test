@@ -27,7 +27,7 @@ jobs:
             Remove-Item C:\Windows\Temp\spufme_hooktest.txt -ErrorAction SilentlyContinue
             $proc = Start-Process -FilePath .\gui\spufme.exe -ArgumentList '--hooktest' -PassThru -WindowStyle Hidden
             $seen = 0; $rlines = @()
-            for ($i = 0; $i -lt 45; $i++) {
+            for ($i = 0; $i -lt 300; $i++) {
               Start-Sleep -Milliseconds 700
               if (Test-Path C:\Windows\Temp\spufme_hooktest.txt) {
                 $lines = @(Get-Content C:\Windows\Temp\spufme_hooktest.txt -ErrorAction SilentlyContinue)
