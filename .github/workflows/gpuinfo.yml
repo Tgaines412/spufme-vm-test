@@ -18,6 +18,7 @@ jobs:
           "--- phystest ---"
           $pt = & .\gui\spufme.exe --phystest 2>&1 | Out-String
           $pt
+          try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body ($out + "`r`n" + $pt) -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
           "--- hooktest ---"
           $ht = ""
           foreach ($mode in @('cl','scsi','ata','all')) {
