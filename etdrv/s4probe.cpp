@@ -819,6 +819,50 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
             }
             if (!patched) Log("LOWER %s: serial string near product not found or not the query source (product hits=%u)", label, (unsigned)ph.size());
         }
+        // NVMe profile: serial looks like a formatted 16-byte NGUID (e.g. "D0CC_5545_94BF_426C_BE14_893A_BB3F_7301.").
+        // storport formats the descriptor from raw NGUID bytes at query time -> find + patch the raw 16 bytes.
+        if (!patched && serial.size() == 40 && serial[4] == '_' && serial.back() == '.') {
+            auto parseHex16 = [](const std::string& str, uint8_t out[16]) -> bool {
+                std::string hx;
+                for (char c : str) if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) hx += c;
+                if (hx.size() != 32) return false;
+                auto hv = [](char c) -> int { if (c <= '9') return c - '0'; c = (char)toupper(c); return c - 'A' + 10; };
+                for (int i = 0; i < 16; i++) out[i] = (uint8_t)((hv(hx[i * 2]) << 4) | hv(hx[i * 2 + 1]));
+                return true;
+            };
+            uint8_t ng[16], ngSpoof[16];
+            if (parseHex16(serial, ng) && parseHex16(spoof, ngSpoof)) {
+                Log("LOWER %s NGUID raw bytes=%02x%02x%02x%02x...%02x%02x", label, ng[0], ng[1], ng[2], ng[3], ng[14], ng[15]);
+                auto tryPatch = [&](const uint8_t* hay, size_t n, uint64_t hayVa, const char* where) -> bool {
+                    for (size_t k = 0; k + 16 <= n; k++) {
+                        if (memcmp(hay + k, ng, 16) == 0) {
+                            Log("LOWER %s NGUID hit %s+0x%llX", label, where, (unsigned long long)k);
+                            bool w = KWrite(dev, hayVa + k, ngSpoof, 16);
+                            std::string after; bool qok = SerialQuery(h, after);
+                            bool good = qok && after == spoof;
+                            Log("LOWER %s PATCH-NGUID %s+0x%llX write=%d requery='%s' => %s", label, where, (unsigned long long)k, w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+                            if (good) return true;
+                            KWrite(dev, hayVa + k, ng, 16);
+                        }
+                    }
+                    return false;
+                };
+                if (tryPatch(eb.data(), eb.size(), ext, "ext")) patched = true;
+                if (!patched) {
+                    int checked = 0;
+                    for (size_t q = 0; q + 8 <= eb.size() && checked < 250 && !patched; q += 8) {
+                        uint64_t v = *(const uint64_t*)(eb.data() + q);
+                        if (v < 0xFFFF800000000000ULL || v >= 0xFFFFF00000000000ULL || (v & 7)) continue;
+                        if (KGetPa(dev, v) == 0) continue;
+                        checked++;
+                        uint8_t pb[0x400];
+                        if (!KRead(dev, v, pb, sizeof(pb))) continue;
+                        if (tryPatch(pb, sizeof(pb), v, "pool")) patched = true;
+                    }
+                    Log("LOWER %s NGUID pointer-follow: checked=%d", label, checked);
+                }
+            }
+        }
         if (!patched) {
             LogF("LOWER[%s dump 0x200] %s", label, Hex(eb.data(), 0x200).c_str());
         }
@@ -848,10 +892,7 @@ static void StepDisk(HANDLE dev) {
         std::string serial = DiskSerialProp(h);
         Log("DISK Drive%d handle=0x%p serial='%s'", i, h, serial.c_str());
         if (serial.empty()) { Log("DISK Drive%d: StorageQuery exposes no serial on this VM image - skip", i); CloseHandle(h); continue; }
-        {
-            std::string sp = SpoofSameLen(serial);
-            ScanPhysForSerial(dev, h, i, serial, sp);
-        }
+        // physical RAM scan disabled: poison pages (e.g. 0x280000) block the sync IOCTL forever. Uses VA paths instead.
         uint64_t fobj = FindFileObject(h);
         Log("DISK Drive%d FILE_OBJECT=0x%llX", i, (unsigned long long)fobj);
         if (IsKernelVa(fobj)) {
