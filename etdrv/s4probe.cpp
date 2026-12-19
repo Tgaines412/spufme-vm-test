@@ -844,6 +844,7 @@ static void TryListEntryAsNvme(HANDLE dev, HANDLE h, uint64_t entry, uint64_t he
 
 static void ScanStorportDataForNvme(HANDLE dev, HANDLE h, const std::string& serial, const std::string& spoof) {
     if (!IsKernelVa(g_storportBase)) return;
+    { uint32_t lfanew = 0; uint8_t h[0x40] = {}; if (KRead(dev, g_storportBase, h, sizeof(h))) { memcpy(&lfanew, h + 0x3C, 4); if (lfanew && lfanew < 0x1000) { uint8_t nt[0x60] = {}; if (KRead(dev, g_storportBase + lfanew, nt, sizeof(nt))) Log("STORPORT PE timestamp=0x%08X SizeOfImage=0x%X (file 0x184697DE/0x27D000)", *(const uint32_t*)(nt + 8), *(const uint32_t*)(nt + 0x50)); } } }
     const uint64_t dataAda = g_storportBase + 0x177000; const uint32_t dataLen = 0x1a38;
     std::vector<uint8_t> dd(dataLen, 0);
     if (!KRead(dev, dataAda, dd.data(), dataLen)) { Log("STORLIST: cannot read storport .data at 0x%llX", (unsigned long long)dataAda); return; }
@@ -1217,7 +1218,42 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
                 if (!KRead(dev, cur, d2, sizeof(d2))) break;
                 uint64_t next = *(uint64_t*)(d2 + 0x10), ext2 = *(uint64_t*)(d2 + 0x40);
                 uint16_t t2 = *(uint16_t*)(d2 + 0), sz2 = *(uint16_t*)(d2 + 2); uint32_t dt2 = *(uint32_t*)(d2 + 0x48);
-                Log("DRVDEV %s[%d] devobj=0x%llX type=%u size=0x%X devType=0x%X ext=0x%llX", label, di, (unsigned long long)cur, t2, sz2, dt2, (unsigned long long)ext2);
+                {
+                    uint64_t drv2 = *(const uint64_t*)(d2 + 0x08);
+                    wchar_t dn2[64] = {}; uint64_t firstDev = 0;
+                    if (IsKernelVa(drv2)) {
+                        uint8_t db2[0x50] = {};
+                        if (KRead(dev, drv2, db2, sizeof(db2))) {
+                            uint16_t nl2 = *(const uint16_t*)(db2 + 0x38); uint64_t nb2 = *(const uint64_t*)(db2 + 0x40);
+                            firstDev = *(const uint64_t*)(db2 + 0x08);
+                            if (nl2 > 0 && nl2 <= 120 && IsKernelVa(nb2)) KRead(dev, nb2, dn2, nl2);
+                        }
+                    }
+                    Log("DRVDEV %s[%d] devobj=0x%llX type=%u size=0x%X devType=0x%X ext=0x%llX driverObj=0x%llX drvName='%s'", label, di, (unsigned long long)cur, t2, sz2, dt2, (unsigned long long)ext2, (unsigned long long)drv2, W2U(dn2).c_str());
+                    // if this device belongs to a different driver object than the one being walked, walk that list too (once)
+                    static std::vector<uint64_t> seenDrv;
+                    if (IsKernelVa(drv2) && drv2 != drvObj && std::find(seenDrv.begin(), seenDrv.end(), drv2) == seenDrv.end()) {
+                        seenDrv.push_back(drv2);
+                        Log("DRVWALK2 %s: secondary driver object 0x%llX name='%s' firstDevice=0x%llX", label, (unsigned long long)drv2, W2U(dn2).c_str(), (unsigned long long)firstDev);
+                        uint64_t c2 = firstDev;
+                        for (int k2 = 0; k2 < 10 && IsKernelVa(c2) && !patched; k2++) {
+                            uint8_t x2[0x60] = {};
+                            if (!KRead(dev, c2, x2, sizeof(x2))) break;
+                            uint16_t xt = *(const uint16_t*)(x2 + 0), xs = *(const uint16_t*)(x2 + 2); uint32_t xdt = *(const uint32_t*)(x2 + 0x48);
+                            uint64_t xnext = *(const uint64_t*)(x2 + 0x10), xext = *(const uint64_t*)(x2 + 0x40);
+                            uint32_t xtag = 0; uint8_t xh[16] = {};
+                            if (IsKernelVa(xext) && KRead(dev, xext, xh, sizeof(xh))) xtag = *(const uint32_t*)xh;
+                            Log("DRVDEV2 %s[%d] devobj=0x%llX type=%u size=0x%X devType=0x%X ext=0x%llX tag=0x%08X", label, k2, (unsigned long long)c2, xt, xs, xdt, (unsigned long long)xext, xtag);
+                            if (xtag == 0x4E564144) {
+                                uint64_t ctrl = 0;
+                                if (KRead64(dev, xext + 0x470, ctrl) && IsPoolVa(ctrl)) HandleNvmeController(dev, h, ctrl, serial, spoof, patched);
+                            } else if (xtag == 0x4E564E4D) {
+                                HandleNvmeNamespaceObj(dev, h, xext, "drv2-ns", serial, spoof, patched);
+                            }
+                            c2 = xnext;
+                        }
+                    }
+                }
                 if (IsKernelVa(ext2) && !patched) {
                     uint8_t eh[16] = {};
                     if (KRead(dev, ext2, eh, sizeof(eh))) {
