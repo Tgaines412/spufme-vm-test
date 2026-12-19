@@ -1,0 +1,1442 @@
+[
+ {
+  "score": 10,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\heci.inf_amd64_85021432489d6a1c\\x64\\TeeDriverW8x64.sys",
+  "sha256": "bfcb9f00a56788dd24602abd9ba9e10f0e5d3ddd19425b8ff19de3d1a98204cf",
+  "lol": false,
+  "flags": {
+   "devctrl": 6,
+   "ioctls": 33,
+   "va_copy": 1,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 0,
+   "size": 266128
+  }
+ },
+ {
+  "score": 9,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_81cce6c273d405a6\\nvlddmkm.sys",
+  "sha256": "445b9ebdd42a69a11e96bf9bd8629360529684b601c4ce41a84c321b64293122",
+  "lol": false,
+  "flags": {
+   "devctrl": 115,
+   "ioctls": 653,
+   "va_copy": 0,
+   "phys_map": 3,
+   "msr": 0,
+   "phys_trans": 5,
+   "device": 2,
+   "size": 102265064
+  }
+ },
+ {
+  "score": 9,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\physx64.inf_amd64_dd56672b109422ed\\physX64.sys",
+  "sha256": "da3c4d837d873085531337a99484115563ace01a5a1085a3c0160582b480034f",
+  "lol": false,
+  "flags": {
+   "devctrl": 8,
+   "ioctls": 128,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 1,
+   "size": 148768
+  }
+ },
+ {
+  "score": 9,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\xvdd.inf_amd64_34a52f6d4742e160\\xvdd.sys",
+  "sha256": "5f6ed919a41651ad67c7178f4cdde0b23b160ee0e7e962b1f58b08e4ff4abf98",
+  "lol": false,
+  "flags": {
+   "devctrl": 43,
+   "ioctls": 92,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 3,
+   "device": 1,
+   "size": 646624
+  }
+ },
+ {
+  "score": 8,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\gameflt.inf_amd64_25b1fe3637126834\\gameflt.sys",
+  "sha256": "1657a5c6ae6674d8d7f0534d1b5d729f7253a78935decf9cdb2f6c41098bc6ef",
+  "lol": false,
+  "flags": {
+   "devctrl": 6,
+   "ioctls": 14,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 0,
+   "size": 167512
+  }
+ },
+ {
+  "score": 8,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\hdxgigabyte.inf_amd64_b3e38368040ef911\\RTKVHD64.sys",
+  "sha256": "04decc55b766f72ca6dd0aaecaef2c98c366dc3810daf843953fc921d76740b9",
+  "lol": false,
+  "flags": {
+   "devctrl": 280,
+   "ioctls": 110,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 3,
+   "device": 0,
+   "size": 6849832
+  }
+ },
+ {
+  "score": 8,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvpcf.inf_amd64_7cb9e541e02b7604\\nvpcf.sys",
+  "sha256": "69f3e4f106bac49b156278d48362718dab50c0e4d6e12b41db962011279ecdbf",
+  "lol": false,
+  "flags": {
+   "devctrl": 4,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 1,
+   "device": 0,
+   "size": 313672
+  }
+ },
+ {
+  "score": 8,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\usbaapl64.inf_amd64_c0e4d8c2aef471b7\\usbaapl64.sys",
+  "sha256": "4dec2fc20329f248135da24cb6694fd972dcce8b1bbea8d872fde41939e96aaf",
+  "lol": false,
+  "flags": {
+   "devctrl": 9,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 54784
+  }
+ },
+ {
+  "score": 8,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\wintun.inf_amd64_8ed20477a29aa8f7\\wintun.sys",
+  "sha256": "1a7bb3555c5419befb1a5f54267dcae9a7af16749ddf4eef9b431fcf0b863110",
+  "lol": false,
+  "flags": {
+   "devctrl": 4,
+   "ioctls": 6,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 0,
+   "size": 29592
+  }
+ },
+ {
+  "score": 8,
+  "path": "C:\\Windows\\System32\\drivers\\RTKVHD64.sys",
+  "sha256": "04decc55b766f72ca6dd0aaecaef2c98c366dc3810daf843953fc921d76740b9",
+  "lol": false,
+  "flags": {
+   "devctrl": 280,
+   "ioctls": 110,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 3,
+   "device": 0,
+   "size": 6849832
+  }
+ },
+ {
+  "score": 8,
+  "path": "C:\\Windows\\System32\\drivers\\usbaapl64.sys",
+  "sha256": "4dec2fc20329f248135da24cb6694fd972dcce8b1bbea8d872fde41939e96aaf",
+  "lol": false,
+  "flags": {
+   "devctrl": 9,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 54784
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\bertreader.inf_amd64_127147c3b0003be2\\bertreader.sys",
+  "sha256": "1a2982a647aaf5fb679442d978f64de761dd1edca46091ae01e26a5800139822",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 46032
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\bertreader.inf_amd64_35957fe211381ec1\\bertreader.sys",
+  "sha256": "9cb24dc6cbb72c600010e173c91e8804eaaf8f7e16e0278490feadfe37c74e22",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 44696
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\bertreader.inf_amd64_d168344202d40e70\\bertreader.sys",
+  "sha256": "2885da1a4e54e4a929267cd8fe3b89733fcaf99adfc206e6b964b2eb37a0f17f",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 46048
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\intcdaud.inf_amd64_7383627629a7d914\\IntcDAud.sys",
+  "sha256": "3014a5ee2b2c898da4a4a8ecaf3767b9c91b6d77b3293376608649214c04a387",
+  "lol": false,
+  "flags": {
+   "devctrl": 30,
+   "ioctls": 45,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 650208
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\logi_joy_hid.inf_amd64_66435b0f755eebe7\\logi_joy_hid_filter.sys",
+  "sha256": "35cf109dda7249a473ad3c2cdf21fe78e758ea02a7e828d0eda5e5e34785ec9a",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 1,
+   "size": 63824
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\netaapl64.inf_amd64_56f23639c9617984\\netaapl64.sys",
+  "sha256": "d774db020d9c46d1aa0b2db9fa2c36c4a9c38d904cc6929695321d32aca0d4d1",
+  "lol": false,
+  "flags": {
+   "devctrl": 2,
+   "ioctls": 19,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 23040
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvppc.inf_amd64_0fb3e9fb3fdb0d20\\UcmCxUcsiNvppc.sys",
+  "sha256": "08e0f3de64d25fbc067c5f2f2634dd154e997b8e7ecb6f49640f33a693be4770",
+  "lol": false,
+  "flags": {
+   "devctrl": 6,
+   "ioctls": 13,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 714896
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvppc.inf_amd64_649ca1dd6d87e41c\\UcmCxUcsiNvppc.sys",
+  "sha256": "7455968068038abfc9816f7639b5e0bd02d7dfb19da1596dbdbf8359c4e5315f",
+  "lol": false,
+  "flags": {
+   "devctrl": 6,
+   "ioctls": 13,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 724728
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvppc.inf_amd64_e474dac8ea58e564\\UcmCxUcsiNvppc.sys",
+  "sha256": "01736d4b848b3614ea4f88985c7836e6403794a3d769ddcf9597f868f75b29fc",
+  "lol": false,
+  "flags": {
+   "devctrl": 6,
+   "ioctls": 13,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 715296
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\oemvista.inf_amd64_4c9c04020589fe8d\\tap-pia-0901.sys",
+  "sha256": "3ca3816bfb2366f7ba4650ef33f14ce2a7a4fa66631f345b7ad09808b5e78563",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 5,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 39944
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\oemvista.inf_amd64_a2734a096bf19b1e\\tapexpressvpn.sys",
+  "sha256": "d5fb157017a16637c7e3fecb6d6341a6f41319e14936fa92a088cda83effd829",
+  "lol": false,
+  "flags": {
+   "devctrl": 2,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 52904
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\oemvista.inf_amd64_ba4c0fa2d195a7ca\\tapprotonvpn.sys",
+  "sha256": "6aef37ca89e2f0f74cc5acf988c910a6e22d56850b0ff8aefd442562ff770b24",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 5,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 49024
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rt640x64.inf_amd64_c193b8f588d0a56c\\rt640x64.sys",
+  "sha256": "5801b98126db5e65536b76570dd067bdcee6ebb29bcf685385f585cb453cf365",
+  "lol": false,
+  "flags": {
+   "devctrl": 11,
+   "ioctls": 72,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 1167768
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\wireguard.inf_amd64_080ede971f2e7ab1\\wireguard.sys",
+  "sha256": "e09505a8f3e66661e01c164d50a6b787dd0672ffa3975de7f176981959b8251e",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 1,
+   "size": 494160
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\drivers\\logi_joy_hid_filter.sys",
+  "sha256": "35cf109dda7249a473ad3c2cdf21fe78e758ea02a7e828d0eda5e5e34785ec9a",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 1,
+   "size": 63824
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\drivers\\rt640x64.sys",
+  "sha256": "5801b98126db5e65536b76570dd067bdcee6ebb29bcf685385f585cb453cf365",
+  "lol": false,
+  "flags": {
+   "devctrl": 11,
+   "ioctls": 72,
+   "va_copy": 0,
+   "phys_map": 2,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 1167768
+  }
+ },
+ {
+  "score": 7,
+  "path": "C:\\Windows\\System32\\drivers\\wireguard.sys",
+  "sha256": "e09505a8f3e66661e01c164d50a6b787dd0672ffa3975de7f176981959b8251e",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 1,
+   "size": 494160
+  }
+ },
+ {
+  "score": 6,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvvhci.inf_amd64_bed3b27bd7058682\\amd64\\nvvhci.sys",
+  "sha256": "9bf2401b21ff9b1cc3d8de7e1b0c229e0912830e98aa6d3e6791eb0fc5763a9b",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 60240
+  }
+ },
+ {
+  "score": 6,
+  "path": "C:\\Windows\\System32\\drivers\\nvvhci.sys",
+  "sha256": "9bf2401b21ff9b1cc3d8de7e1b0c229e0912830e98aa6d3e6791eb0fc5763a9b",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 1,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 60240
+  }
+ },
+ {
+  "score": 5,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\logi_lamparray_usb.inf_amd64_dc165490f32791ad\\logi_lamparray.AMD64.sys",
+  "sha256": "457ade5c6449f42dbfd804240966e8d9525510e6d692c4b11b9d0b566def6087",
+  "lol": false,
+  "flags": {
+   "devctrl": 4,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 0,
+   "size": 89480
+  }
+ },
+ {
+  "score": 5,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\phidmou.inf_amd64_59a30c64873fc32f\\pelusblf.sys",
+  "sha256": "4d3cbdde83cf3980b09859724db4cc9f3d1d5b90495dffc7f3280f802b669bef",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 2,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 35328
+  }
+ },
+ {
+  "score": 5,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\phidmou.inf_amd64_59a30c64873fc32f\\phidmice.sys",
+  "sha256": "42984072bf0de9d337bacb0c067b3a3c027cae0d07f7593ceaa731e919f2a3c7",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 2,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 35328
+  }
+ },
+ {
+  "score": 5,
+  "path": "C:\\Windows\\System32\\drivers\\pelusblf.sys",
+  "sha256": "4d3cbdde83cf3980b09859724db4cc9f3d1d5b90495dffc7f3280f802b669bef",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 2,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 35328
+  }
+ },
+ {
+  "score": 5,
+  "path": "C:\\Windows\\System32\\drivers\\phidmice.sys",
+  "sha256": "42984072bf0de9d337bacb0c067b3a3c027cae0d07f7593ceaa731e919f2a3c7",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 2,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 35328
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\intcdaud.inf_amd64_1b570d7b9a790b1a\\IntcDAud.sys",
+  "sha256": "71283200fee47c1fc6eabb2036be4629fb50a373a1dfcacc2e4dee379a7353be",
+  "lol": false,
+  "flags": {
+   "devctrl": 17,
+   "ioctls": 14,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 349936
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\intcdaud.inf_amd64_874a553c257a86b6\\IntcDAud.sys",
+  "sha256": "9e8beeb46277e32d91d2bf011c210c0826d2ffa3cb2cae04d34a2649f041e2bd",
+  "lol": false,
+  "flags": {
+   "devctrl": 17,
+   "ioctls": 13,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 309488
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\intcdaud.inf_amd64_903eba7571a52ae1\\IntcDAud.sys",
+  "sha256": "2f2e886551f48f4deed0deda9723125c03e2b3d9b054d0953da4fd4f71918cd7",
+  "lol": false,
+  "flags": {
+   "devctrl": 17,
+   "ioctls": 14,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 367856
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\logi_joy_bus_enum.inf_amd64_31b0ed65334d4f16\\logi_joy_bus_enum.sys",
+  "sha256": "e9920c030ccdad7e36f6fe156d4fe5285c19e206a1730480a72c58487bb9a551",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 1,
+   "size": 44992
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvhda.inf_amd64_17d2b40c60a9e838\\nvhda64v.sys",
+  "sha256": "36d9912d4c1c405b65159bd7b77354153dd8716a79ab6f6fc522f641dfe41aa3",
+  "lol": false,
+  "flags": {
+   "devctrl": 4,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 125048
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvhda.inf_amd64_341e352c86b78370\\nvhda64v.sys",
+  "sha256": "3fc68b886f92b358993d39210f8da4c037b8c2250179c62e7dfefdc21c2e8bb3",
+  "lol": false,
+  "flags": {
+   "devctrl": 17,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 134376
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvhda.inf_amd64_7ddfa6f9e56e3d41\\nvhda64v.sys",
+  "sha256": "cdf74357d4611c2881827c584e727ada3035cd07539103b5c62bcbc4157a8f5b",
+  "lol": false,
+  "flags": {
+   "devctrl": 9,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 127208
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvhda.inf_amd64_9074816b745183b4\\nvhda64v.sys",
+  "sha256": "f3ddd1e064b8dd189832b753561c1a185db493bd90ec99e807c9eb91b8ca6f6d",
+  "lol": false,
+  "flags": {
+   "devctrl": 9,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 127208
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvhda.inf_amd64_f2068f38e238ec78\\nvhda64v.sys",
+  "sha256": "9b6178768f6f4446b3a91c9140d9bc10312c07d6aa94af73559aab462399f766",
+  "lol": false,
+  "flags": {
+   "devctrl": 17,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 134376
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\vbmmecable64_win10.inf_amd64_dd707570a4bf06fd\\vbaudio_cable64_win10.sys",
+  "sha256": "f01344602472f1b527de5ee98f18987c03db48fea444e457d061e937f1d531d5",
+  "lol": false,
+  "flags": {
+   "devctrl": 14,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 140760
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\drivers\\logi_joy_bus_enum.sys",
+  "sha256": "e9920c030ccdad7e36f6fe156d4fe5285c19e206a1730480a72c58487bb9a551",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 1,
+   "size": 44992
+  }
+ },
+ {
+  "score": 4,
+  "path": "C:\\Windows\\System32\\drivers\\nvhda64v.sys",
+  "sha256": "9b6178768f6f4446b3a91c9140d9bc10312c07d6aa94af73559aab462399f766",
+  "lol": false,
+  "flags": {
+   "devctrl": 17,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 134376
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\logi_joy_bus_enum.inf_amd64_31b0ed65334d4f16\\logi_joy_xlcore.sys",
+  "sha256": "9238241a1b42c653ed30818bd03073a3e7d6c4e8f926ada6fc9327f0af252c3c",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 73152
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\mvvad.inf_amd64_307d82593046a239\\mvvad.sys",
+  "sha256": "1f040cbb99d627bcfa63979b539d6c93e6d5a85c1a103f501aa88b816954b400",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 48144
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvvad.inf_amd64_35079c3b2e98dd66\\nvvad64v.sys",
+  "sha256": "de0d4dbe87cf90f5a18b7c3cbd07f5041b2106855c4826fa1bb1df657276c807",
+  "lol": false,
+  "flags": {
+   "devctrl": 4,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 0,
+   "size": 59928
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvvad.inf_amd64_c978d3721185da67\\nvvad64v.sys",
+  "sha256": "f918db812982abb917e7114dc4b22825093005eae3081ee7f8e0b3ff99fedead",
+  "lol": false,
+  "flags": {
+   "devctrl": 6,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 0,
+   "size": 62696
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\phidmou.inf_amd64_59a30c64873fc32f\\PELMOUSE.SYS",
+  "sha256": "ac6c11ed8f23f9b15082a15f5df1a8a44d14ebda0f90592b40f8631f970e600a",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 23040
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\phidmou.inf_amd64_59a30c64873fc32f\\PELVENDR.SYS",
+  "sha256": "e5fc015279d645cb9fe7dcf9063f78ef98525d3f73ddd65fbd8a072268b8b1e1",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 11776
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\phidmou.inf_amd64_59a30c64873fc32f\\pmouself.SYS",
+  "sha256": "adc74db29056169d509d37de4b5df85d4fca39bbf0043a5c74cfc731c95e4bcc",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 23040
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\phidmou.inf_amd64_59a30c64873fc32f\\pvendrlf.SYS",
+  "sha256": "affa308133fda193109682b8895a952e27e9eb8c4efe662787bcf1e7bac3b49c",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 12288
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\drivers\\PELMOUSE.SYS",
+  "sha256": "ac6c11ed8f23f9b15082a15f5df1a8a44d14ebda0f90592b40f8631f970e600a",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 23040
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\drivers\\PELVENDR.SYS",
+  "sha256": "e5fc015279d645cb9fe7dcf9063f78ef98525d3f73ddd65fbd8a072268b8b1e1",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 11776
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\drivers\\logi_joy_xlcore.sys",
+  "sha256": "9238241a1b42c653ed30818bd03073a3e7d6c4e8f926ada6fc9327f0af252c3c",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 73152
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\drivers\\nvvad64v.sys",
+  "sha256": "f918db812982abb917e7114dc4b22825093005eae3081ee7f8e0b3ff99fedead",
+  "lol": false,
+  "flags": {
+   "devctrl": 6,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 2,
+   "device": 0,
+   "size": 62696
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\drivers\\pmouself.SYS",
+  "sha256": "adc74db29056169d509d37de4b5df85d4fca39bbf0043a5c74cfc731c95e4bcc",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 4,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 23040
+  }
+ },
+ {
+  "score": 3,
+  "path": "C:\\Windows\\System32\\drivers\\pvendrlf.SYS",
+  "sha256": "affa308133fda193109682b8895a952e27e9eb8c4efe662787bcf1e7bac3b49c",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 2,
+   "size": 12288
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\appleusb.inf_amd64_3866887075459a3d\\AppleLowerFilter.sys",
+  "sha256": "79ad974f5e1c90fe7470c098fdc9b38e9e451e75002b7de48593d737da169a22",
+  "lol": false,
+  "flags": {
+   "devctrl": 2,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 56248
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\appleusb.inf_amd64_58854158183af679\\AppleLowerFilter.sys",
+  "sha256": "ac3469ac659287626b05cda0da457b63ed78241d4f20c60778f6292d6e158346",
+  "lol": false,
+  "flags": {
+   "devctrl": 2,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 55608
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\logi_joy_hid.inf_amd64_66435b0f755eebe7\\logi_generic_hid_filter.sys",
+  "sha256": "a89fcda13835371dee9d988df00bccc637e6a004701d90bec430b40defc3bc71",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 5,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 62288
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvmoduletracker.inf_amd64_0c1cc60a4b422185\\NvModuleTracker.sys",
+  "sha256": "c0dbe65f6333c39dc7530bbb409f21b988a69075d8b1ba0eabefcd54d5f83a7c",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 45656
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvmoduletracker.inf_amd64_97c1f6d07bf18811\\NvModuleTracker.sys",
+  "sha256": "8c2abedb8fb29bb90e4d8ffb016a523ae725f5cee85a5ffb3b4081a38d04b24e",
+  "lol": false,
+  "flags": {
+   "devctrl": 3,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 43408
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvmoduletracker.inf_amd64_ca50795c529eb5c0\\NvModuleTracker.sys",
+  "sha256": "fc31e7e1b4709374c24e8f245a80cb810afd7448263ed67875b75199534b9c3b",
+  "lol": false,
+  "flags": {
+   "devctrl": 1,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 50592
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvmoduletracker.inf_amd64_ea6cec41fc5b2a8b\\NvModuleTracker.sys",
+  "sha256": "777a90d2df5f3a6040448d8a4ddfbb54a11b86e7b83cd03b25364792201da77e",
+  "lol": false,
+  "flags": {
+   "devctrl": 5,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 47240
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\nvswcfilter.inf_amd64_6ae41752025e82b3\\nvswcfilter64.sys",
+  "sha256": "c07825e0f79194076112adaacd83a1bfa00880e10f33aa1a7cf16ae3ba6ce36d",
+  "lol": false,
+  "flags": {
+   "devctrl": 2,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 30704
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzcommonu.inf_amd64_b0805139d6c5cec9\\RzCommon.sys",
+  "sha256": "64b72ef9ce409bb17d31096c119b68c4a6a02ab35b7535d763157a4e1a587e59",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 26,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 64880
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzdevu_00b8_dkm.inf_amd64_574cf02196a4dc45\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzdevu_00b8_kbd.inf_amd64_1548e014c521cc18\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzdevu_00b8_kbd2.inf_amd64_4f01016576cc4e52\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzdevu_00b8_mou.inf_amd64_187b07468140ec6a\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzdevu_00b8_mou2.inf_amd64_fa95fddbed4acff9\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzdevu_00b8_mpos.inf_amd64_f7951698b14d39ef\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\rzdevu_00b8_vcon.inf_amd64_f49206016b215a18\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\drivers\\AppleLowerFilter.sys",
+  "sha256": "79ad974f5e1c90fe7470c098fdc9b38e9e451e75002b7de48593d737da169a22",
+  "lol": false,
+  "flags": {
+   "devctrl": 2,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 56248
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\drivers\\RzCommon.sys",
+  "sha256": "64b72ef9ce409bb17d31096c119b68c4a6a02ab35b7535d763157a4e1a587e59",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 26,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 64880
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\drivers\\RzDev_00b8.sys",
+  "sha256": "c56ea96b2bca830f813ee234e5683c910719647f4efae97d03c67b7bfedfc398",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 3,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 65168
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\drivers\\logi_generic_hid_filter.sys",
+  "sha256": "a89fcda13835371dee9d988df00bccc637e6a004701d90bec430b40defc3bc71",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 5,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 62288
+  }
+ },
+ {
+  "score": 2,
+  "path": "C:\\Windows\\System32\\drivers\\nvswcfilter.sys",
+  "sha256": "c07825e0f79194076112adaacd83a1bfa00880e10f33aa1a7cf16ae3ba6ce36d",
+  "lol": false,
+  "flags": {
+   "devctrl": 2,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 30704
+  }
+ },
+ {
+  "score": 1,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\logi_joy_hid.inf_amd64_66435b0f755eebe7\\logi_joy_hid_lo.sys",
+  "sha256": "e575e0661f948977b4e8459793872fb9a92a0a8b14607e14d2adcf14cfbad541",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 51536
+  }
+ },
+ {
+  "score": 1,
+  "path": "C:\\Windows\\System32\\drivers\\logi_joy_hid_lo.sys",
+  "sha256": "e575e0661f948977b4e8459793872fb9a92a0a8b14607e14d2adcf14cfbad541",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 1,
+   "size": 51536
+  }
+ },
+ {
+  "score": 0,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\appleusb.inf_amd64_3866887075459a3d\\AppleKmdfFilter.sys",
+  "sha256": "28e40aeed6ad4170e3d11ef0e033eb80ab115fd7637edaa49cb25c54661c215f",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 39864
+  }
+ },
+ {
+  "score": 0,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\appleusb.inf_amd64_58854158183af679\\AppleKmdfFilter.sys",
+  "sha256": "72fe475d8ada0cc2e26a4e659ca7d03bdb8d3061b4a689016a54eb52b18773a3",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 39272
+  }
+ },
+ {
+  "score": 0,
+  "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\logi_joy_vir_hid.inf_amd64_428cda64b49ce2e8\\logi_joy_vir_hid.sys",
+  "sha256": "b49a1470625c327ff6fc0771039de12fd40f409acaa63aa24900371dbb2a1115",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 32200
+  }
+ },
+ {
+  "score": 0,
+  "path": "C:\\Windows\\System32\\drivers\\AppleKmdfFilter.sys",
+  "sha256": "72fe475d8ada0cc2e26a4e659ca7d03bdb8d3061b4a689016a54eb52b18773a3",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 39272
+  }
+ },
+ {
+  "score": 0,
+  "path": "C:\\Windows\\System32\\drivers\\FACEIT_IOMMU.sys",
+  "sha256": "0707d97db1b7a446e4103d05f13feedffdc5f616dcf62d92323bfcfb74a60b57",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 16926920
+  }
+ },
+ {
+  "score": 0,
+  "path": "C:\\Windows\\System32\\drivers\\logi_joy_vir_hid.sys",
+  "sha256": "b49a1470625c327ff6fc0771039de12fd40f409acaa63aa24900371dbb2a1115",
+  "lol": false,
+  "flags": {
+   "devctrl": 0,
+   "ioctls": 0,
+   "va_copy": 0,
+   "phys_map": 0,
+   "msr": 0,
+   "phys_trans": 0,
+   "device": 0,
+   "size": 32200
+  }
+ }
+]
