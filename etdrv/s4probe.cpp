@@ -1072,7 +1072,35 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
         auto ph = report(prodT, "product", 0);
         report(vendT, "vendor", 0);
         report(revT, "rev", 0);
-        bool patched = p0;
+        // _RAID_UNIT_EXTENSION.Identity (at +0x70, _STOR_IDENTITY):
+        //   +0x70 InquiryData (_INQUIRYDATA*), +0x78 SerialNumber (_STRING: Length u16, MaxLength u16), +0x80 Buffer ptr
+        // RaUnitStorageQueryDevicePropertyIoctl -> RaGetUnitStorageDeviceProperty copies Length bytes from Buffer
+        // into STORAGE_DEVICE_DESCRIPTOR.SerialNumberOffset (0x8B) and trims trailing spaces/NULs.
+        if (IsKernelVa(ext)) {
+            uint16_t slen = 0; uint64_t sbuf = 0, iq = 0;
+            KRead64(dev, ext + 0x70, iq);
+            KRead(dev, ext + 0x78, &slen, 2);
+            KRead64(dev, ext + 0x80, sbuf);
+            Log("UNIT-IDENT %s InquiryData(+0x70)=0x%llX SerialNumber.Length(+0x78)=0x%X Buffer(+0x80)=0x%llX", label, (unsigned long long)iq, slen, (unsigned long long)sbuf);
+            if (slen > 0 && slen < 0x200 && IsPoolVa(sbuf)) {
+                std::vector<uint8_t> sb(slen + 1, 0);
+                if (KRead(dev, sbuf, sb.data(), slen)) {
+                    std::string cur((const char*)sb.data(), slen);
+                    std::string trim = cur; while (!trim.empty() && (trim.back() == ' ' || trim.back() == '\0')) trim.pop_back();
+                    Log("UNIT-IDENT SerialNumber.Buffer='%s' trimmed='%s' matches_query=%d", cur.c_str(), trim.c_str(), trim == serial ? 1 : 0);
+                    if (trim == serial) {
+                        std::string sp = SpoofSameLen(serial);
+                        bool w = KWrite(dev, sbuf, sp.data(), slen);
+                        std::string after; bool qok = SerialQuery(h, after);
+                        bool good = qok && after == sp;
+                        Log("UNIT-IDENT PATCH SerialNumber.Buffer va=0x%llX -> '%s' write=%d requery='%s' => %s", (unsigned long long)sbuf, sp.c_str(), w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+                        if (good) p0 = true; else KWrite(dev, sbuf, cur.data(), slen);
+                    }
+                }
+            }
+        }
+
+                bool patched = p0;
         // NVMe Identify Controller: SN[20] at 0x04, MN[40] at 0x18 (MN - SN = 0x14)
         for (size_t hh : ph) {
             if (hh >= 0x14) {
