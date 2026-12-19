@@ -1,0 +1,29 @@
+name: sysinfo
+on:
+  workflow_dispatch:
+jobs:
+  sysinfo:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - name: versions
+        shell: pwsh
+        run: |
+          (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion') | Select ProductName, DisplayVersion, CurrentBuild, UBR, BuildLabEx | Format-List
+          $files = @("$env:WINDIR\System32\ntoskrnl.exe","$env:WINDIR\System32\drivers\mssmbios.sys","$env:WINDIR\System32\drivers\storport.sys","$env:WINDIR\System32\drivers\classpnp.sys","$env:WINDIR\System32\drivers\stornvme.sys","$env:WINDIR\System32\drivers\storvsc.sys")
+          foreach ($p in $files) {
+            if (-not (Test-Path $p)) { "MISSING $p"; continue }
+            $b = [IO.File]::ReadAllBytes($p)
+            $vi = (Get-Item $p).VersionInfo.FileVersion
+            $pe = [BitConverter]::ToInt32($b, 0x3C)
+            $ts = [BitConverter]::ToUInt32($b, $pe + 8)
+            $size = [BitConverter]::ToUInt32($b, $pe + 0x50)
+            $idx = -1
+            for ($i = 0; $i -lt $b.Length - 4; $i++) { if ($b[$i] -eq 0x52 -and $b[$i+1] -eq 0x53 -and $b[$i+2] -eq 0x44 -and $b[$i+3] -eq 0x53) { $idx = $i; break } }
+            $guid = ($b[($idx+4)..($idx+19)] | ForEach-Object { $_.ToString('X2') }) -join ''
+            $age = [BitConverter]::ToUInt32($b, $idx + 20)
+            $nul = [Array]::IndexOf($b, [byte]0, $idx + 24)
+            $name = [Text.Encoding]::ASCII.GetString($b, $idx + 24, $nul - $idx - 24)
+            "{0} | ver={1} | ts=0x{2:X8} | size=0x{3:X} | pdb={4} | guid={5} | age={6}" -f (Split-Path $p -Leaf), $vi, $ts, $size, $name, $guid, $age
+          }
+          exit 0
