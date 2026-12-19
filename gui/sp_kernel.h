@@ -161,8 +161,9 @@ struct KernelLayer {
 
     bool Load() {
         lastCode = 0;
+        Trace(L"driver: load begin");
         std::vector<uint8_t> img;
-        if (!LoadPayload(img)) { lastCode = 0xE001; return false; }
+        if (!LoadPayload(img)) { lastCode = 0xE001; Trace(L"driver: payload decrypt failed"); return false; }
         wchar_t tb[MAX_PATH]; DWORD tn = GetTempPathW(MAX_PATH, tb);
         if (!tn) { SecureZeroMemory(img.data(), img.size()); lastCode = 0xE002; return false; }
         std::wstring rnd = RandHexW(12, false);
@@ -173,17 +174,20 @@ struct KernelLayer {
         DWORD wr = 0; BOOL wok = WriteFile(f, img.data(), (DWORD)img.size(), &wr, nullptr) && wr == img.size();
         FlushFileBuffers(f); CloseHandle(f);
         SecureZeroMemory(img.data(), img.size());
-        if (!wok) { DeleteFileW(tmpPath.c_str()); tmpPath.clear(); lastCode = 0xE004; return false; }
+        if (!wok) { DeleteFileW(tmpPath.c_str()); tmpPath.clear(); lastCode = 0xE004; Trace(L"driver: temp write failed"); return false; }
+        Trace(L"driver: temp image written (%u bytes)", (unsigned)wr);
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
         if (!scm) { lastCode = GetLastError(); DeleteFileW(tmpPath.c_str()); tmpPath.clear(); svcName.clear(); return false; }
         SC_HANDLE h = CreateServiceW(scm, svcName.c_str(), svcName.c_str(), SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
                                      SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, tmpPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
         if (!h) {
-            lastCode = GetLastError(); CloseServiceHandle(scm);
+            lastCode = GetLastError(); Trace(L"driver: create service failed err=%lu", (unsigned long)lastCode); CloseServiceHandle(scm);
             DeleteFileW(tmpPath.c_str()); tmpPath.clear(); svcName.clear();
             return false;
         }
+        Trace(L"driver: service created; starting");
         BOOL sok = StartServiceW(h, 0, nullptr); DWORD se = sok ? 0 : GetLastError();
+        Trace(L"driver: start ok=%d err=%lu", sok ? 1 : 0, (unsigned long)se);
         CloseServiceHandle(h);
         if (!sok && se != ERROR_SERVICE_ALREADY_RUNNING) {
             lastCode = se; CloseServiceHandle(scm);
@@ -194,12 +198,15 @@ struct KernelLayer {
         for (int i = 0; i < 40; i++) { if (DeleteFileW(tmpPath.c_str())) break; Sleep(25); }
         CloseServiceHandle(scm);
         dev = CreateFileW(DevicePath().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (dev == INVALID_HANDLE_VALUE) { lastCode = GetLastError(); Unload(); return false; }
+        if (dev == INVALID_HANDLE_VALUE) { lastCode = GetLastError(); Trace(L"driver: device open failed err=%lu", (unsigned long)lastCode); Unload(); return false; }
+        Trace(L"driver: device open ok");
         return true;
     }
 
     void Unload() {
+        Trace(L"driver: unload begin");
         if (dev != INVALID_HANDLE_VALUE) { CloseHandle(dev); dev = INVALID_HANDLE_VALUE; }
+        Trace(L"driver: device handle closed");
         if (!svcName.empty()) {
             SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
             if (scm) {
@@ -207,6 +214,7 @@ struct KernelLayer {
                 if (h) {
                     SERVICE_STATUS st{};
                     ControlService(h, SERVICE_CONTROL_STOP, &st);
+                    Trace(L"driver: stop requested");
                     bool stopped = false;
                     for (int i = 0; i < 160; i++) {
                         SERVICE_STATUS_PROCESS ssp{}; DWORD need = 0;
@@ -215,7 +223,9 @@ struct KernelLayer {
                         if (i == 60) ControlService(h, SERVICE_CONTROL_STOP, &st);
                         Sleep(50);
                     }
+                    Trace(L"driver: stop wait done stopped=%d", stopped ? 1 : 0);
                     DeleteService(h);
+                    Trace(L"driver: service deleted");
                     CloseServiceHandle(h);
                 }
                 CloseServiceHandle(scm);
@@ -231,6 +241,7 @@ struct KernelLayer {
             for (int i = 0; i < 20; i++) { if (DeleteFileW(tmpPath.c_str())) break; Sleep(25); }
             if (GetFileAttributesW(tmpPath.c_str()) != INVALID_FILE_ATTRIBUTES) MoveFileExW(tmpPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         }
+        Trace(L"driver: unload end");
         svcName.clear(); tmpPath.clear(); ntBase = 0;
     }
 
