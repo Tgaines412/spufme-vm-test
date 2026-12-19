@@ -11,7 +11,7 @@ struct HookCtxBlob {
     uint32_t lastLen; uint32_t lastCmd; uint32_t lastOff; uint32_t lastStatus;
 };
 static const uint32_t kHookCtxMagic = 0x4B484350u;   // 'PCHK'
-enum { HK_ATA = 0, HK_SCSI = 1, HK_NVME = 2, HK_SCSI_EX = 3 };
+enum { HK_ATA = 0, HK_SCSI = 1, HK_NVME = 2, HK_SCSI_EX = 3, HK_SCSI_CP = 4 };
 
 static bool KAllocContig(HANDLE dev, uint32_t size, uint64_t& vaOut) {
     struct { uint32_t size; uint32_t pad; } in{ size, 0 }; uint8_t out[16] = {}; DWORD ret = 0;
