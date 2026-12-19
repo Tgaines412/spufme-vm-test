@@ -1,4 +1,4 @@
-name: spufme-gui-test
+﻿name: spufme-gui-test
 on:
   push:
     paths:
@@ -119,11 +119,11 @@ jobs:
             Copy-Item "$env:WINDIR\System32\cmd.exe" "$env:TEMP\EasyAntiCheat.exe" -Force
             $fake = Start-Process "$env:TEMP\EasyAntiCheat.exe" -ArgumentList '/c','ping -n 60 127.0.0.1 > nul' -WindowStyle Hidden -PassThru
             Start-Sleep -Seconds 3
-            Say "pill_game_running=$([W]::Get($top, 2013))"
+            Say "pill_game_running=$([W]::Get($top, 2014))"
             Say "apply_enabled_when_game_running=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
             if ($fake -and -not $fake.HasExited) { $fake.Kill() }
             Start-Sleep -Seconds 3
-            Say "pill_game_closed=$([W]::Get($top, 2013))"
+            Say "pill_game_closed=$([W]::Get($top, 2014))"
             Say "apply_enabled_after_game_closed=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
           } catch { Say "gamecheck_err: $($_.Exception.Message)" }
           Remove-Item "$env:TEMP\EasyAntiCheat.exe" -Force -ErrorAction SilentlyContinue
