@@ -38,34 +38,29 @@ static int RunSivProbeCli() {
         DWORD ret = 0; SetLastError(0);
         return DeviceIoControl(kl.dev, 0x13, &pa, 8, b.data(), 0x1000, &ret, nullptr) && ret == 0x1000;
     };
-    for (size_t ri = 0; ri < kl.ranges.size(); ri++) {
-        auto& r = kl.ranges[ri];
-        uint64_t rb = (r.base + 0x1FFFFF) & ~0x1FFFFFULL; // first 2MB-aligned boundary inside the range
-        uint64_t re = r.base + r.size;
-        int ok = 0, fail = 0, total = 0;
-        std::string bits;
-        for (uint64_t pa = rb; pa + 0x2000 < re; pa += 0x200000) {
-            bool o = testPage(pa + 0x2000);
-            if (o) ok++; else fail++;
-            total++;
-            if (total <= 64) bits.push_back(o ? '1' : '0');
+    auto count2M = [&](const wchar_t* tag) {
+        int ok = 0, fail = 0;
+        for (size_t ri = 0; ri < kl.ranges.size(); ri++) {
+            auto& r = kl.ranges[ri];
+            if (r.size < 0x400000) continue;
+            uint64_t rb = (r.base + 0x1FFFFF) & ~0x1FFFFFULL; uint64_t re = r.base + r.size;
+            for (uint64_t pa = rb; pa + 0x2000 < re; pa += 0x200000) { if (testPage(pa + 0x2000)) ok++; else fail++; }
         }
-        std::string show; for (size_t i = 0; i < bits.size(); i++) { if (i && (i % 8) == 0) show.push_back(' '); show.push_back(bits[i]); }
-        wchar_t s[400]; swprintf(s, 400, L"reg2M[%u] base=%llX sizeMB=%llu regions=%d ok=%d fail=%d bits64=%hs", (unsigned)ri, (unsigned long long)r.base, (unsigned long long)(r.size >> 20), total, ok, fail, show.c_str());
+        wchar_t s[200]; swprintf(s, 200, L"count2M %ls ok=%d fail=%d total=%d", tag, ok, fail, ok + fail);
         ProbePost(s);
-    }
-    // inner test: 512 pages of one OK region and one mostly-OK region
-    auto inner = [&](const wchar_t* tag, uint64_t base) {
-        int ok = 0; std::string zeros;
-        for (int i = 0; i < 512; i++) {
-            bool o = testPage(base + (uint64_t)i * 0x1000);
-            if (o) ok++; else { if (zeros.size() < 200) { char t[16]; snprintf(t, 16, "%d,", i); zeros += t; } }
-        }
-        ProbePost(std::wstring(L"inner ") + tag + L" base=0x100000000+ ok=" + std::to_wstring(ok) + L"/512 failpages=" + U2W(zeros));
     };
-    inner(L"A", 0x100000000ULL);
-    inner(L"B", 0x100200000ULL);
-    inner(L"C", 0x100400000ULL);
+    count2M(L"before");
+    size_t big = 0x80000000ULL; // 2 GB
+    uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, big, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) { big = 0x40000000ULL; buf = (uint8_t*)VirtualAlloc(nullptr, big, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
+    if (buf) {
+        for (size_t i = 0; i < big; i += 0x1000) buf[i] = (uint8_t)(i >> 12);
+        ProbePost(L"alloc touched MB=" + std::to_wstring(big >> 20));
+        count2M(L"after");
+        VirtualFree(buf, 0, MEM_RELEASE);
+        ProbePost(L"freed");
+        count2M(L"freed");
+    } else ProbePost(L"alloc failed");
     kl.Unload();
     ProbePost(L"probe end ok");
     return 0;
