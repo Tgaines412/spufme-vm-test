@@ -32,29 +32,40 @@ static int RunSivProbeCli() {
     bool up = kl.Load();
     ProbePost(L"load ok=" + std::to_wstring(up ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode));
     if (!up) { ProbePost(L"probe end: load failed"); return 1; }
-
-    auto pgtest = [&](const wchar_t* tag, uint64_t base, int count, bool bulk) {
-        std::string bits; int ok = 0, fails = 0; DWORD lastErr = 0;
-        std::vector<uint8_t> b(0x1000, 0);
-        for (int i = 0; i < count; i++) {
-            uint64_t pa = base + (uint64_t)i * 0x1000;
-            DWORD ret = 0; SetLastError(0);
-            BOOL r = DeviceIoControl(kl.dev, bulk ? 0x13 : 0x10, &pa, 8, b.data(), 0x1000, &ret, nullptr);
-            if (r && ret == 0x1000) { bits.push_back('1'); ok++; }
-            else { bits.push_back('0'); fails++; lastErr = GetLastError(); }
-        }
-        // print as reversed chunks of 8 for readability
-        std::string show; for (size_t i = 0; i < bits.size(); i++) { if (i && (i % 8) == 0) show.push_back(' '); show.push_back(bits[i]); }
-        ProbePost(std::wstring(L"pg ") + tag + L" base=0x" + [&]() { wchar_t w[32]; swprintf(w, 32, L"%llX", (unsigned long long)base); return std::wstring(w); }() + L" count=" + std::to_wstring(count) + L" ok=" + std::to_wstring(ok) + L" fails=" + std::to_wstring(fails) + L" err=" + std::to_wstring(lastErr) + L" bits=" + U2W(show));
+    kl.EnsureRanges();
+    std::vector<uint8_t> b(0x1000, 0);
+    auto testPage = [&](uint64_t pa) -> bool {
+        DWORD ret = 0; SetLastError(0);
+        return DeviceIoControl(kl.dev, 0x13, &pa, 8, b.data(), 0x1000, &ret, nullptr) && ret == 0x1000;
     };
-    pgtest(L"A", 0x100000, 64, true);
-    pgtest(L"B", 0x100000, 64, false);
-    pgtest(L"C", 0x200000, 64, true);
-    pgtest(L"D", 0x400000, 64, true);
-    pgtest(L"E", 0x20000000, 64, true);
-    pgtest(L"F", 0x100000000ULL, 64, true);
-    pgtest(L"G", 0x100100000ULL, 64, true);
-    pgtest(L"H", 0x300000000ULL, 64, true);
+    for (size_t ri = 0; ri < kl.ranges.size(); ri++) {
+        auto& r = kl.ranges[ri];
+        uint64_t rb = (r.base + 0x1FFFFF) & ~0x1FFFFFULL; // first 2MB-aligned boundary inside the range
+        uint64_t re = r.base + r.size;
+        int ok = 0, fail = 0, total = 0;
+        std::string bits;
+        for (uint64_t pa = rb; pa + 0x2000 < re; pa += 0x200000) {
+            bool o = testPage(pa + 0x2000);
+            if (o) ok++; else fail++;
+            total++;
+            if (total <= 64) bits.push_back(o ? '1' : '0');
+        }
+        std::string show; for (size_t i = 0; i < bits.size(); i++) { if (i && (i % 8) == 0) show.push_back(' '); show.push_back(bits[i]); }
+        wchar_t s[400]; swprintf(s, 400, L"reg2M[%u] base=%llX sizeMB=%llu regions=%d ok=%d fail=%d bits64=%hs", (unsigned)ri, (unsigned long long)r.base, (unsigned long long)(r.size >> 20), total, ok, fail, show.c_str());
+        ProbePost(s);
+    }
+    // inner test: 512 pages of one OK region and one mostly-OK region
+    auto inner = [&](const wchar_t* tag, uint64_t base) {
+        int ok = 0; std::string zeros;
+        for (int i = 0; i < 512; i++) {
+            bool o = testPage(base + (uint64_t)i * 0x1000);
+            if (o) ok++; else { if (zeros.size() < 200) { char t[16]; snprintf(t, 16, "%d,", i); zeros += t; } }
+        }
+        ProbePost(std::wstring(L"inner ") + tag + L" base=0x100000000+ ok=" + std::to_wstring(ok) + L"/512 failpages=" + U2W(zeros));
+    };
+    inner(L"A", 0x100000000ULL);
+    inner(L"B", 0x100200000ULL);
+    inner(L"C", 0x100400000ULL);
     kl.Unload();
     ProbePost(L"probe end ok");
     return 0;
