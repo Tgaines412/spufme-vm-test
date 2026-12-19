@@ -479,10 +479,13 @@ struct KernelLayer {
         size_t aw = plen < 8 ? plen : 8;
         size_t anc = 0; int best = -1;
         for (size_t a = 0; a + aw <= plen; a++) {
-            int sc = 0;
-            for (size_t k = 0; k < aw; k++) { uint8_t b = pat[a + k]; if (b == 0 || b == 0xFF) continue; sc += (b >= 0x20 && b < 0x7F) ? 2 : 3; if (k == 0) sc += 2; }
+            uint8_t f = pat[a];
+            if (f == 0x00 || f == 0xFF) continue;          // anchor first byte must be selective for memchr
+            int sc = 4;
+            for (size_t k = 0; k < aw; k++) { uint8_t b = pat[a + k]; if (b == 0 || b == 0xFF) continue; sc += (b >= 0x20 && b < 0x7F) ? 2 : 3; }
             if (sc > best) { best = sc; anc = a; }
         }
+        if (best < 0) { anc = 0; for (size_t a = 1; a + aw <= plen; a++) if (pat[a] != 0 && pat[a] != 0xFF) { anc = a; break; } }
         uint8_t first = pat[anc];
         const uint64_t CH = 0x400000;
         std::vector<uint8_t> buf;
