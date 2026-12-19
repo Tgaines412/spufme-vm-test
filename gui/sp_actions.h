@@ -173,7 +173,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     } else {
         ui->OnLog(L"kernel layer loaded");
         kaslrAttempted = true;
-        kaslrOk = kl.ResolveBase(); kbase = kl.ntBase;
+        kaslrOk = kl.ResolveBase(kc.prof); kbase = kl.ntBase;
         if (kaslrOk) {
             ui->OnLog(L"kernel read/write ready");
             setL(L_KASLR, ST_PASS, HexW(kbase));
@@ -185,7 +185,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         // physical SMBIOS table
         if (kaslrOk) {
             uint64_t phys = 0; uint32_t tlen = 0, tver = 0;
-            if (KRead64(kl.dev, kbase + 0xFD70E8, phys) && KRead32(kl.dev, kbase + 0xFD7038, tlen) && KRead32(kl.dev, kbase + 0xFD7064, tver) &&
+            if (KRead64(kl.dev, kbase + kc.prof->rvaWmipPhys, phys) && KRead32(kl.dev, kbase + kc.prof->rvaWmipLen, tlen) && KRead32(kl.dev, kbase + kc.prof->rvaWmipVer, tver) &&
                 phys && tlen > 0x30 && tlen <= 0x10000) {
                 uint32_t mapLen = (uint32_t)(((phys & 0xFFF) + tlen + 0xFFF) & ~0xFFFULL); if (mapLen < 0x1000) mapLen = 0x1000;
                 DWORD me = 0; uint64_t va = MapPhys(kl.dev, phys, mapLen, me);
@@ -211,22 +211,31 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         } else { setL(L_PHYSMAP, ST_FAIL, L"unresolved"); ui->OnDetail(L"Physical Map   : unavailable (kernel base unresolved)"); }
         // mssmbios.sys in-memory SMBIOS buffers
         if (kaslrOk) {
-            auto mods = WalkModules(kl.dev, kbase);
+            auto mods = WalkModules(kl.dev, kbase, kc.prof->rvaPsLoadedModuleList);
             uint64_t mss = 0;
             for (auto& m : mods) { std::string nm = W2U(m.name); for (auto& c : nm) c = (char)tolower((unsigned char)c); if (nm == "mssmbios.sys") { mss = m.base; break; } }
             if (mss) {
-                for (uint32_t off : { 0x8480u, 0x84C0u }) {
+                for (uint32_t off : { kc.prof->mssObj0, kc.prof->mssObj1 }) {
                     uint8_t ob[0x40]; if (!KRead(kl.dev, mss + off, ob, sizeof(ob))) continue;
                     uint32_t osz = *(uint32_t*)(ob + 0x2c); uint64_t buf = *(uint64_t*)(ob + 0x38);
                     uint32_t rd = osz > 0x4000 ? 0x4000 : osz; if (!IsKernelVa(buf) || rd < 0x30) continue;
                     std::vector<uint8_t> vb(rd); if (!KRead(kl.dev, buf, vb.data(), rd)) continue;
-                    uint32_t hdrLen = 0; memcpy(&hdrLen, vb.data() + 4, 4);
-                    if (hdrLen < 0x30 || hdrLen + 8 > rd) continue;
-                    std::vector<uint8_t> tb(vb.begin() + 8, vb.begin() + 8 + hdrLen);
+                    // buffer may hold a bare SMBIOS table or RawSMBIOSData (8-byte header, length at +4)
+                    size_t tOff = (size_t)-1; uint32_t tLen = 0;
+                    if (WalkSmbios(vb).type1 >= 0) { tOff = 0; tLen = rd; }
+                    else {
+                        uint32_t hdrLen = 0; memcpy(&hdrLen, vb.data() + 4, 4);
+                        if (hdrLen >= 0x30 && hdrLen + 8 <= rd) {
+                            std::vector<uint8_t> t2(vb.begin() + 8, vb.begin() + 8 + hdrLen);
+                            if (WalkSmbios(t2).type1 >= 0) { tOff = 8; tLen = hdrLen; }
+                        }
+                    }
+                    if (tOff == (size_t)-1) continue;
+                    std::vector<uint8_t> tb(vb.begin() + tOff, vb.begin() + tOff + tLen);
                     SmbApplyRes ar2 = ApplySmbTargets(tb, tg.smb);
-                    if (KWrite(kl.dev, buf + 8, tb.data(), hdrLen)) {
-                        std::vector<uint8_t> rb(hdrLen); KRead(kl.dev, buf + 8, rb.data(), hdrLen);
-                        bool ok = memcmp(rb.data(), tb.data(), hdrLen) == 0;
+                    if (KWrite(kl.dev, buf + (uint32_t)tOff, tb.data(), tLen)) {
+                        std::vector<uint8_t> rb(tLen); KRead(kl.dev, buf + (uint32_t)tOff, rb.data(), tLen);
+                        bool ok = memcmp(rb.data(), tb.data(), tLen) == 0;
                         if (ok && ar2.uuid) mssUuidOk = true;
                         if (ok && ar2.t1 && ar2.t1sku && ar2.t2 && ar2.t4) mssSerOk = true;
                     }
@@ -244,7 +253,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 if (serial.empty()) { CloseHandle(h); continue; }
                 disksSeen++;
                 std::string spoof = RandomizeLike(serial);
-                bool ok = PatchDiskViaStack(kl.dev, h, serial, spoof);
+                bool ok = PatchDiskViaStack(kl.dev, h, serial, spoof, kc.prof);
                 CloseHandle(h);
                 if (ok) {
                     std::string after = TrimSp(DiskSerialAt(di));
@@ -456,11 +465,11 @@ static int DoVerify(UiSink* ui) {
         else ui->OnLog(L"kernel layer unavailable (unsupported Windows build " + kc.ntVer + L")");
     } else {
         ui->OnLog(L"kernel layer loaded");
-        kaslrOk = kl.ResolveBase(); kbase = kl.ntBase;
+        kaslrOk = kl.ResolveBase(kc.prof); kbase = kl.ntBase;
         if (kaslrOk) {
             ui->OnLog(L"kernel read/write ready");
             uint64_t ph = 0; uint32_t len = 0, ver = 0;
-            if (KRead64(kl.dev, kbase + 0xFD70E8, ph) && KRead32(kl.dev, kbase + 0xFD7038, len) && KRead32(kl.dev, kbase + 0xFD7064, ver) && ph && len > 0x30 && len <= 0x10000) {
+            if (KRead64(kl.dev, kbase + kc.prof->rvaWmipPhys, ph) && KRead32(kl.dev, kbase + kc.prof->rvaWmipLen, len) && KRead32(kl.dev, kbase + kc.prof->rvaWmipVer, ver) && ph && len > 0x30 && len <= 0x10000) {
                 uint32_t mapLen = (uint32_t)(((ph & 0xFFF) + len + 0xFFF) & ~0xFFFULL); if (mapLen < 0x1000) mapLen = 0x1000;
                 DWORD me = 0; uint64_t va = MapPhys(kl.dev, ph, mapLen, me);
                 if (va) {

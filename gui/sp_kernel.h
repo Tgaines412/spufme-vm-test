@@ -5,10 +5,28 @@
 #include <winver.h>
 
 // ---------------- kernel build gate ----------------
-// Kernel offsets are only valid for the exact kernel/storage driver builds listed here.
-// The check runs in user mode BEFORE the helper is loaded, so an unknown Windows build can
-// never reach a pointer chase with stale offsets.
-struct KernelCompat { bool ok = false; bool diskOk = false; std::wstring ntVer, storportVer, mssVer, classpnpVer; };
+// Kernel offsets are only valid for the exact kernel/storage driver builds listed in kKernelProfiles.
+// The check runs in user mode BEFORE the helper is loaded, so an unknown Windows build can never
+// reach a pointer chase with stale offsets.
+struct KernelProfile {
+    const wchar_t* ntVer; const wchar_t* mssVer; const wchar_t* spVer; const wchar_t* cpVer;
+    uint64_t rvaKiSystemCall64, rvaKiSystemCall64Shadow;
+    uint64_t rvaWmipPhys, rvaWmipLen, rvaWmipVer;
+    uint64_t rvaPsLoadedModuleList;
+    uint32_t mssObj0, mssObj1;
+    uint32_t fdoLowerPdo, unitSerialLen, unitSerialBuf, unitTag;
+};
+static const KernelProfile kKernelProfiles[] = {
+    // Windows 11 24H2 / Server 2025, ntoskrnl 10.0.26100.34029 (tested profile)
+    { L"10.0.26100.34029", L"10.0.26100.1", L"10.0.26100.34029", L"10.0.26100.33822",
+      0x6B8C40ULL, 0xBB3200ULL, 0xFD70E8ULL, 0xFD7038ULL, 0xFD7064ULL, 0xEF5230ULL,
+      0x8480u, 0x84C0u, 0x200u, 0x78u, 0x80u, 0x554E4954u },
+    // Windows 10 22H2 (19045.6456), ntoskrnl 10.0.19041.6456
+    { L"10.0.19041.6456", L"10.0.19041.1", L"10.0.19041.6456", L"10.0.19041.5438",
+      0x411000ULL, 0xA161C0ULL, 0xD2D100ULL, 0xD2D044ULL, 0xD2D068ULL, 0xC2A420ULL,
+      0x7400u, 0x7440u, 0x200u, 0x70u, 0x78u, 0x554E4954u },
+};
+struct KernelCompat { bool ok = false; bool diskOk = false; const KernelProfile* prof = nullptr; std::wstring ntVer, storportVer, mssVer, classpnpVer; };
 static std::wstring FileVersionOf(const std::wstring& path) {
     DWORD dummy = 0; DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
     if (!sz) return L"";
@@ -28,10 +46,12 @@ static KernelCompat CheckKernelCompat() {
     k.storportVer = FileVersionOf(base + L"\\System32\\drivers\\storport.sys");
     k.mssVer = FileVersionOf(base + L"\\System32\\drivers\\mssmbios.sys");
     k.classpnpVer = FileVersionOf(base + L"\\System32\\drivers\\classpnp.sys");
-    // Tested profile: Windows 11 24H2 / Server 2025 kernel 10.0.26100.34029
-    if (k.ntVer == L"10.0.26100.34029" && k.mssVer == L"10.0.26100.1") {
-        k.ok = true;
-        k.diskOk = (k.storportVer == L"10.0.26100.34029" && k.classpnpVer == L"10.0.26100.33822");
+    for (const auto& p : kKernelProfiles) {
+        if (k.ntVer == p.ntVer && k.mssVer == p.mssVer) {
+            k.ok = true; k.prof = &p;
+            k.diskOk = (k.storportVer == p.spVer && k.classpnpVer == p.cpVer);
+            break;
+        }
     }
     return k;
 }
@@ -75,8 +95,8 @@ static bool UnmapPhys(HANDLE dev, uint64_t va) {
     return DeviceIoControl(dev, 0xC3502008, &va, 8, out, 8, &ret, nullptr) != 0;
 }
 struct ModInfo { std::wstring name; uint64_t base = 0; uint32_t size = 0; };
-static std::vector<ModInfo> WalkModules(HANDLE dev, uint64_t kbase) {
-    std::vector<ModInfo> mods; uint64_t head = kbase + 0xEF5230, flink = 0;
+static std::vector<ModInfo> WalkModules(HANDLE dev, uint64_t kbase, uint64_t rvaList) {
+    std::vector<ModInfo> mods; uint64_t head = kbase + rvaList, flink = 0;
     if (!KRead64(dev, head, flink)) return mods;
     uint64_t cur = flink;
     for (int i = 0; i < 1024 && cur && cur != head && IsKernelVa(cur); i++) {
@@ -212,12 +232,19 @@ struct KernelLayer {
         svcName.clear(); tmpPath.clear(); ntBase = 0;
     }
 
-    // Resolve kernel base via LSTAR -> KiSystemCall64; verifies MZ.
-    bool ResolveBase() {
-        if (dev == INVALID_HANDLE_VALUE) return false;
+    // Resolve kernel base via LSTAR -> KiSystemCall64 (or its KVA-shadow twin); the candidate base
+    // must be 2 MB aligned and unique, otherwise no kernel memory is touched at all.
+    bool ResolveBase(const KernelProfile* kp) {
+        if (dev == INVALID_HANDLE_VALUE || !kp) return false;
         uint64_t lstar = ReadMsr(dev, 0xC0000082);
         if (lstar < 0xFFFF800000000000ULL) return false;
-        uint64_t kbase = lstar - 0x6B8C40ULL;
+        uint64_t cands[2]; int nc = 0;
+        uint64_t c1 = lstar - kp->rvaKiSystemCall64;
+        if ((c1 & 0x1FFFFFULL) == 0) cands[nc++] = c1;
+        uint64_t c2 = lstar - kp->rvaKiSystemCall64Shadow;
+        if ((c2 & 0x1FFFFFULL) == 0 && (nc == 0 || c2 != cands[0])) cands[nc++] = c2;
+        if (nc != 1) return false;
+        uint64_t kbase = cands[0];
         uint8_t hdr[64] = {};
         if (!KRead(dev, kbase, hdr, sizeof(hdr)) || *(uint16_t*)hdr != 0x5A4D) return false;
         ntBase = kbase; return true;
@@ -277,13 +304,15 @@ static std::string DiskSerialAt(int drive) {
     std::string s = DiskSerialProp(h); CloseHandle(h); return s;
 }
 // _RAID_UNIT_EXTENSION.Identity (_STOR_IDENTITY at +0x70): SerialNumber _STRING at +0x78 (Length u16, MaxLength u16), Buffer ptr at +0x80.
-static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std::string& orig, const std::string& spoof) {
+static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std::string& orig, const std::string& spoof, const KernelProfile* kp) {
+    if (!kp) return false;
     uint8_t d[0x60];
     if (!KRead(dev, devObj, d, sizeof(d))) return false;
     uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) return false;
+    uint32_t tag = 0; if (!KRead32(dev, ext, tag) || tag != kp->unitTag) return false;   // only touch a known LUN extension object
     uint16_t slen = 0; uint64_t sbuf = 0;
-    if (!KRead(dev, ext + 0x78, &slen, 2)) return false;
-    if (!KRead64(dev, ext + 0x80, sbuf)) return false;
+    if (!KRead(dev, ext + kp->unitSerialLen, &slen, 2)) return false;
+    if (!KRead64(dev, ext + kp->unitSerialBuf, sbuf)) return false;
     if (slen == 0 || slen >= 0x200 || !IsPoolVa(sbuf)) return false;
     std::vector<uint8_t> sb(slen, 0);
     if (!KRead(dev, sbuf, sb.data(), slen)) return false;
@@ -297,18 +326,19 @@ static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std:
     KWrite(dev, sbuf, cur.data(), slen);
     return false;
 }
-static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const std::string& spoof) {
+static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const std::string& spoof, const KernelProfile* kp) {
+    if (!kp) return false;
     uint64_t fobj = FindFileObject(h); if (!IsKernelVa(fobj)) return false;
     uint8_t fo[0x40]; if (!KRead(dev, fobj, fo, sizeof(fo))) return false;
     uint64_t dobj = *(uint64_t*)(fo + 0x08); if (!IsKernelVa(dobj)) return false;
     uint8_t d[0x60]; if (!KRead(dev, dobj, d, sizeof(d))) return false;
     uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) return false;
-    uint64_t lowerPdo = 0; if (!KRead64(dev, ext + 0x200, lowerPdo) || !IsKernelVa(lowerPdo)) return false;
-    if (PatchUnitExtSerial(dev, h, lowerPdo, orig, spoof)) return true;
+    uint64_t lowerPdo = 0; if (!KRead64(dev, ext + kp->fdoLowerPdo, lowerPdo) || !IsKernelVa(lowerPdo)) return false;
+    if (PatchUnitExtSerial(dev, h, lowerPdo, orig, spoof, kp)) return true;
     uint8_t p[0x60];
     if (KRead(dev, lowerPdo, p, sizeof(p))) {
         uint64_t att = *(uint64_t*)(p + 0x18);
-        if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, spoof)) return true;
+        if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, spoof, kp)) return true;
         // last resort: cached serial bytes inside the lower PDO extension
         uint64_t pe = *(uint64_t*)(p + 0x40);
         std::vector<uint8_t> eb(0x2000, 0);
