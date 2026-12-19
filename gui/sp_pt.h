@@ -35,6 +35,23 @@ static bool PtScsiInquiry(int drive, bool evpd, uint8_t page, uint8_t* out, int 
     memcpy(out, b.data, n); got = n; return true;
 }
 
+// Diagnostic: kernel profile check (also warms the PDB resolver cache for later invocations).
+static int RunKCheckCli() {
+    KernelCompat kc = CheckKernelCompat();
+    std::wstring o = L"KCHECK ok=" + std::to_wstring(kc.ok ? 1 : 0) + L" diskOk=" + std::to_wstring(kc.diskOk ? 1 : 0) +
+        L" nt=" + kc.ntVer + L" mss=" + kc.mssVer + L" storport=" + kc.storportVer + L" classpnp=" + kc.classpnpVer;
+    if (kc.prof) {
+        wchar_t b[400]; swprintf(b, 400, L" rvas={ata=0x%llX ataM=0x%llX scsi=0x%llX scsiM=0x%llX scsiCl=0x%llX nvmeU=0x%llX nvmeA=0x%llX}",
+            (unsigned long long)kc.prof->rvaSpAtaPt, (unsigned long long)kc.prof->rvaSpAtaMarshal, (unsigned long long)kc.prof->rvaSpScsiPt,
+            (unsigned long long)kc.prof->rvaSpScsiMarshal, (unsigned long long)kc.prof->rvaSpScsiMarshalCl,
+            (unsigned long long)kc.prof->rvaSpNvmeUnitComp, (unsigned long long)kc.prof->rvaSpNvmeAdpComp);
+        o += b;
+    }
+    std::string s = W2U(o + L"\r\n"); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
+    if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+    return kc.ok ? 0 : 1;
+}
+
 // Diagnostic: installs the SCSI/ATA/NVMe hooks with the shared blob, verifies INQUIRY VPD 0x80 is rewritten, then unhooks.
 static int RunHookTestCli() {
     std::wstring o;
