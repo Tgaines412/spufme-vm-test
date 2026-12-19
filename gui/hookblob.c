@@ -1,7 +1,5 @@
 // hookblob.c — freestanding kernel-cave hook logic. Compiled to raw position-independent .text
 // (no imports, no libc, no SSE/MMX — integer registers only so no nonvolatile vector state is touched).
-// Entry: u64 HookBlob(Ctx* c /*rcx*/, u64 a1 /*rdx*/, u64 a2 /*r8*/, u64 a3 /*r9*/, u64 a4 /*[rsp+0x28]*/, u64 retval /*[rsp+0x30]*/)
-// a1..a4 are the original function arguments (rcx, rdx, r8, r9); retval is the original return value.
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long long u64;
 #define HOOKCTX_MAGIC 0x4B484350u
 struct PtSlotBlob { char serial[24]; char fw[10]; char model[44]; char pad[2]; };
@@ -19,7 +17,7 @@ static u16 rd_u16(u8* p) { return (u16)(p[0] | ((u16)p[1] << 8)); }
 static void put_ascii(char* dst, u32 n, const char* src, u32 slen) {
     for (u32 i = 0; i < n; i++) dst[i] = (i < slen && src[i]) ? src[i] : ' ';
 }
-// ATA IDENTIFY strings are byte-swapped inside each 16-bit word (word = c[i]<<8 | c[i+1], stored little-endian).
+// ATA IDENTIFY strings are byte-swapped inside each 16-bit word.
 static void put_ata(char* dst, u32 n, const char* src, u32 slen) {
     for (u32 i = 0; i + 1 < n; i += 2) {
         char a = (i < slen && src[i]) ? src[i] : ' ';
@@ -27,15 +25,25 @@ static void put_ata(char* dst, u32 n, const char* src, u32 slen) {
         dst[i] = b; dst[i + 1] = a;
     }
 }
-static void patch_inquiry(u8* data, u32 len, struct PtSlotBlob* sl) {
-    if (!data || len < 5) return;
-    if ((data[0] & 0x1F) != 0x12) return;          // INQUIRY
-    if (!(data[1] & 1)) return;                    // EVPD pages only
-    if (data[2] != 0x80) return;                   // Unit Serial Number page
-    u32 plen = data[3]; if (plen > len - 4) plen = len - 4; if (plen == 0) return;
-    u8 last = data[4 + plen - 1];
-    for (u32 i = 0; i < plen; i++) data[4 + i] = (i < 24 && sl->serial[i]) ? (u8)sl->serial[i] : (u8)' ';
-    if (last == 0 && plen > 1) data[4 + plen - 1] = 0;
+// Rewrites INQUIRY response data. evpd/page come from the request CDB. Returns 1 if modified.
+static int patch_inquiry(u8* data, u32 len, struct PtSlotBlob* sl, u32 evpd, u32 page) {
+    if (!data) return 0;
+    if (evpd) {
+        if (page != 0x80) return 0;                       // Unit Serial Number VPD page
+        if (len < 5 || data[1] != 0x80) return 0;
+        u32 plen = data[3]; if (plen > len - 4) plen = len - 4; if (!plen) return 0;
+        u8 last = data[4 + plen - 1];
+        for (u32 i = 0; i < plen; i++) data[4 + i] = (i < 24 && sl->serial[i]) ? (u8)sl->serial[i] : (u8)' ';
+        if (last == 0 && plen > 1) data[4 + plen - 1] = 0;
+        return 1;
+    }
+    // standard INQUIRY (36+ bytes): byte0 peripheral type; Vendor@8 (8), Product@16 (16), Revision@32 (4)
+    if (len < 36) return 0;
+    if ((data[0] & 0x1F) != 0) return 0;
+    for (u32 i = 0; i < 8; i++) data[8 + i] = (u8)"SPUFME  "[i];
+    for (u32 i = 0; i < 16; i++) data[16 + i] = (sl->model[i]) ? (u8)sl->model[i] : (u8)' ';
+    for (u32 i = 0; i < 4; i++) data[32 + i] = (sl->fw[i]) ? (u8)sl->fw[i] : (u8)' ';
+    return 1;
 }
 
 __attribute__((ms_abi)) u64 HookBlob(struct HookCtxBlob* c, u64 a1, u64 a2, u64 a3, u64 a4, u64 ret) {
@@ -46,17 +54,17 @@ __attribute__((ms_abi)) u64 HookBlob(struct HookCtxBlob* c, u64 a1, u64 a2, u64 
         // post-hook on PortPassThroughMarshalResultsFromSrb (classic SCSI_PASS_THROUGH / _DIRECT): a2 = SRB
         u8* srb = (u8*)a2; if (!srb) return ret;
         u8* data = rd_ptr(srb + 0x18); u32 len = rd_u32(srb + 0x10); u8* cdb = srb + 0x48;
-        c->lastLen = len; c->lastCmd = cdb[0];
-        if (cdb[0] == 0x12 && (cdb[1] & 1) && cdb[2] == 0x80) { patch_inquiry(data, len, sl); c->patched++; }
-        else if (cdb[0] == 0xA1 && (cdb[2] == 0xEC || cdb[2] == 0xA1) && len >= 512 && data) {
+        u8 op = cdb[0]; c->lastLen = len; c->lastCmd = op;
+        if (op == 0x12) { if (patch_inquiry(data, len, sl, cdb[1] & 1, cdb[2])) c->patched++; }
+        else if (op == 0xA1 && (cdb[2] == 0xEC || cdb[2] == 0xA1) && len >= 512 && data) {
             put_ata((char*)data + 20, 20, sl->serial, 20); put_ata((char*)data + 46, 8, sl->fw, 8); put_ata((char*)data + 54, 40, sl->model, 40); c->patched++;
         }
     } else if (c->kind == HK_SCSI_EX) {
         // post-hook on PortPassThroughExMarshalResultsFromSrbEx (SCSI_PASS_THROUGH_EX): a1 = IRP
         u8* irp = (u8*)a1; if (!irp) return ret; u8* sb = rd_ptr(irp + 0x18); if (!sb) return ret;
         u8* cdb = sb + 0x38; u32 len = rd_u32(sb + 0x24); u64 off = rd_u32(sb + 0x30); u8* data = sb + off;
-        c->lastLen = len; c->lastCmd = cdb[0];
-        if (cdb[0] == 0x12 && (cdb[1] & 1) && cdb[2] == 0x80) { patch_inquiry(data, len, sl); c->patched++; }
+        u8 op = cdb[0]; c->lastLen = len; c->lastCmd = op;
+        if (op == 0x12) { if (patch_inquiry(data, len, sl, cdb[1] & 1, cdb[2])) c->patched++; }
     } else if (c->kind == HK_ATA) {
         // post-hook on RaUnitAtaPassThroughIoctl: a2 = IRP, a3 = isDirect
         u8* irp = (u8*)a2; if (!irp) return ret; u8* sb = rd_ptr(irp + 0x18); if (!sb) return ret;

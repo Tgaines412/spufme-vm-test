@@ -118,7 +118,7 @@ static bool FindTailCave(HANDLE dev, uint64_t base, uint32_t moduleSize, uint64_
     for (int i = 0; i < pe.nsec; i++) {
         auto& s = pe.secs[i];
         // executable, initialized, and NOT discardable: INIT sections are freed after boot, never place code there
-        if (!(s.chars & 0x20000000u) || (s.chars & 0x02000000u) || !(s.chars & 0x00000040u) || !s.vsize) continue;
+        if (!(s.chars & 0x20000000u) || (s.chars & 0x02000000u) || !(s.chars & 0x00000060u) || !s.vsize) continue;
         uint32_t end = (s.va + s.vsize + 0xFFF) & ~0xFFFu;
         if (end <= s.va + s.vsize) continue;
         uint32_t tailStart = s.va + s.vsize, span = end - tailStart;

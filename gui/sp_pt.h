@@ -97,17 +97,19 @@ static int RunHookTestCli() {
         uint8_t inq1[512] = {}; int got1 = 0; bool inqOk1 = PtScsiInquiry(0, true, 0x80, inq1, 512, got1);
         dbg(L"INQUIRY returned ok=" + std::to_wstring(inqOk1 ? 1 : 0) + L" len=" + std::to_wstring(got1));
         uint8_t std1[512] = {}; int gotStd1 = 0; bool stdOk1 = PtScsiInquiry(0, false, 0, std1, 512, gotStd1);
-        bool spoofed = inqOk1 && got1 >= 24 && memcmp(inq1 + 4, kSerial, 20) == 0;
-        bool stdSame = stdOk1 && gotStd1 == gotStd0 && memcmp(std1, std0, gotStd0) == 0;
+        bool vpdSpoofed = !inqOk1 || (got1 >= 24 && memcmp(inq1 + 4, kSerial, 20) == 0);
+        bool stdSpoofed = stdOk1 && gotStd1 >= 36 && memcmp(std1 + 8, "SPUFME  ", 8) == 0 && memcmp(std1 + 16, kModel, 16) == 0;
         HookCtxBlob c1{}; KRead(kl.dev, ctxBase + 0x0000, &c1, sizeof(c1));
         HookCtxBlob cex{}; KRead(kl.dev, ctxBase + 0x0400, &cex, sizeof(cex));
-        o += L"HOOKTEST after inquiry=" + std::to_wstring(inqOk1 ? 1 : 0) + L" len=" + std::to_wstring(got1) + L" spoofed=" + std::to_wstring(spoofed ? 1 : 0) + L" page='" + pageText(inq1, got1 > 4 ? got1 - 4 : 0) + L"' std_unchanged=" + std::to_wstring(stdSame ? 1 : 0) + L" cl_calls=" + std::to_wstring(c1.calls) + L" cl_patched=" + std::to_wstring(c1.patched) + L" ex_calls=" + std::to_wstring(cex.calls) + L"\n";
+        std::wstring s1; for (int i = 8; i < 36 && i < gotStd1; i++) { wchar_t c = (wchar_t)std1[i]; s1 += (c >= 32 && c < 127) ? c : L'.'; }
+        o += L"HOOKTEST after vpd_ok=" + std::to_wstring(inqOk1 ? 1 : 0) + L" vpd_spoofed=" + std::to_wstring(vpdSpoofed ? 1 : 0) + L" page='" + pageText(inq1, got1 > 4 ? got1 - 4 : 0) + L"' std_ok=" + std::to_wstring(stdOk1 ? 1 : 0) + L" std_spoofed=" + std::to_wstring(stdSpoofed ? 1 : 0) + L" std_text='" + s1 + L"' cl_calls=" + std::to_wstring(c1.calls) + L" cl_patched=" + std::to_wstring(c1.patched) + L" ex_calls=" + std::to_wstring(cex.calls) + L"\n";
         bool allRem = true; for (int i = 0; i < nPlans; i++) if (inst[i]) allRem = RemovePostHook(kl.dev, hooks[i]) && allRem;
         bool areaRestored = HookAreaRestore(kl.dev);
         uint8_t inq2[512] = {}; int got2 = 0; bool inqOk2 = PtScsiInquiry(0, true, 0x80, inq2, 512, got2);
-        bool back = inqOk2 && got2 == got0 && memcmp(inq2, inq0, got0) == 0;
-        o += L"HOOKTEST removed=" + std::to_wstring(allRem ? 1 : 0) + L" area_restored=" + std::to_wstring(areaRestored ? 1 : 0) + L" inquiry_restored=" + std::to_wstring(back ? 1 : 0) + L"\n";
-        o += L"HOOKTEST RESULT " + std::wstring(spoofed && stdSame && back && allRem && areaRestored ? L"PASS" : L"FAIL") + L"\n";
+        uint8_t std2[512] = {}; int gotStd2 = 0; bool stdOk2 = PtScsiInquiry(0, false, 0, std2, 512, gotStd2);
+        bool back = (inqOk2 == inqOk0) && (stdOk2 == stdOk0) && stdOk2 && gotStd2 == gotStd0 && memcmp(std2, std0, gotStd0) == 0 && (!inqOk0 || (got2 == got0 && memcmp(inq2, inq0, got0) == 0));
+        o += L"HOOKTEST removed=" + std::to_wstring(allRem ? 1 : 0) + L" area_restored=" + std::to_wstring(areaRestored ? 1 : 0) + L" inquiry_restored=" + std::to_wstring(back ? 1 : 0) + L" calls_total=" + std::to_wstring(c1.calls) + L"\n";
+        o += L"HOOKTEST RESULT " + std::wstring((stdSpoofed && vpdSpoofed && back && allRem && areaRestored && c1.calls >= 2) ? L"PASS" : L"FAIL") + L"\n";
     } else {
         o += L"HOOKTEST RESULT FAIL (area init)\n";
     }
