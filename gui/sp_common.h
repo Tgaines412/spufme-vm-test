@@ -1,0 +1,539 @@
+// sp_common.h — strings, registry, NIC enumeration, RNG, DPAPI profile (v2), SMBIOS table helpers.
+#pragma once
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#define WINVER 0x0A00
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winioctl.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <iphlpapi.h>
+#include <iptypes.h>
+#include <ipifcons.h>
+#include <tlhelp32.h>
+#include <cstdio>
+#include <cstdarg>
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
+#include <ctime>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+// ---------------- strings ----------------
+static std::string W2U(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return std::string();
+    std::string s; s.resize(need);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], need, nullptr, nullptr);
+    return s;
+}
+static std::wstring U2W(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int need = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return std::wstring();
+    std::wstring w; w.resize(need);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], need);
+    return w;
+}
+static std::string TrimSp(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == 0 || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == 0 || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    return s.substr(a, b - a);
+}
+static std::string UpperA(std::string s) { for (auto& c : s) c = (char)toupper((unsigned char)c); return s; }
+static bool EqUpperTrim(const std::string& a, const std::string& b) { return UpperA(TrimSp(a)) == UpperA(TrimSp(b)); }
+static std::wstring HexW(uint64_t v) { wchar_t b[32]; swprintf(b, 32, L"0x%016llX", (unsigned long long)v); return b; }
+static std::wstring Ellipsis(const std::wstring& s, size_t maxLen) {
+    if (s.size() <= maxLen) return s;
+    if (maxLen < 2) return s.substr(0, maxLen);
+    return s.substr(0, maxLen - 1) + L"\u2026";
+}
+static std::wstring JoinW(const std::vector<std::wstring>& v, const std::wstring& sep) {
+    std::wstring o; for (size_t i = 0; i < v.size(); i++) { if (i) o += sep; o += v[i]; } return o;
+}
+
+// ---------------- RNG ----------------
+static bool RandFill(void* p, size_t n) {
+    if (BCryptGenRandom(nullptr, (PUCHAR)p, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) return true;
+    uint8_t* b = (uint8_t*)p; for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(rand() ^ (rand() << 8));
+    return false;
+}
+static std::wstring RandHexW(int n, bool upper = true) {
+    static const wchar_t* H = L"0123456789ABCDEF"; static const wchar_t* h = L"0123456789abcdef";
+    const wchar_t* tbl = upper ? H : h;
+    std::vector<uint8_t> r((size_t)n); RandFill(r.data(), r.size());
+    std::wstring s; s.resize(n);
+    for (int i = 0; i < n; i++) s[i] = tbl[r[i] & 15];
+    return s;
+}
+static std::wstring RandNameSuffix(int nhex) {
+    std::vector<uint8_t> r((size_t)nhex); RandFill(r.data(), r.size());
+    std::wstring s; s.resize(nhex);
+    for (int i = 0; i < nhex; i++) s[i] = L"0123456789ABCDEF"[r[i] & 15];
+    return s;
+}
+static std::wstring RandomGUID(bool braces, bool lower) {
+    uint8_t b[16]; RandFill(b, 16);
+    b[6] = (uint8_t)((b[6] & 0x0F) | 0x40);
+    b[8] = (uint8_t)((b[8] & 0x3F) | 0x80);
+    wchar_t buf[64];
+    swprintf(buf, 64, L"%s%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X%s",
+        braces ? L"{" : L"", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], braces ? L"}" : L"");
+    std::wstring s = buf;
+    if (lower) for (auto& c : s) c = towlower(c);
+    return s;
+}
+// Randomize a string preserving character classes / separators / length.
+static std::string RandomizeLike(const std::string& in) {
+    static const char* D = "0123456789";
+    static const char* HX = "ABCDEF";
+    static const char* hx = "abcdef";
+    static const char* ULC = "GHIJKLMNOPQRSTUVWXYZ";
+    static const char* llc = "ghijklmnopqrstuvwxyz";
+    auto pick = [](const char* set, int n, uint8_t r) { return set[r % n]; };
+    std::vector<uint8_t> rb(in.size() + 1); RandFill(rb.data(), rb.size());
+    std::string out = in;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        if (attempt) RandFill(rb.data(), rb.size());
+        for (size_t i = 0; i < in.size(); i++) {
+            char c = in[i]; uint8_t r = rb[i];
+            if (c >= '0' && c <= '9') out[i] = pick(D, 10, r);
+            else if (c >= 'A' && c <= 'F') out[i] = pick(HX, 6, r);
+            else if (c >= 'a' && c <= 'f') out[i] = pick(hx, 6, r);
+            else if (c >= 'G' && c <= 'Z') out[i] = pick(ULC, 20, r);
+            else if (c >= 'g' && c <= 'z') out[i] = pick(llc, 20, r);
+            else out[i] = c;
+        }
+        if (out != in) break;
+    }
+    return out;
+}
+static std::wstring RandMac() {
+    uint8_t b[6]; RandFill(b, 6);
+    b[0] = (uint8_t)((b[0] & 0xFC) | 0x02); // locally administered, unicast
+    wchar_t buf[16]; swprintf(buf, 16, L"%02X%02X%02X%02X%02X%02X", b[0], b[1], b[2], b[3], b[4], b[5]);
+    return buf;
+}
+static bool HasLowerW(const std::wstring& s) { for (auto c : s) if (c >= L'a' && c <= L'z') return true; return false; }
+
+// ---------------- registry ----------------
+static bool RegGetStr(const wchar_t* path, const wchar_t* name, std::wstring& out) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    wchar_t buf[1024]; DWORD sz = sizeof(buf), type = 0;
+    LONG r = RegQueryValueExW(hk, name, nullptr, &type, (LPBYTE)buf, &sz);
+    RegCloseKey(hk);
+    if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
+    buf[(sz / 2 < 1023) ? (sz / 2) : 1023] = 0; out = buf; return true;
+}
+static bool RegSetStr(const wchar_t* path, const wchar_t* name, const std::wstring& v) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS) return false;
+    LONG r = RegSetValueExW(hk, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk); return r == ERROR_SUCCESS;
+}
+static bool RegGetDword(const wchar_t* path, const wchar_t* name, DWORD& v) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    DWORD sz = sizeof(v), type = 0; LONG r = RegQueryValueExW(hk, name, nullptr, &type, (LPBYTE)&v, &sz);
+    RegCloseKey(hk); return r == ERROR_SUCCESS && type == REG_DWORD;
+}
+static bool RegSetDword(const wchar_t* path, const wchar_t* name, DWORD v) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS) return false;
+    LONG r = RegSetValueExW(hk, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    RegCloseKey(hk); return r == ERROR_SUCCESS;
+}
+static bool RegGetBin(const wchar_t* path, const wchar_t* name, std::vector<uint8_t>& out) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    DWORD sz = 0, type = 0;
+    if (RegQueryValueExW(hk, name, nullptr, &type, nullptr, &sz) != ERROR_SUCCESS || type != REG_BINARY) { RegCloseKey(hk); return false; }
+    out.resize(sz);
+    LONG r = RegQueryValueExW(hk, name, nullptr, &type, out.data(), &sz);
+    RegCloseKey(hk);
+    if (r != ERROR_SUCCESS) { out.clear(); return false; }
+    out.resize(sz); return true;
+}
+static bool RegSetBin(const wchar_t* path, const wchar_t* name, const std::vector<uint8_t>& v) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS) return false;
+    LONG r = RegSetValueExW(hk, name, 0, REG_BINARY, v.data(), (DWORD)v.size());
+    RegCloseKey(hk); return r == ERROR_SUCCESS;
+}
+static bool RegDelVal(const wchar_t* path, const wchar_t* name) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS) return false;
+    LONG r = RegDeleteValueW(hk, name);
+    RegCloseKey(hk); return r == ERROR_SUCCESS;
+}
+static bool RegKeyExists(const wchar_t* path) {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    RegCloseKey(hk); return true;
+}
+
+// ---------------- process / shell helpers ----------------
+static bool RunHidden(const std::wstring& cmdline, DWORD timeoutMs) {
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    std::wstring c = cmdline;
+    if (!CreateProcessW(nullptr, &c[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    DWORD w = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (w == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 1);
+    DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return w == WAIT_OBJECT_0 && code == 0;
+}
+static int KillProcessByName(const wchar_t* exeName) {
+    int killed = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) {
+                HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                if (p) { if (TerminateProcess(p, 1)) killed++; CloseHandle(p); }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return killed;
+}
+static bool ProcessRunningAny(const wchar_t* const* names, size_t n, std::wstring* hit = nullptr) {
+    bool found = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            for (size_t i = 0; i < n; i++) {
+                if (_wcsicmp(pe.szExeFile, names[i]) == 0) { found = true; if (hit) *hit = names[i]; break; }
+            }
+            if (found) break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+// ---------------- NIC ----------------
+static const wchar_t* kNicBase = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+struct NicInfo { std::wstring key, desc, guid, netAddr, spoofMac; bool hadNetAddr = false; };
+static bool IsRealNicDesc(const std::wstring& d) {
+    static const wchar_t* skip[] = { L"Kernel Debug", L"Virtual Switch Extension", L"WAN Miniport", L"LightWeight",
+        L"Teredo", L"Tunneling", L"Loopback", L"IP-Tunnel", L"PPTP", L"L2TP", L"SSTP", L"IKEv2", L"PPP", L"6LoWPAN", nullptr };
+    for (int i = 0; skip[i]; i++) if (d.find(skip[i]) != std::wstring::npos) return false;
+    static const wchar_t* keep[] = { L"Ethernet", L"Wi-Fi", L"Wireless", L"802.11", L"Mellanox", L"ConnectX", L"Hyper-V Network",
+        L"Hyper-V Virtual Ethernet", L"Azure Network Adapter", L"NetVSC", L"Realtek", L"Intel", L"Broadcom", L"Atheros", L"Marvell", L"Qualcomm",
+        L"NVIDIA", L"Killer", L"Rivet", L"Virtio", L"Xen", L"VMware", L"VirtualBox", L"DEC", L"TAP", nullptr };
+    for (int i = 0; keep[i]; i++) if (d.find(keep[i]) != std::wstring::npos) return true;
+    return false;
+}
+static std::vector<NicInfo> EnumNicKeys(bool realOnly) {
+    std::vector<NicInfo> out; HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kNicBase, 0, KEY_READ, &hk) != ERROR_SUCCESS) return out;
+    wchar_t sub[256]; DWORD idx = 0;
+    while (RegEnumKeyW(hk, idx++, sub, 256) == ERROR_SUCCESS) {
+        std::wstring path = std::wstring(kNicBase) + L"\\" + sub;
+        std::wstring desc;
+        if (!RegGetStr(path.c_str(), L"DriverDesc", desc) || desc.empty()) continue;
+        if (realOnly && !IsRealNicDesc(desc)) continue;
+        NicInfo n; n.key = sub; n.desc = desc;
+        RegGetStr(path.c_str(), L"NetCfgInstanceId", n.guid);
+        n.hadNetAddr = RegGetStr(path.c_str(), L"NetworkAddress", n.netAddr);
+        out.push_back(n);
+    }
+    RegCloseKey(hk);
+    return out;
+}
+struct LiveNic { std::wstring name, guid, mac; bool up = false; ULONG ifIndex = 0; };
+static std::wstring NormMac(const std::wstring& in) {
+    std::wstring o; for (auto c : in) { if (c == L':' || c == L'-') continue; o.push_back((wchar_t)towupper(c)); } return o;
+}
+static std::vector<LiveNic> EnumLiveNics() {
+    std::vector<LiveNic> out; ULONG sz = 0;
+    GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &sz);
+    if (!sz) return out;
+    std::vector<BYTE> buf(sz); auto* a0 = (IP_ADAPTER_ADDRESSES*)buf.data();
+    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, a0, &sz) != NO_ERROR) return out;
+    for (auto* a = a0; a; a = a->Next) {
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) continue;
+        LiveNic l; l.name = a->FriendlyName ? a->FriendlyName : L"";
+        l.guid = a->AdapterName ? std::wstring(a->AdapterName, a->AdapterName + strlen(a->AdapterName)) : L"";
+        l.ifIndex = a->IfIndex; l.up = a->OperStatus == IfOperStatusUp;
+        wchar_t b[8]; for (ULONG i = 0; i < a->PhysicalAddressLength; i++) { swprintf(b, 8, L"%02X", a->PhysicalAddress[i]); l.mac += b; }
+        out.push_back(l);
+    }
+    return out;
+}
+static bool RestartAdapterByName(const std::wstring& name) {
+    std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Restart-NetAdapter -Name '" + name + L"' -Confirm:$false -ErrorAction SilentlyContinue\"";
+    return RunHidden(ps, 60000);
+}
+static void RestartAdaptersForKeys(const std::vector<std::wstring>& keys, int settleMs) {
+    if (keys.empty()) return;
+    auto keysNow = EnumNicKeys(false);
+    auto live = EnumLiveNics();
+    for (auto& a : live) {
+        if (!a.up) continue;
+        for (auto& k : keysNow) {
+            if (!k.guid.empty() && _wcsicmp(k.guid.c_str(), a.guid.c_str()) == 0) {
+                bool want = false; for (auto& wk : keys) if (wk == k.key) want = true;
+                if (want) { RestartAdapterByName(a.name); Sleep(1200); }
+                break;
+            }
+        }
+    }
+    if (settleMs > 0) Sleep(settleMs);
+}
+
+// ---------------- SHA-256 (CNG) ----------------
+static bool Sha256(const void* data, size_t len, uint8_t out[32]) {
+    BCRYPT_ALG_HANDLE hAlg = nullptr; BCRYPT_HASH_HANDLE hHash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
+    bool ok = BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0 &&
+              BCryptHashData(hHash, (PUCHAR)data, (ULONG)len, 0) == 0 &&
+              BCryptFinishHash(hHash, out, 32, 0) == 0;
+    if (hHash) BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return ok;
+}
+
+// ---------------- profile (DPAPI machine scope) ----------------
+static const wchar_t* kRegMg = L"SOFTWARE\\Microsoft\\Cryptography";
+static const wchar_t* kRegPi = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+static const wchar_t* kRegHp = L"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001";
+static const wchar_t* kRegMi = L"SOFTWARE\\Microsoft\\SQMClient";
+static const wchar_t* kRegGpu = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
+static const wchar_t* kRegTpm = L"SYSTEM\\CurrentControlSet\\Services\\TPM";
+static const wchar_t* kRegSmb = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
+static const wchar_t* kTaskName = L"SpufmeBoot";
+static const wchar_t* kDataDir = L"C:\\ProgramData\\Spufme";
+static const wchar_t* kProfPath = L"C:\\ProgramData\\Spufme\\profile.bin";
+
+struct DiskTgt { uint32_t index = 0; std::wstring orig, spoof; };
+struct Prof {
+    uint32_t version = 2;
+    std::wstring origMachineGuid, origProductId, origHwProfileGuid, origMachineId, origAdapterUuid;
+    bool origAdapterUuidPresent = false;
+    bool origTpmPresent = false; uint32_t origTpmStart = 0;
+    std::vector<uint8_t> origSmbiosReg, origRsmb, origTable;
+    std::vector<NicInfo> nics;
+    bool applied = false;
+    std::string lastUuid;                        // formatted spoofed UUID (SMBIOS order)
+    std::string lastUuidHex;                     // 32 hex chars, SMBIOS order bytes
+    std::string lastT1Ser, lastT1Sku, lastT2Ser, lastT4Ser;
+    std::vector<DiskTgt> lastDisks;
+    std::wstring lastMachineGuid, lastProductId, lastHwProfileGuid, lastMachineId, lastAdapterUuid;
+    bool lastTpmDisabled = false;
+    uint64_t lastStamp = 0;
+};
+static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+static void PutWStr(std::vector<uint8_t>& b, const std::wstring& w) { PutU32(b, (uint32_t)w.size()); const uint8_t* p = (const uint8_t*)w.data(); b.insert(b.end(), p, p + w.size() * 2); }
+static void PutBytes(std::vector<uint8_t>& b, const std::vector<uint8_t>& v) { PutU32(b, (uint32_t)v.size()); b.insert(b.end(), v.begin(), v.end()); }
+static void PutStr(std::vector<uint8_t>& b, const std::string& s) { PutU32(b, (uint32_t)s.size()); b.insert(b.end(), s.begin(), s.end()); }
+struct BReader { const std::vector<uint8_t>& b; size_t p = 0; bool ok = true;
+    uint32_t U32() { if (p + 4 > b.size()) { ok = false; return 0; } uint32_t v = 0; for (int i = 0; i < 4; i++) v |= (uint32_t)b[p + i] << (8 * i); p += 4; return v; }
+    uint64_t U64() { if (p + 8 > b.size()) { ok = false; return 0; } uint64_t v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)b[p + i] << (8 * i); p += 8; return v; }
+    std::wstring WStr() { uint32_t n = U32(); if (!ok || p + (size_t)n * 2 > b.size()) { ok = false; return L""; } std::wstring w((const wchar_t*)(b.data() + p), n); p += (size_t)n * 2; return w; }
+    std::string Str() { uint32_t n = U32(); if (!ok || p + n > b.size()) { ok = false; return std::string(); } std::string s((const char*)(b.data() + p), n); p += n; return s; }
+    std::vector<uint8_t> Bytes() { uint32_t n = U32(); if (!ok || p + n > b.size()) { ok = false; return {}; } std::vector<uint8_t> v(b.begin() + p, b.begin() + p + n); p += n; return v; }
+};
+static std::vector<uint8_t> SerializeProf(const Prof& pr) {
+    std::vector<uint8_t> b; b.push_back('S'); b.push_back('P'); b.push_back('F'); b.push_back('2');
+    PutU32(b, pr.version);
+    PutWStr(b, pr.origMachineGuid); PutWStr(b, pr.origProductId); PutWStr(b, pr.origHwProfileGuid); PutWStr(b, pr.origMachineId);
+    PutWStr(b, pr.origAdapterUuid); PutU32(b, pr.origAdapterUuidPresent ? 1 : 0);
+    PutU32(b, pr.origTpmPresent ? 1 : 0); PutU32(b, pr.origTpmStart);
+    PutBytes(b, pr.origSmbiosReg); PutBytes(b, pr.origRsmb); PutBytes(b, pr.origTable);
+    PutU32(b, (uint32_t)pr.nics.size());
+    for (auto& n : pr.nics) { PutWStr(b, n.key); PutWStr(b, n.desc); PutWStr(b, n.guid); PutU32(b, n.hadNetAddr ? 1 : 0); PutWStr(b, n.netAddr); PutWStr(b, n.spoofMac); }
+    PutU32(b, pr.applied ? 1 : 0);
+    PutStr(b, pr.lastUuid); PutStr(b, pr.lastUuidHex);
+    PutStr(b, pr.lastT1Ser); PutStr(b, pr.lastT1Sku); PutStr(b, pr.lastT2Ser); PutStr(b, pr.lastT4Ser);
+    PutU32(b, (uint32_t)pr.lastDisks.size());
+    for (auto& d : pr.lastDisks) { PutU32(b, d.index); PutWStr(b, d.orig); PutWStr(b, d.spoof); }
+    PutWStr(b, pr.lastMachineGuid); PutWStr(b, pr.lastProductId); PutWStr(b, pr.lastHwProfileGuid); PutWStr(b, pr.lastMachineId); PutWStr(b, pr.lastAdapterUuid);
+    PutU32(b, pr.lastTpmDisabled ? 1 : 0); PutU64(b, pr.lastStamp);
+    return b;
+}
+static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
+    if (b.size() < 8 || b[0] != 'S' || b[1] != 'P' || b[2] != 'F' || b[3] != '2') return false;
+    BReader r{ b, 4 };
+    pr.version = r.U32();
+    pr.origMachineGuid = r.WStr(); pr.origProductId = r.WStr(); pr.origHwProfileGuid = r.WStr(); pr.origMachineId = r.WStr();
+    pr.origAdapterUuid = r.WStr(); pr.origAdapterUuidPresent = r.U32() != 0;
+    pr.origTpmPresent = r.U32() != 0; pr.origTpmStart = r.U32();
+    pr.origSmbiosReg = r.Bytes(); pr.origRsmb = r.Bytes(); pr.origTable = r.Bytes();
+    uint32_t nn = r.U32(); pr.nics.clear();
+    for (uint32_t i = 0; i < nn && r.ok; i++) {
+        NicInfo n; n.key = r.WStr(); n.desc = r.WStr(); n.guid = r.WStr(); n.hadNetAddr = r.U32() != 0; n.netAddr = r.WStr(); n.spoofMac = r.WStr();
+        pr.nics.push_back(n);
+    }
+    pr.applied = r.U32() != 0;
+    pr.lastUuid = r.Str(); pr.lastUuidHex = r.Str();
+    pr.lastT1Ser = r.Str(); pr.lastT1Sku = r.Str(); pr.lastT2Ser = r.Str(); pr.lastT4Ser = r.Str();
+    uint32_t nd = r.U32(); pr.lastDisks.clear();
+    for (uint32_t i = 0; i < nd && r.ok; i++) { DiskTgt d; d.index = r.U32(); d.orig = r.WStr(); d.spoof = r.WStr(); pr.lastDisks.push_back(d); }
+    pr.lastMachineGuid = r.WStr(); pr.lastProductId = r.WStr(); pr.lastHwProfileGuid = r.WStr(); pr.lastMachineId = r.WStr(); pr.lastAdapterUuid = r.WStr();
+    pr.lastTpmDisabled = r.U32() != 0; pr.lastStamp = r.U64();
+    return r.ok;
+}
+static bool DpapiCrypt(bool protect, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
+    static const char kEntropy[] = "spufme-profile-v2";
+    DATA_BLOB ent{ (DWORD)strlen(kEntropy), (BYTE*)kEntropy };
+    DATA_BLOB din{ (DWORD)in.size(), (BYTE*)in.data() };
+    DATA_BLOB dout{};
+    DWORD flags = CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN;
+    BOOL ok = protect ? CryptProtectData(&din, L"spufme", &ent, nullptr, nullptr, flags, &dout)
+                      : CryptUnprotectData(&din, nullptr, &ent, nullptr, nullptr, flags, &dout);
+    if (!ok) return false;
+    out.assign(dout.pbData, dout.pbData + dout.cbData);
+    LocalFree(dout.pbData);
+    return true;
+}
+static bool FileReadAll(const std::wstring& path, std::vector<uint8_t>& out) {
+    FILE* f = _wfopen(path.c_str(), L"rb"); if (!f) return false;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    out.resize(n > 0 ? (size_t)n : 0); size_t rd = out.empty() ? 0 : fread(out.data(), 1, out.size(), f); fclose(f);
+    return rd == out.size();
+}
+static bool FileWriteAll(const std::wstring& path, const std::vector<uint8_t>& v) {
+    FILE* f = _wfopen(path.c_str(), L"wb"); if (!f) return false;
+    size_t wr = v.empty() ? 0 : fwrite(v.data(), 1, v.size(), f); fclose(f); return wr == v.size();
+}
+static bool SaveProfile(const Prof& pr) {
+    std::vector<uint8_t> raw = SerializeProf(pr), enc;
+    if (!DpapiCrypt(true, raw, enc)) return false;
+    CreateDirectoryW(kDataDir, nullptr);
+    bool ok = FileWriteAll(kProfPath, enc);
+    SecureZeroMemory(raw.data(), raw.size());
+    return ok;
+}
+static bool LoadProfileFile(const std::wstring& path, Prof& pr) {
+    std::vector<uint8_t> enc, raw;
+    if (!FileReadAll(path, enc)) return false;
+    if (!DpapiCrypt(false, enc, raw)) return false;
+    bool ok = DeserializeProf(raw, pr);
+    SecureZeroMemory(raw.data(), raw.size());
+    return ok;
+}
+static bool LoadProfile(Prof& pr) { return LoadProfileFile(kProfPath, pr); }
+
+// ---------------- SMBIOS helpers ----------------
+struct SmbInfo { bool ok = false; int type1 = -1, type2 = -1, type4 = -1; };
+static size_t SmbStrOff(const std::vector<uint8_t>& t, size_t strStart, uint8_t idx, size_t& outLen) {
+    outLen = 0; if (idx == 0) return (size_t)-1;
+    size_t p = strStart; uint8_t cur = 1;
+    while (p < t.size()) {
+        size_t e = p; while (e < t.size() && t[e] != 0) e++;
+        if (cur == idx) { outLen = e - p; return p; }
+        cur++; p = e + 1;
+        if (p < t.size() && t[p] == 0) break;
+    }
+    return (size_t)-1;
+}
+static SmbInfo WalkSmbios(const std::vector<uint8_t>& t) {
+    SmbInfo r; size_t off = 0;
+    while (off + 4 <= t.size()) {
+        uint8_t type = t[off], slen = t[off + 1];
+        if (slen < 4) break;
+        size_t strStart = off + slen; if (strStart > t.size()) break;
+        if (type == 1 && r.type1 < 0) r.type1 = (int)off;
+        else if (type == 2 && r.type2 < 0) r.type2 = (int)off;
+        else if (type == 4 && r.type4 < 0) r.type4 = (int)off;
+        if (type == 127) { r.ok = true; break; }
+        size_t next = strStart;
+        while (next + 1 < t.size() && !(t[next] == 0 && t[next + 1] == 0)) next++;
+        next += 2; if (next <= off) break; off = next;
+    }
+    return r;
+}
+static std::string GuidStr(const uint8_t* u) {
+    char b[64];
+    snprintf(b, sizeof(b), "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+        *(const uint32_t*)u, *(const uint16_t*)(u + 4), *(const uint16_t*)(u + 6),
+        u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+    return b;
+}
+static std::string HexStr(const uint8_t* p, size_t n) {
+    static const char* H = "0123456789ABCDEF"; std::string s; s.reserve(n * 2);
+    for (size_t i = 0; i < n; i++) { s.push_back(H[p[i] >> 4]); s.push_back(H[p[i] & 15]); }
+    return s;
+}
+static bool HexToBytes(const std::string& h, std::vector<uint8_t>& out) {
+    if (h.size() % 2) return false;
+    auto hv = [](char c) -> int { if (c >= '0' && c <= '9') return c - '0'; c = (char)toupper((unsigned char)c); if (c >= 'A' && c <= 'F') return c - 'A' + 10; return -1; };
+    out.clear();
+    for (size_t i = 0; i < h.size(); i += 2) { int a = hv(h[i]), b = hv(h[i + 1]); if (a < 0 || b < 0) return false; out.push_back((uint8_t)((a << 4) | b)); }
+    return true;
+}
+struct SmbVals { bool ok = false; std::string uuid, t1ser, t1sku, t2ser, t4ser; };
+static SmbVals ReadSmbVals(const std::vector<uint8_t>& t) {
+    SmbVals v; SmbInfo si = WalkSmbios(t); v.ok = si.type1 >= 0;
+    if (si.type1 >= 0) {
+        const uint8_t* p = t.data() + si.type1; v.uuid = GuidStr(p + 0x08);
+        size_t l = 0, o;
+        o = SmbStrOff(t, si.type1 + p[1], p[0x07], l); if (o != (size_t)-1) v.t1ser.assign((const char*)t.data() + o, l);
+        o = SmbStrOff(t, si.type1 + p[1], p[0x19], l); if (o != (size_t)-1) v.t1sku.assign((const char*)t.data() + o, l);
+    }
+    if (si.type2 >= 0) { const uint8_t* p = t.data() + si.type2; size_t l = 0, o = SmbStrOff(t, si.type2 + p[1], p[0x07], l); if (o != (size_t)-1) v.t2ser.assign((const char*)t.data() + o, l); }
+    if (si.type4 >= 0) { const uint8_t* p = t.data() + si.type4; size_t l = 0, o = SmbStrOff(t, si.type4 + p[1], p[0x20], l); if (o != (size_t)-1) v.t4ser.assign((const char*)t.data() + o, l); }
+    return v;
+}
+static bool ReadRsmbRaw(std::vector<uint8_t>& raw, std::vector<uint8_t>* table = nullptr) {
+    UINT sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    if (sz <= 8) return false;
+    raw.resize(sz);
+    if (GetSystemFirmwareTable('RSMB', 0, raw.data(), sz) != sz) return false;
+    if (table) {
+        uint32_t len = *(uint32_t*)(raw.data() + 4);
+        if (len < 0x30 || 8 + (size_t)len > raw.size()) return false;
+        table->assign(raw.begin() + 8, raw.begin() + 8 + len);
+    }
+    return true;
+}
+struct SmbTargets { uint8_t uuid[16] = {}; std::string t1ser, t1sku, t2ser, t4ser; };
+static void MakeSmbTargets(const std::vector<uint8_t>& origTable, SmbTargets& tg) {
+    RandFill(tg.uuid, 16);
+    tg.uuid[7] = (uint8_t)((tg.uuid[7] & 0x0F) | 0x40);  // version 4 (SMBIOS little-endian d3 high byte)
+    tg.uuid[8] = (uint8_t)((tg.uuid[8] & 0x3F) | 0x80);  // RFC 4122 variant
+    SmbVals v = ReadSmbVals(origTable);
+    if (!v.ok) return;
+    if (!v.t1ser.empty()) tg.t1ser = RandomizeLike(v.t1ser);
+    if (!v.t1sku.empty()) tg.t1sku = RandomizeLike(v.t1sku);
+    if (!v.t2ser.empty()) tg.t2ser = RandomizeLike(v.t2ser);
+    if (!v.t4ser.empty()) tg.t4ser = RandomizeLike(v.t4ser);
+}
+struct SmbApplyRes { bool uuid = false, t1 = true, t1sku = true, t2 = true, t4 = true; };
+// Write targets into a SMBIOS table copy (string lengths must match; replaced in place).
+static SmbApplyRes ApplySmbTargets(std::vector<uint8_t>& t, const SmbTargets& tg) {
+    SmbApplyRes r; SmbInfo si = WalkSmbios(t);
+    if (si.type1 < 0) { r.uuid = r.t1 = r.t1sku = r.t2 = r.t4 = false; return r; }
+    memcpy(&t[si.type1 + 0x08], tg.uuid, 16); r.uuid = true;
+    auto rep = [&](int off, uint8_t idxField, const std::string& want) -> bool {
+        if (off < 0 || want.empty()) return true;           // nothing to write
+        uint8_t idx = t[off + idxField]; if (!idx) return false;
+        size_t l = 0, o = SmbStrOff(t, off + t[off + 1], idx, l);
+        if (o == (size_t)-1 || l != want.size()) return false;
+        memcpy(&t[o], want.data(), l); return true;
+    };
+    r.t1 = rep(si.type1, 0x07, tg.t1ser);
+    r.t1sku = rep(si.type1, 0x19, tg.t1sku);
+    r.t2 = rep(si.type2, 0x07, tg.t2ser);
+    r.t4 = rep(si.type4, 0x20, tg.t4ser);
+    return r;
+}

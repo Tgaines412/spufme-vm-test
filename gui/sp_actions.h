@@ -1,0 +1,682 @@
+// sp_actions.h — Apply / Verify / Revert / boot task actions (UI-agnostic via UiSink).
+#pragma once
+#include "sp_common.h"
+#include "sp_kernel.h"
+#include "sp_wmi.h"
+
+enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_MAC, L_REG, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
+enum LStatus { ST_PENDING = 0, ST_PASS, ST_FAIL, ST_NA };
+static const wchar_t* kLayerNames[L_COUNT] = {
+    L"SMBIOS UUID", L"SMBIOS Serials", L"Disk Serial", L"MAC Address",
+    L"Registry ID", L"TPM Presence", L"Kernel Base (KASLR)", L"Physical Map"
+};
+
+struct UiSink {
+    virtual ~UiSink() {}
+    virtual void OnLayer(int idx, LStatus st, const std::wstring& preview) = 0;
+    virtual void OnDetail(const std::wstring& line, bool clear = false) = 0;
+    virtual void OnLog(const std::wstring& line) = 0;
+    virtual void OnSummary(const std::wstring& text) = 0;
+    virtual void OnBanner(bool show) = 0;
+};
+
+struct HeadlessSink : UiSink {
+    void Out(const std::wstring& w) {
+        std::string s = W2U(w) + "\r\n";
+        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD wr = 0; if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+    }
+    void OnLayer(int idx, LStatus st, const std::wstring& preview) override {
+        const wchar_t* t = st == ST_PASS ? L"PASS" : st == ST_FAIL ? L"FAIL" : st == ST_NA ? L"N/A" : L"...";
+        Out(std::wstring(L"LAYER ") + kLayerNames[idx] + L": " + t + (preview.empty() ? L"" : L"  " + preview));
+    }
+    void OnDetail(const std::wstring& line, bool) override { if (!line.empty()) Out(L"  " + line); }
+    void OnLog(const std::wstring& line) override { Out(L"LOG " + line); }
+    void OnSummary(const std::wstring& text) override { Out(L"SUMMARY " + text); }
+    void OnBanner(bool show) override { if (show) Out(L"BANNER kernel layer unavailable"); }
+};
+
+struct SmbTargetSets {
+    SmbTargets smb;
+    std::string uuidStr;
+    std::wstring machineGuid, productId, hwProfileGuid, machineId, adapterUuid;
+    std::vector<std::wstring> macs;
+};
+static void MakeRunTargets(const Prof& prof, SmbTargetSets& tg) {
+    MakeSmbTargets(prof.origTable, tg.smb);
+    tg.uuidStr = GuidStr(tg.smb.uuid);
+    tg.machineGuid = RandomGUID(false, HasLowerW(prof.origMachineGuid));
+    tg.productId = U2W(RandomizeLike(W2U(prof.origProductId)));
+    tg.hwProfileGuid = RandomGUID(prof.origHwProfileGuid.size() && prof.origHwProfileGuid[0] == L'{', HasLowerW(prof.origHwProfileGuid));
+    tg.machineId = RandomGUID(prof.origMachineId.size() && prof.origMachineId[0] == L'{', HasLowerW(prof.origMachineId));
+    if (!prof.origAdapterUuid.empty()) tg.adapterUuid = U2W(RandomizeLike(W2U(prof.origAdapterUuid)));
+    else tg.adapterUuid = RandomGUID(false, false);
+    tg.macs.resize(prof.nics.size());
+    for (size_t i = 0; i < prof.nics.size(); i++) tg.macs[i] = RandMac();
+}
+
+static bool EnsureProfile(Prof& pr, bool& created) {
+    created = false;
+    if (LoadProfile(pr)) return true;
+    pr = Prof{};
+    RegGetStr(kRegMg, L"MachineGuid", pr.origMachineGuid);
+    RegGetStr(kRegPi, L"ProductId", pr.origProductId);
+    RegGetStr(kRegHp, L"HwProfileGuid", pr.origHwProfileGuid);
+    RegGetStr(kRegMi, L"MachineId", pr.origMachineId);
+    pr.origAdapterUuidPresent = RegGetStr(kRegGpu, L"AdapterUUID", pr.origAdapterUuid);
+    DWORD tpm = 0; pr.origTpmPresent = RegGetDword(kRegTpm, L"Start", tpm); pr.origTpmStart = tpm;
+    RegGetBin(kRegSmb, L"SMBiosData", pr.origSmbiosReg);
+    std::vector<uint8_t> table;
+    if (ReadRsmbRaw(pr.origRsmb, &table)) pr.origTable = table;
+    pr.nics = EnumNicKeys(true);
+    for (auto& n : pr.nics) n.spoofMac.clear();
+    CreateDirectoryW(kDataDir, nullptr);
+    if (!SaveProfile(pr)) return false;
+    created = true;
+    return true;
+}
+
+static bool SetStrChk(const wchar_t* path, const wchar_t* name, const std::wstring& val) {
+    if (!RegSetStr(path, name, val)) return false;
+    std::wstring got; return RegGetStr(path, name, got) && got == val;
+}
+static bool PatchRegistrySmbios(const SmbTargets& tg, bool& uuidOk, bool& serOk) {
+    std::vector<uint8_t> v;
+    if (!RegGetBin(kRegSmb, L"SMBiosData", v) || v.size() < 8 + 0x30) return false;
+    uint32_t tl = 0; memcpy(&tl, v.data() + 4, 4);
+    size_t tOff = 0, tLen = 0;
+    if (tl >= 0x30 && 8 + (size_t)tl <= v.size()) { tOff = 8; tLen = tl; }
+    else { tOff = 0; tLen = v.size(); }
+    std::vector<uint8_t> t(v.begin() + tOff, v.begin() + tOff + tLen);
+    SmbApplyRes ar = ApplySmbTargets(t, tg);
+    std::vector<uint8_t> nv = v; memcpy(&nv[tOff], t.data(), tLen);
+    if (!RegSetBin(kRegSmb, L"SMBiosData", nv)) return false;
+    std::vector<uint8_t> rb; if (!RegGetBin(kRegSmb, L"SMBiosData", rb) || rb != nv) return false;
+    uuidOk = ar.uuid; serOk = ar.t1;
+    return true;
+}
+
+static std::wstring WmiUuidNorm(const std::string& s) { return U2W(UpperA(TrimSp(s))); }
+static bool SerEq(const std::string& a, const std::string& b) { return TrimSp(a) == TrimSp(b); }
+
+struct WmiSnap {
+    bool open = false; bool rawOk = false;
+    std::string uuid, bios, bb; SmbVals raw; std::vector<uint8_t> rawBytes; std::vector<uint8_t> rawTable;
+};
+static void TakeWmiSnap(WmiSnap& w) {
+    WmiSession wmi; w.open = wmi.Open();
+    if (!w.open) return;
+    std::wstring ws;
+    if (WmiSession::QueryBytes(wmi.rootwmi, L"SELECT SMBiosData FROM MSSmBios_RawSMBiosTables", L"SMBiosData", w.rawBytes)) {
+        if (RawSmbTable(w.rawBytes, w.rawTable)) { w.raw = ReadSmbVals(w.rawTable); w.rawOk = true; }
+    }
+    if (WmiSession::QueryStr(wmi.cimv2, L"SELECT UUID FROM Win32_ComputerSystemProduct", L"UUID", ws)) w.uuid = W2U(ws);
+    if (WmiSession::QueryStr(wmi.cimv2, L"SELECT SerialNumber FROM Win32_BIOS", L"SerialNumber", ws)) w.bios = W2U(ws);
+    if (WmiSession::QueryStr(wmi.cimv2, L"SELECT SerialNumber FROM Win32_BaseBoard", L"SerialNumber", ws)) w.bb = W2U(ws);
+    wmi.Close();
+}
+
+// ======================= APPLY =======================
+struct ApplyResult { int failed = 0; int pass = 0; int na = 0; bool kernelUnavailable = false; uint32_t code = 0; };
+
+static ApplyResult DoApply(UiSink* ui, bool bootMode) {
+    ApplyResult res;
+    ui->OnBanner(false);
+    ui->OnDetail(L"", true);
+    for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_PENDING, L"pending");
+    ui->OnSummary(L"Applying spoof\u2026");
+    ui->OnLog(L"starting spoof");
+
+    Prof prof; bool created = false;
+    LStatus st[L_COUNT]; std::wstring pv[L_COUNT];
+    for (int i = 0; i < L_COUNT; i++) { st[i] = ST_PENDING; pv[i] = L""; }
+    auto setL = [&](int idx, LStatus s, const std::wstring& p) { st[idx] = s; pv[idx] = p; ui->OnLayer(idx, s, p); };
+    auto failAll = [&]() {
+        for (int i = 0; i < L_COUNT; i++) if (st[i] == ST_PENDING) setL(i, ST_FAIL, L"not applied");
+        res.failed = L_COUNT; res.pass = 0;
+        ui->OnSummary(L"Apply failed \u2014 see details");
+    };
+    if (!EnsureProfile(prof, created)) { ui->OnLog(L"could not save original values"); ui->OnLog(L"protected profile unavailable"); failAll(); return res; }
+    ui->OnLog(created ? L"original values saved to protected profile" : L"protected profile loaded");
+
+    SmbTargetSets tg; MakeRunTargets(prof, tg);
+    SmbVals origVals = ReadSmbVals(prof.origTable);
+
+    bool kaslrOk = false, kaslrAttempted = false;
+    uint64_t kbase = 0;
+    bool physTableOk = false, physUuidOk = false, physSerOk = false;
+    bool mssUuidOk = false, mssSerOk = false;
+    uint64_t physAddr = 0; uint32_t physLen = 0;
+    std::vector<DiskTgt> diskTg;
+
+    // ---------- kernel phase ----------
+    KernelLayer kl;
+    bool kernelUp = kl.Load();
+    if (!kernelUp) {
+        res.kernelUnavailable = true; res.code = kl.lastCode;
+        std::wstring cs = std::to_wstring(kl.lastCode);
+        ui->OnLog(L"kernel layer unavailable (code " + cs + L")");
+        ui->OnBanner(true);
+        setL(L_KASLR, ST_FAIL, L"unavailable (code " + cs + L")");
+        ui->OnDetail(L"Kernel Base    : unavailable (code " + cs + L")");
+        setL(L_PHYSMAP, ST_FAIL, L"unavailable");
+        ui->OnDetail(L"Physical Map   : unavailable");
+        setL(L_DISK, ST_FAIL, L"kernel layer unavailable");
+        ui->OnDetail(L"Disk Serial    : unavailable (kernel layer unavailable)");
+    } else {
+        ui->OnLog(L"kernel layer loaded");
+        kaslrAttempted = true;
+        kaslrOk = kl.ResolveBase(); kbase = kl.ntBase;
+        if (kaslrOk) {
+            ui->OnLog(L"kernel read/write ready");
+            setL(L_KASLR, ST_PASS, HexW(kbase));
+            ui->OnDetail(L"Kernel Base    : " + HexW(kbase) + L" (KASLR resolved, image verified)");
+        } else {
+            setL(L_KASLR, ST_FAIL, L"unresolved");
+            ui->OnDetail(L"Kernel Base    : unresolved");
+        }
+        // physical SMBIOS table
+        if (kaslrOk) {
+            uint64_t phys = 0; uint32_t tlen = 0, tver = 0;
+            if (KRead64(kl.dev, kbase + 0xFD70E8, phys) && KRead32(kl.dev, kbase + 0xFD7038, tlen) && KRead32(kl.dev, kbase + 0xFD7064, tver) &&
+                phys && tlen > 0x30 && tlen <= 0x10000) {
+                uint32_t mapLen = (uint32_t)(((phys & 0xFFF) + tlen + 0xFFF) & ~0xFFFULL); if (mapLen < 0x1000) mapLen = 0x1000;
+                DWORD me = 0; uint64_t va = MapPhys(kl.dev, phys, mapLen, me);
+                if (va) {
+                    std::vector<uint8_t> tbl(tlen); memcpy(tbl.data(), (const void*)(uintptr_t)va, tlen);
+                    std::vector<uint8_t> patched = tbl; SmbApplyRes ar = ApplySmbTargets(patched, tg.smb);
+                    memcpy((void*)(uintptr_t)va, patched.data(), tlen);
+                    std::vector<uint8_t> re(tlen); memcpy(re.data(), (const void*)(uintptr_t)va, tlen);
+                    bool wrOk = memcmp(re.data(), patched.data(), tlen) == 0;
+                    UnmapPhys(kl.dev, va);
+                    physAddr = phys; physLen = tlen;
+                    physUuidOk = wrOk && ar.uuid; physSerOk = wrOk && ar.t1 && ar.t1sku && ar.t2 && ar.t4;
+                    physTableOk = wrOk;
+                    if (wrOk) {
+                        setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" B)");
+                        ui->OnDetail(L"Physical Map   : SMBIOS table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" bytes, re-read match)");
+                    } else {
+                        setL(L_PHYSMAP, ST_FAIL, L"write verify failed");
+                        ui->OnDetail(L"Physical Map   : write verify failed");
+                    }
+                } else { setL(L_PHYSMAP, ST_FAIL, L"map failed"); ui->OnDetail(L"Physical Map   : map failed"); }
+            } else { setL(L_PHYSMAP, ST_FAIL, L"table not found"); ui->OnDetail(L"Physical Map   : table not found"); }
+        } else { setL(L_PHYSMAP, ST_FAIL, L"unresolved"); ui->OnDetail(L"Physical Map   : unavailable (kernel base unresolved)"); }
+        // mssmbios.sys in-memory SMBIOS buffers
+        if (kaslrOk) {
+            auto mods = WalkModules(kl.dev, kbase);
+            uint64_t mss = 0;
+            for (auto& m : mods) { std::string nm = W2U(m.name); for (auto& c : nm) c = (char)tolower((unsigned char)c); if (nm == "mssmbios.sys") { mss = m.base; break; } }
+            if (mss) {
+                for (uint32_t off : { 0x8480u, 0x84C0u }) {
+                    uint8_t ob[0x40]; if (!KRead(kl.dev, mss + off, ob, sizeof(ob))) continue;
+                    uint32_t osz = *(uint32_t*)(ob + 0x2c); uint64_t buf = *(uint64_t*)(ob + 0x38);
+                    uint32_t rd = osz > 0x4000 ? 0x4000 : osz; if (!IsKernelVa(buf) || rd < 0x30) continue;
+                    std::vector<uint8_t> vb(rd); if (!KRead(kl.dev, buf, vb.data(), rd)) continue;
+                    uint32_t hdrLen = 0; memcpy(&hdrLen, vb.data() + 4, 4);
+                    if (hdrLen < 0x30 || hdrLen + 8 > rd) continue;
+                    std::vector<uint8_t> tb(vb.begin() + 8, vb.begin() + 8 + hdrLen);
+                    SmbApplyRes ar2 = ApplySmbTargets(tb, tg.smb);
+                    if (KWrite(kl.dev, buf + 8, tb.data(), hdrLen)) {
+                        std::vector<uint8_t> rb(hdrLen); KRead(kl.dev, buf + 8, rb.data(), hdrLen);
+                        bool ok = memcmp(rb.data(), tb.data(), hdrLen) == 0;
+                        if (ok && ar2.uuid) mssUuidOk = true;
+                        if (ok && ar2.t1 && ar2.t1sku && ar2.t2 && ar2.t4) mssSerOk = true;
+                    }
+                }
+            }
+        }
+        // disk serials (lower LUN extension Identity.SerialNumber)
+        int disksSeen = 0, disksOk = 0, disksFail = 0;
+        if (kaslrOk) {
+            for (int di = 0; di < 8; di++) {
+                wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", di);
+                HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (h == INVALID_HANDLE_VALUE) continue;
+                std::string serial = TrimSp(DiskSerialProp(h));
+                if (serial.empty()) { CloseHandle(h); continue; }
+                disksSeen++;
+                std::string spoof = RandomizeLike(serial);
+                bool ok = PatchDiskViaStack(kl.dev, h, serial, spoof);
+                CloseHandle(h);
+                if (ok) {
+                    std::string after = TrimSp(DiskSerialAt(di));
+                    if (after != spoof) ok = false;
+                }
+                if (ok) {
+                    disksOk++; diskTg.push_back({ (uint32_t)di, U2W(serial), U2W(spoof) });
+                    ui->OnLog(L"disk serial patched (drive " + std::to_wstring(di) + L")");
+                } else {
+                    disksFail++; ui->OnLog(L"disk serial not patched (drive " + std::to_wstring(di) + L")");
+                }
+            }
+        }
+        if (kaslrOk) {
+            if (disksSeen == 0) {
+                setL(L_DISK, ST_NA, L"no disk serial exposed");
+                ui->OnDetail(L"Disk Serial    : not exposed by this system");
+            } else if (disksFail == 0) {
+                setL(L_DISK, ST_PASS, Ellipsis(diskTg[0].spoof, 30));
+                std::wstring d = L"Disk Serial    : ";
+                for (size_t k = 0; k < diskTg.size(); k++) { if (k) d += L" | "; d += L"drive " + std::to_wstring(diskTg[k].index) + L": " + diskTg[k].orig + L" \u2192 " + diskTg[k].spoof; }
+                ui->OnDetail(d);
+            } else {
+                setL(L_DISK, ST_FAIL, std::to_wstring(disksFail) + L" of " + std::to_wstring(disksSeen) + L" drives unpatched");
+                std::wstring d = L"Disk Serial    : ";
+                for (size_t k = 0; k < diskTg.size(); k++) { if (k) d += L" | "; d += L"drive " + std::to_wstring(diskTg[k].index) + L": " + diskTg[k].orig + L" \u2192 " + diskTg[k].spoof; }
+                if (!diskTg.empty()) d += L" | ";
+                d += std::to_wstring(disksFail) + L" drive(s) failed verification";
+                ui->OnDetail(d);
+            }
+        }
+        kl.Unload();
+        ui->OnLog(L"kernel layer unloaded");
+    }
+
+    // ---------- registry SMBIOS mirror ----------
+    bool regUuidOk = false, regSerOk = false;
+    bool regSmbOk = PatchRegistrySmbios(tg.smb, regUuidOk, regSerOk);
+
+    // ---------- refresh system management cache, re-read via WMI / RSMB ----------
+    KillProcessByName(L"wmiprvse.exe"); Sleep(700);
+    ui->OnLog(L"system management cache refreshed");
+    WmiSnap w; TakeWmiSnap(w);
+    std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
+    std::string expUuidU = UpperA(tg.uuidStr);
+
+    // SMBIOS UUID row
+    {
+        bool rsmbEq = rsmbOk && UpperA(TrimSp(rv.uuid)) == expUuidU;
+        bool wmiRawEq = w.rawOk && UpperA(TrimSp(w.raw.uuid)) == expUuidU;
+        bool wmiEq = UpperA(TrimSp(w.uuid)) == expUuidU;
+        bool pass = !res.kernelUnavailable && physUuidOk && mssUuidOk && regSmbOk && regUuidOk && rsmbEq && wmiRawEq && wmiEq;
+        if (pass) {
+            setL(L_UUID, ST_PASS, U2W(tg.uuidStr));
+            ui->OnDetail(L"SMBIOS UUID    : " + U2W(origVals.uuid) + L" \u2192 " + U2W(tg.uuidStr) + L"  (physical, RSMB, WMI verified)");
+        } else {
+            setL(L_UUID, ST_FAIL, L"verification failed");
+            ui->OnDetail(L"SMBIOS UUID    : " + U2W(origVals.uuid) + L" \u2192 " + U2W(tg.uuidStr) + L"  (phys=" + std::to_wstring(physUuidOk ? 1 : 0) + L" mss=" + std::to_wstring(mssUuidOk ? 1 : 0) +
+                L" reg=" + std::to_wstring((regSmbOk && regUuidOk) ? 1 : 0) + L" rsmb=" + (rsmbEq ? L"ok" : L"diff") + L" wmi=" + (wmiEq ? L"ok" : L"diff") + L")");
+        }
+    }
+    // SMBIOS Serials row
+    {
+        bool rsmbEq = rsmbOk && SerEq(rv.t1ser, tg.smb.t1ser) && SerEq(rv.t1sku, tg.smb.t1sku) && SerEq(rv.t2ser, tg.smb.t2ser) && SerEq(rv.t4ser, tg.smb.t4ser);
+        bool wmiRawEq = w.rawOk && SerEq(w.raw.t1ser, tg.smb.t1ser) && SerEq(w.raw.t1sku, tg.smb.t1sku) && SerEq(w.raw.t2ser, tg.smb.t2ser) && SerEq(w.raw.t4ser, tg.smb.t4ser);
+        bool wmiBios = tg.smb.t1ser.empty() || SerEq(w.bios, tg.smb.t1ser);
+        bool wmiBb = tg.smb.t2ser.empty() || SerEq(w.bb, tg.smb.t2ser);
+        bool pass = !res.kernelUnavailable && physSerOk && mssSerOk && regSmbOk && regSerOk && rsmbEq && wmiRawEq && wmiBios && wmiBb;
+        std::wstring d = L"SMBIOS Serials : ";
+        d += L"S1 " + U2W(origVals.t1ser) + L" \u2192 " + U2W(tg.smb.t1ser);
+        d += L" | SKU " + U2W(origVals.t1sku) + L" \u2192 " + U2W(tg.smb.t1sku);
+        d += L" | BB " + U2W(origVals.t2ser) + L" \u2192 " + U2W(tg.smb.t2ser);
+        d += L" | T4 " + U2W(origVals.t4ser) + L" \u2192 " + U2W(tg.smb.t4ser);
+        if (pass) {
+            setL(L_SERS, ST_PASS, Ellipsis(U2W(tg.smb.t1ser), 30));
+            ui->OnDetail(d + L"  (physical, RSMB, WMI verified)");
+        } else {
+            setL(L_SERS, ST_FAIL, L"verification failed");
+            ui->OnDetail(d + L"  (phys=" + std::to_wstring(physSerOk ? 1 : 0) + L" mss=" + std::to_wstring(mssSerOk ? 1 : 0) + L" reg=" + std::to_wstring((regSmbOk && regSerOk) ? 1 : 0) +
+                L" rsmb=" + (rsmbEq ? L"ok" : L"diff") + L" wmi=" + ((wmiBios && wmiBb) ? L"ok" : L"diff") + L")");
+        }
+    }
+
+    // ---------- MAC address ----------
+    {
+        std::vector<std::wstring> keys;
+        auto liveBefore = EnumLiveNics();
+        if (prof.nics.empty()) {
+            setL(L_MAC, ST_NA, L"no adapter found");
+            ui->OnDetail(L"MAC Address    : no adapter found");
+        } else {
+            bool regOk = true;
+            for (size_t i = 0; i < prof.nics.size(); i++) {
+                prof.nics[i].spoofMac = tg.macs[i];
+                std::wstring path = std::wstring(kNicBase) + L"\\" + prof.nics[i].key;
+                bool ok = RegSetStr(path.c_str(), L"NetworkAddress", prof.nics[i].spoofMac);
+                std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
+                if (!ok || !rb || _wcsicmp(NormMac(got).c_str(), NormMac(prof.nics[i].spoofMac).c_str()) != 0) regOk = false;
+                keys.push_back(prof.nics[i].key);
+            }
+            RestartAdaptersForKeys(keys, 1200);
+            auto live = EnumLiveNics();
+            bool liveAny = false, liveMatch = false;
+            for (int attempt = 0; attempt < 25 && !liveMatch; attempt++) {
+                for (auto& a : live) {
+                    for (auto& n : prof.nics) {
+                        if (!n.guid.empty() && _wcsicmp(n.guid.c_str(), a.guid.c_str()) == 0) {
+                            liveAny = true;
+                            if (_wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatch = true;
+                        }
+                    }
+                }
+                if (liveMatch) break;
+                Sleep(400); live = EnumLiveNics();
+            }
+            bool pass = regOk && liveMatch;
+            std::wstring d = L"MAC Address    : ";
+            for (size_t i = 0; i < prof.nics.size(); i++) {
+                if (i) d += L" | ";
+                std::wstring origMac = L"(unknown)";
+                for (auto& b : liveBefore) if (!prof.nics[i].guid.empty() && _wcsicmp(b.guid.c_str(), prof.nics[i].guid.c_str()) == 0) origMac = NormMac(b.mac);
+                std::wstring liveMac = L"(not live)";
+                for (auto& a : live) if (!prof.nics[i].guid.empty() && _wcsicmp(a.guid.c_str(), prof.nics[i].guid.c_str()) == 0) liveMac = NormMac(a.mac);
+                d += prof.nics[i].desc + L": " + origMac + L" \u2192 " + prof.nics[i].spoofMac + L" (live " + liveMac + L")";
+            }
+            if (pass) { setL(L_MAC, ST_PASS, prof.nics[0].spoofMac); ui->OnDetail(d + L"  (registry + live verified)"); }
+            else { setL(L_MAC, ST_FAIL, L"not active (live=" + std::wstring(liveMatch ? L"ok" : L"old") + L")"); ui->OnDetail(d + L"  (registry=" + std::wstring(regOk ? L"ok" : L"fail") + L" live=" + std::wstring(liveMatch ? L"ok" : (liveAny ? L"old" : L"none")) + L")"); }
+            ui->OnLog(L"network address updated");
+        }
+    }
+
+    // ---------- registry identifiers ----------
+    {
+        bool r1 = SetStrChk(kRegMg, L"MachineGuid", tg.machineGuid);
+        bool r2 = SetStrChk(kRegPi, L"ProductId", tg.productId);
+        bool r3 = SetStrChk(kRegHp, L"HwProfileGuid", tg.hwProfileGuid);
+        bool r4 = SetStrChk(kRegMi, L"MachineId", tg.machineId);
+        bool r5 = SetStrChk(kRegGpu, L"AdapterUUID", tg.adapterUuid);
+        bool pass = r1 && r2 && r3 && r4 && r5;
+        std::wstring d = L"Registry ID    : MachineGuid " + prof.origMachineGuid + L" \u2192 " + tg.machineGuid +
+            L" | ProductId " + prof.origProductId + L" \u2192 " + tg.productId +
+            L" | HwProfileGuid " + prof.origHwProfileGuid + L" \u2192 " + tg.hwProfileGuid +
+            L" | MachineId " + prof.origMachineId + L" \u2192 " + tg.machineId +
+            L" | GPU AdapterUUID " + (prof.origAdapterUuidPresent ? prof.origAdapterUuid : std::wstring(L"(absent)")) + L" \u2192 " + tg.adapterUuid;
+        if (pass) { setL(L_REG, ST_PASS, L"MachineGuid " + tg.machineGuid.substr(0, 8) + L"\u2026"); ui->OnDetail(d); }
+        else { setL(L_REG, ST_FAIL, L"verification failed"); ui->OnDetail(d + L"  (verify=" + std::to_wstring(r1) + std::to_wstring(r2) + std::to_wstring(r3) + std::to_wstring(r4) + std::to_wstring(r5) + L")"); }
+    }
+
+    // ---------- TPM presence ----------
+    {
+        if (prof.origTpmPresent) {
+            bool ok = RegSetDword(kRegTpm, L"Start", 0); DWORD got = 1; bool rb = RegGetDword(kRegTpm, L"Start", got);
+            if (ok && rb && got == 0) { setL(L_TPM, ST_PASS, L"hidden (Start=0)"); ui->OnDetail(L"TPM Presence   : Start " + std::to_wstring(prof.origTpmStart) + L" \u2192 0"); }
+            else { setL(L_TPM, ST_FAIL, L"could not disable"); ui->OnDetail(L"TPM Presence   : Start " + std::to_wstring(prof.origTpmStart) + L" \u2192 0 (write verify failed, readback=" + std::to_wstring(got) + L")"); }
+        } else {
+            setL(L_TPM, ST_NA, L"not present");
+            ui->OnDetail(L"TPM Presence   : not present on this system");
+        }
+    }
+
+    // ---------- persist per-run targets ----------
+    prof.applied = true;
+    prof.lastUuid = tg.uuidStr; prof.lastUuidHex = HexStr(tg.smb.uuid, 16);
+    prof.lastT1Ser = tg.smb.t1ser; prof.lastT1Sku = tg.smb.t1sku; prof.lastT2Ser = tg.smb.t2ser; prof.lastT4Ser = tg.smb.t4ser;
+    prof.lastDisks = diskTg;
+    prof.lastMachineGuid = tg.machineGuid; prof.lastProductId = tg.productId; prof.lastHwProfileGuid = tg.hwProfileGuid;
+    prof.lastMachineId = tg.machineId; prof.lastAdapterUuid = tg.adapterUuid;
+    prof.lastTpmDisabled = prof.origTpmPresent;
+    prof.lastStamp = (uint64_t)time(nullptr);
+    SaveProfile(prof);
+
+    int pass = 0, fail = 0, na = 0;
+    for (int i = 0; i < L_COUNT; i++) { if (st[i] == ST_PASS) pass++; else if (st[i] == ST_FAIL) fail++; else if (st[i] == ST_NA) na++; else { st[i] = ST_FAIL; fail++; ui->OnLayer(i, ST_FAIL, L"not applied"); } }
+    res.failed = fail; res.pass = pass; res.na = na;
+    ui->OnSummary(fail == 0 ? L"All layers PASS" : (std::to_wstring(fail) + L" layers failed \u2014 see details"));
+    ui->OnLog(L"spoof complete: " + std::to_wstring(pass) + L" passed, " + std::to_wstring(fail) + L" failed, " + std::to_wstring(na) + L" not applicable");
+    if (res.kernelUnavailable) ui->OnLog(L"spoof applied partially \u2014 kernel layer unavailable");
+    return res;
+}
+
+// ======================= VERIFY =======================
+static int DoVerify(UiSink* ui) {
+    ui->OnDetail(L"", true);
+    for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_PENDING, L"checking\u2026");
+    ui->OnSummary(L"Verifying layers\u2026");
+    ui->OnLog(L"verification started");
+    Prof prof;
+    if (!LoadProfileFile(kProfPath, prof)) {
+        ui->OnLog(L"no saved profile \u2014 run Apply first");
+        for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_NA, L"no profile");
+        ui->OnSummary(L"No profile \u2014 run Apply first");
+        return 0;
+    }
+    ui->OnLog(L"reading values through independent system paths");
+    KillProcessByName(L"wmiprvse.exe"); Sleep(700);
+    WmiSnap w; TakeWmiSnap(w);
+    std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
+
+    // kernel layer: physical read (brief load) + KASLR
+    KernelLayer kl; bool kup = kl.Load();
+    bool kaslrOk = false, physRead = false; uint64_t kbase = 0, phys = 0; uint32_t tlen = 0;
+    SmbVals pv;
+    if (!kup) {
+        ui->OnLog(L"kernel layer unavailable (code " + std::to_wstring(kl.lastCode) + L")");
+    } else {
+        ui->OnLog(L"kernel layer loaded");
+        kaslrOk = kl.ResolveBase(); kbase = kl.ntBase;
+        if (kaslrOk) {
+            ui->OnLog(L"kernel read/write ready");
+            uint64_t ph = 0; uint32_t len = 0, ver = 0;
+            if (KRead64(kl.dev, kbase + 0xFD70E8, ph) && KRead32(kl.dev, kbase + 0xFD7038, len) && KRead32(kl.dev, kbase + 0xFD7064, ver) && ph && len > 0x30 && len <= 0x10000) {
+                uint32_t mapLen = (uint32_t)(((ph & 0xFFF) + len + 0xFFF) & ~0xFFFULL); if (mapLen < 0x1000) mapLen = 0x1000;
+                DWORD me = 0; uint64_t va = MapPhys(kl.dev, ph, mapLen, me);
+                if (va) {
+                    std::vector<uint8_t> tbl(len); memcpy(tbl.data(), (const void*)(uintptr_t)va, len);
+                    UnmapPhys(kl.dev, va);
+                    pv = ReadSmbVals(tbl); phys = ph; tlen = len; physRead = true;
+                }
+            }
+        }
+        kl.Unload();
+        ui->OnLog(L"kernel layer unloaded");
+    }
+
+    LStatus st[L_COUNT]; std::wstring prv[L_COUNT]; std::wstring det[L_COUNT];
+    for (int i = 0; i < L_COUNT; i++) { st[i] = ST_PENDING; prv[i] = L""; }
+    std::string expUuidU = UpperA(TrimSp(prof.lastUuid));
+    bool applied = prof.applied;
+
+    // UUID
+    {
+        bool physEq = physRead && UpperA(TrimSp(pv.uuid)) == expUuidU;
+        bool rsmbEq = rsmbOk && UpperA(TrimSp(rv.uuid)) == expUuidU;
+        bool rawEq = w.rawOk && UpperA(TrimSp(w.raw.uuid)) == expUuidU;
+        bool wmiEq = UpperA(TrimSp(w.uuid)) == expUuidU;
+        bool pass = applied && physEq && rsmbEq && rawEq && wmiEq;
+        st[L_UUID] = pass ? ST_PASS : ST_FAIL;
+        prv[L_UUID] = pass ? U2W(prof.lastUuid) : L"mismatch";
+        det[L_UUID] = L"SMBIOS UUID    : expected " + U2W(prof.lastUuid) + L" | physical " + U2W(physRead ? pv.uuid : std::string("unavailable")) + L" | RSMB " + U2W(rsmbOk ? rv.uuid : std::string("n/a")) +
+            L" | WMI raw " + U2W(w.rawOk ? w.raw.uuid : std::string("n/a")) + L" | WMI " + U2W(w.uuid.empty() ? std::string("n/a") : w.uuid);
+    }
+    // Serials
+    {
+        bool physEq = physRead && SerEq(pv.t1ser, prof.lastT1Ser) && SerEq(pv.t1sku, prof.lastT1Sku) && SerEq(pv.t2ser, prof.lastT2Ser) && SerEq(pv.t4ser, prof.lastT4Ser);
+        bool rsmbEq = rsmbOk && SerEq(rv.t1ser, prof.lastT1Ser) && SerEq(rv.t1sku, prof.lastT1Sku) && SerEq(rv.t2ser, prof.lastT2Ser) && SerEq(rv.t4ser, prof.lastT4Ser);
+        bool rawEq = w.rawOk && SerEq(w.raw.t1ser, prof.lastT1Ser) && SerEq(w.raw.t1sku, prof.lastT1Sku) && SerEq(w.raw.t2ser, prof.lastT2Ser) && SerEq(w.raw.t4ser, prof.lastT4Ser);
+        bool wmiBios = prof.lastT1Ser.empty() || SerEq(w.bios, prof.lastT1Ser);
+        bool wmiBb = prof.lastT2Ser.empty() || SerEq(w.bb, prof.lastT2Ser);
+        bool pass = applied && physEq && rsmbEq && rawEq && wmiBios && wmiBb;
+        st[L_SERS] = pass ? ST_PASS : ST_FAIL;
+        prv[L_SERS] = pass ? Ellipsis(U2W(prof.lastT1Ser), 30) : L"mismatch";
+        det[L_SERS] = L"SMBIOS Serials : expected S1 " + U2W(prof.lastT1Ser) + L" / SKU " + U2W(prof.lastT1Sku) + L" / BB " + U2W(prof.lastT2Ser) + L" / T4 " + U2W(prof.lastT4Ser) +
+            L" | physical S1 " + U2W(physRead ? pv.t1ser : std::string("n/a")) + L" BB " + U2W(physRead ? pv.t2ser : std::string("n/a")) +
+            L" | RSMB S1 " + U2W(rsmbOk ? rv.t1ser : std::string("n/a")) + L" BB " + U2W(rsmbOk ? rv.t2ser : std::string("n/a")) +
+            L" | WMI BIOS " + U2W(w.bios.empty() ? std::string("n/a") : w.bios) + L" BB " + U2W(w.bb.empty() ? std::string("n/a") : w.bb);
+    }
+    // Disk
+    {
+        if (prof.lastDisks.empty()) {
+            st[L_DISK] = applied ? ST_NA : ST_FAIL;
+            prv[L_DISK] = applied ? L"no disk serial exposed" : L"not applied";
+            det[L_DISK] = L"Disk Serial    : no recorded disk targets";
+        } else {
+            bool all = true; std::wstring d = L"Disk Serial    : "; 
+            for (size_t k = 0; k < prof.lastDisks.size(); k++) {
+                auto& dt = prof.lastDisks[k];
+                std::string cur = TrimSp(DiskSerialAt((int)dt.index));
+                bool eq = SerEq(cur, W2U(dt.spoof));
+                if (!eq) all = false;
+                if (k) d += L" | ";
+                d += L"drive " + std::to_wstring(dt.index) + L" StorageQuery '" + U2W(cur) + L"' expected '" + dt.spoof + L"' (original '" + dt.orig + L"')";
+            }
+            bool pass = applied && all;
+            st[L_DISK] = pass ? ST_PASS : ST_FAIL;
+            prv[L_DISK] = pass ? Ellipsis(prof.lastDisks[0].spoof, 30) : L"not spoofed";
+            det[L_DISK] = d;
+        }
+    }
+    // MAC
+    {
+        if (prof.nics.empty()) {
+            st[L_MAC] = ST_NA; prv[L_MAC] = L"no adapter found"; det[L_MAC] = L"MAC Address    : no adapter found";
+        } else {
+            auto live = EnumLiveNics();
+            bool regAll = true, liveMatchAny = false; std::wstring d = L"MAC Address    : ";
+            for (size_t i = 0; i < prof.nics.size(); i++) {
+                auto& n = prof.nics[i];
+                std::wstring path = std::wstring(kNicBase) + L"\\" + n.key;
+                std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
+                bool regEq = rb && _wcsicmp(NormMac(got).c_str(), NormMac(n.spoofMac).c_str()) == 0;
+                if (!regEq) regAll = false;
+                std::wstring liveMac = L"(not live)";
+                for (auto& a : live) if (!n.guid.empty() && _wcsicmp(a.guid.c_str(), n.guid.c_str()) == 0) {
+                    liveMac = NormMac(a.mac);
+                    if (_wcsicmp(liveMac.c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatchAny = true;
+                }
+                if (i) d += L" | ";
+                d += n.desc + L": registry '" + got + L"' expected '" + n.spoofMac + L"' live " + liveMac;
+            }
+            bool pass = applied && regAll && liveMatchAny;
+            st[L_MAC] = pass ? ST_PASS : ST_FAIL;
+            prv[L_MAC] = pass ? prof.nics[0].spoofMac : L"not active";
+            det[L_MAC] = d;
+        }
+    }
+    // Registry ID
+    {
+        std::wstring g1, g2, g3, g4, g5;
+        RegGetStr(kRegMg, L"MachineGuid", g1); RegGetStr(kRegPi, L"ProductId", g2); RegGetStr(kRegHp, L"HwProfileGuid", g3);
+        RegGetStr(kRegMi, L"MachineId", g4); RegGetStr(kRegGpu, L"AdapterUUID", g5);
+        bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid;
+        st[L_REG] = pass ? ST_PASS : ST_FAIL;
+        prv[L_REG] = pass ? L"MachineGuid " + prof.lastMachineGuid.substr(0, 8) + L"\u2026" : L"mismatch";
+        det[L_REG] = L"Registry ID    : MachineGuid '" + g1 + L"' expected '" + prof.lastMachineGuid + L"' | ProductId '" + g2 + L"' expected '" + prof.lastProductId +
+            L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'";
+    }
+    // TPM
+    {
+        if (!prof.origTpmPresent) { st[L_TPM] = ST_NA; prv[L_TPM] = L"not present"; det[L_TPM] = L"TPM Presence   : not present on this system"; }
+        else {
+            DWORD got = 0xFFFFFFFF; bool rb = RegGetDword(kRegTpm, L"Start", got);
+            bool pass = applied && rb && got == 0;
+            st[L_TPM] = pass ? ST_PASS : ST_FAIL;
+            prv[L_TPM] = pass ? L"hidden (Start=0)" : L"visible";
+            det[L_TPM] = L"TPM Presence   : Start readback " + std::to_wstring(rb ? got : 0xFFFFFFFF) + L" expected 0 (original " + std::to_wstring(prof.origTpmStart) + L")";
+        }
+    }
+    // KASLR
+    if (kaslrOk) { st[L_KASLR] = ST_PASS; prv[L_KASLR] = HexW(kbase); det[L_KASLR] = L"Kernel Base    : " + HexW(kbase) + L" (KASLR resolved, image verified)"; }
+    else { st[L_KASLR] = ST_FAIL; prv[L_KASLR] = kup ? L"unresolved" : L"kernel layer unavailable (code " + std::to_wstring(kl.lastCode) + L")"; det[L_KASLR] = L"Kernel Base    : unavailable"; }
+    // Physical map
+    if (physRead) { st[L_PHYSMAP] = ST_PASS; prv[L_PHYSMAP] = L"table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" B)"; det[L_PHYSMAP] = L"Physical Map   : SMBIOS table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" bytes)"; }
+    else { st[L_PHYSMAP] = ST_FAIL; prv[L_PHYSMAP] = kup ? L"table not found" : L"unavailable"; det[L_PHYSMAP] = L"Physical Map   : unavailable"; }
+
+    int pass = 0, fail = 0, na = 0;
+    for (int i = 0; i < L_COUNT; i++) { ui->OnLayer(i, st[i], prv[i]); ui->OnDetail(det[i]); if (st[i] == ST_PASS) pass++; else if (st[i] == ST_FAIL) fail++; else na++; }
+    if (!applied) ui->OnLog(L"profile shows no applied spoof \u2014 values compared against last targets");
+    ui->OnSummary(fail == 0 ? L"All layers PASS" : (std::to_wstring(fail) + L" layers failed \u2014 see details"));
+    ui->OnLog(L"verification complete: " + std::to_wstring(pass) + L" passed, " + std::to_wstring(fail) + L" failed, " + std::to_wstring(na) + L" not applicable");
+    return fail;
+}
+
+// ======================= REVERT =======================
+static bool BootTaskInstalled() { return RunHidden(L"schtasks.exe /Query /TN " + std::wstring(kTaskName), 15000); }
+
+static int DoRevert(UiSink* ui) {
+    ui->OnDetail(L"", true);
+    for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_PENDING, L"reverting\u2026");
+    ui->OnSummary(L"Reverting\u2026");
+    ui->OnLog(L"revert started");
+    Prof prof;
+    if (!LoadProfileFile(kProfPath, prof)) {
+        ui->OnLog(L"no saved profile \u2014 nothing to revert");
+        for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_NA, L"no profile");
+        ui->OnSummary(L"Nothing to revert");
+        return 0;
+    }
+    int pass = 0, fail = 0;
+    auto chkStr = [&](const wchar_t* label, const wchar_t* path, const wchar_t* name, const std::wstring& exp) {
+        bool ok = RegSetStr(path, name, exp); std::wstring got; bool rb = RegGetStr(path, name, got);
+        bool good = ok && rb && got == exp; good ? pass++ : fail++;
+        ui->OnDetail(std::wstring(L"Restore ") + label + L": \u2192 '" + exp + L"'  (" + (good ? L"restored" : L"failed") + L")");
+    };
+    if (!prof.origMachineGuid.empty()) chkStr(L"MachineGuid", kRegMg, L"MachineGuid", prof.origMachineGuid);
+    if (!prof.origProductId.empty()) chkStr(L"ProductId", kRegPi, L"ProductId", prof.origProductId);
+    if (!prof.origHwProfileGuid.empty()) chkStr(L"HwProfileGuid", kRegHp, L"HwProfileGuid", prof.origHwProfileGuid);
+    if (!prof.origMachineId.empty()) chkStr(L"MachineId", kRegMi, L"MachineId", prof.origMachineId);
+    if (prof.origTpmPresent) {
+        bool ok = RegSetDword(kRegTpm, L"Start", prof.origTpmStart); DWORD got = 0; bool rb = RegGetDword(kRegTpm, L"Start", got);
+        bool good = ok && rb && got == prof.origTpmStart; good ? pass++ : fail++;
+        ui->OnDetail(L"Restore TPM.Start: \u2192 " + std::to_wstring(prof.origTpmStart) + L"  (" + (good ? L"restored" : L"failed") + L")");
+    } else ui->OnDetail(L"Restore TPM.Start: original absent \u2014 skipped");
+    if (prof.origAdapterUuidPresent) chkStr(L"GPU.AdapterUUID", kRegGpu, L"AdapterUUID", prof.origAdapterUuid);
+    else {
+        std::wstring got; bool present = RegGetStr(kRegGpu, L"AdapterUUID", got);
+        bool okDel = present ? RegDelVal(kRegGpu, L"AdapterUUID") : true;
+        bool still = RegGetStr(kRegGpu, L"AdapterUUID", got);
+        bool good = okDel && !still; good ? pass++ : fail++;
+        ui->OnDetail(L"Restore GPU.AdapterUUID: \u2192 (absent originally)  (" + std::wstring(good ? L"restored" : L"failed") + L")");
+    }
+    std::vector<std::wstring> touched;
+    for (auto& n : prof.nics) {
+        std::wstring path = std::wstring(kNicBase) + L"\\" + n.key;
+        bool good = false;
+        if (n.hadNetAddr) {
+            bool ok = RegSetStr(path.c_str(), L"NetworkAddress", n.netAddr); std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
+            good = ok && rb && got == n.netAddr;
+            ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress \u2192 '" + n.netAddr + L"'  (" + (good ? L"restored" : L"failed") + L")");
+        } else {
+            std::wstring got; bool present = RegGetStr(path.c_str(), L"NetworkAddress", got);
+            bool okDel = present ? RegDelVal(path.c_str(), L"NetworkAddress") : true;
+            bool still = RegGetStr(path.c_str(), L"NetworkAddress", got);
+            good = okDel && !still;
+            ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress \u2192 (absent originally)  (" + std::wstring(good ? L"restored" : L"failed") + L")");
+        }
+        good ? pass++ : fail++;
+        touched.push_back(n.key);
+    }
+    if (!prof.origSmbiosReg.empty()) {
+        bool ok = RegSetBin(kRegSmb, L"SMBiosData", prof.origSmbiosReg);
+        std::vector<uint8_t> got; bool rb = RegGetBin(kRegSmb, L"SMBiosData", got);
+        bool good = ok && rb && got == prof.origSmbiosReg; good ? pass++ : fail++;
+        ui->OnDetail(L"Restore SMBIOS registry data: " + std::to_wstring(prof.origSmbiosReg.size()) + L" bytes  (" + (good ? L"restored" : L"failed") + L")");
+    } else ui->OnDetail(L"Restore SMBIOS registry data: no original saved \u2014 skipped");
+    ui->OnLog(L"persistent values restored: " + std::to_wstring(pass) + L"/" + std::to_wstring(pass + fail));
+    if (!touched.empty()) { ui->OnLog(L"restarting network adapters"); RestartAdaptersForKeys(touched, 4000); }
+    bool hadTask = BootTaskInstalled();
+    if (hadTask) {
+        RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kTaskName) + L" /F", 15000);
+        bool still = BootTaskInstalled();
+        if (still) { fail++; ui->OnDetail(L"Boot task: removal failed"); } else { pass++; ui->OnDetail(L"Boot task: removed"); ui->OnLog(L"boot task removed"); }
+    } else ui->OnDetail(L"Boot task: not installed");
+    prof.applied = false;
+    SaveProfile(prof);
+    for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_NA, L"reverted");
+    ui->OnLog(L"revert complete: " + std::to_wstring(pass) + L"/" + std::to_wstring(pass + fail) + L" items restored");
+    ui->OnLog(L"note: memory-resident values are cleared on restart");
+    ui->OnSummary(fail == 0 ? (L"Reverted \u2014 " + std::to_wstring(pass) + L"/" + std::to_wstring(pass + fail) + L" restored") : (std::to_wstring(fail) + L" revert items failed \u2014 see details"));
+    return fail;
+}
+
+// ======================= BOOT TASK =======================
+static bool InstallBootTask() {
+    CreateDirectoryW(kDataDir, nullptr);
+    Prof prof; bool created = false;
+    if (!EnsureProfile(prof, created)) return false;
+    wchar_t exe[MAX_PATH] = L""; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dstExe = std::wstring(kDataDir) + L"\\spufme.exe";
+    if (_wcsicmp(exe, dstExe.c_str()) != 0) { if (!CopyFileW(exe, dstExe.c_str(), FALSE)) return false; }
+    std::wstring dstProf = std::wstring(kDataDir) + L"\\profile.bin";
+    if (_wcsicmp(kProfPath, dstProf.c_str()) != 0) { if (!CopyFileW(kProfPath, dstProf.c_str(), FALSE)) return false; }
+    std::wstring dstCmd = std::wstring(kDataDir) + L"\\boot.cmd";
+    std::string cmd = W2U(L"@echo off\r\n\"" + dstExe + L"\" --boot > \"" + std::wstring(kDataDir) + L"\\boot.log\" 2>&1\r\n");
+    FILE* f = _wfopen(dstCmd.c_str(), L"wb"); if (!f) return false; fwrite(cmd.data(), 1, cmd.size(), f); fclose(f);
+    std::wstring create = L"schtasks.exe /Create /TN " + std::wstring(kTaskName) + L" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"cmd.exe /c " + dstCmd + L"\" /F";
+    bool sc = RunHidden(create, 30000);
+    return sc && BootTaskInstalled();
+}
+static bool UninstallBootTask() {
+    RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kTaskName) + L" /F", 20000);
+    return !BootTaskInstalled();
+}

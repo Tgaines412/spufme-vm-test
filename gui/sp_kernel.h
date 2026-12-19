@@ -1,0 +1,296 @@
+// sp_kernel.h — kernel layer (embedded encrypted payload, random service name, kread/kwrite,
+// KASLR resolution, module walk, physical map, disk serial patch). No user-facing names here.
+#pragma once
+#include "sp_common.h"
+
+#pragma pack(push, 8)
+struct MsrPacket { uint32_t op; uint32_t msr; uint64_t value; };
+struct MapPacket { uint32_t iftype; uint32_t bus; uint64_t addr; uint32_t space; uint32_t length; };
+struct CopyPacket { uint64_t dst; uint64_t src; uint32_t size; uint32_t pad; };
+#pragma pack(pop)
+
+static bool IsKernelVa(uint64_t va) { return (va >> 48) == 0xFFFF && va != 0xFFFFFFFFFFFFFFFFULL; }
+static bool IsPoolVa(uint64_t va) { return va >= 0xFFFF800000000000ULL && va < 0xFFFFF00000000000ULL; }
+
+static bool KRead(HANDLE dev, uint64_t va, void* dst, uint32_t size) {
+    CopyPacket in{}; in.dst = (uint64_t)(uintptr_t)dst; in.src = va; in.size = size;
+    uint8_t out[24]; DWORD ret = 0; SetLastError(0);
+    return DeviceIoControl(dev, 0xC3502808, &in, sizeof(in), out, sizeof(out), &ret, nullptr) != 0;
+}
+static bool KWrite(HANDLE dev, uint64_t va, const void* src, uint32_t size) {
+    CopyPacket in{}; in.dst = va; in.src = (uint64_t)(uintptr_t)src; in.size = size;
+    uint8_t out[24]; DWORD ret = 0; SetLastError(0);
+    return DeviceIoControl(dev, 0xC3502808, &in, sizeof(in), out, sizeof(out), &ret, nullptr) != 0;
+}
+static bool KRead64(HANDLE dev, uint64_t va, uint64_t& v) { v = 0; if (!IsKernelVa(va)) return false; return KRead(dev, va, &v, 8); }
+static bool KRead32(HANDLE dev, uint64_t va, uint32_t& v) { v = 0; if (!IsKernelVa(va)) return false; return KRead(dev, va, &v, 4); }
+static uint64_t ReadMsr(HANDLE dev, uint32_t msr) {
+    MsrPacket in{}; in.op = 1; in.msr = msr; uint8_t out[16] = {}; DWORD ret = 0;
+    if (!DeviceIoControl(dev, 0xC3502580, &in, 16, out, 16, &ret, nullptr)) return 0;
+    uint64_t v = 0; memcpy(&v, out + 8, 8); return v;
+}
+static uint64_t MapPhys(HANDLE dev, uint64_t phys, uint32_t len, DWORD& errOut) {
+    MapPacket in{}; in.iftype = 0; in.bus = 0; in.addr = phys; in.space = 0; in.length = len;
+    uint8_t out[24] = {}; DWORD ret = 0; SetLastError(0);
+    BOOL ok = DeviceIoControl(dev, 0xC3502004, &in, sizeof(in), out, sizeof(out), &ret, nullptr);
+    errOut = ok ? 0 : GetLastError();
+    uint64_t va = 0; if (ok) memcpy(&va, out, 8);
+    return ok ? va : 0;
+}
+static bool UnmapPhys(HANDLE dev, uint64_t va) {
+    uint8_t out[8]; DWORD ret = 0;
+    return DeviceIoControl(dev, 0xC3502008, &va, 8, out, 8, &ret, nullptr) != 0;
+}
+struct ModInfo { std::wstring name; uint64_t base = 0; uint32_t size = 0; };
+static std::vector<ModInfo> WalkModules(HANDLE dev, uint64_t kbase) {
+    std::vector<ModInfo> mods; uint64_t head = kbase + 0xEF5230, flink = 0;
+    if (!KRead64(dev, head, flink)) return mods;
+    uint64_t cur = flink;
+    for (int i = 0; i < 1024 && cur && cur != head && IsKernelVa(cur); i++) {
+        uint8_t ent[0x70];
+        if (!KRead(dev, cur, ent, sizeof(ent))) break;
+        uint64_t next = *(uint64_t*)(ent + 0x00), dllBase = *(uint64_t*)(ent + 0x30);
+        uint32_t sz = *(uint32_t*)(ent + 0x40);
+        uint16_t nl = *(uint16_t*)(ent + 0x58); uint64_t nb = *(uint64_t*)(ent + 0x60);
+        std::wstring name;
+        if (nl > 0 && nl <= 128 && IsKernelVa(nb)) { wchar_t wb[66] = {}; if (KRead(dev, nb, wb, nl)) name.assign(wb, nl / 2); }
+        ModInfo m; m.name = name; m.base = dllBase; m.size = sz; mods.push_back(m);
+        cur = next;
+    }
+    return mods;
+}
+
+// device path built at runtime (never stored as plain text)
+static std::wstring DevicePath() {
+    static const uint8_t e[8] = { 0x06, 0x06, 0x74, 0x06, 0x1F, 0x0E, 0x13, 0x15 };
+    wchar_t w[9]; for (int i = 0; i < 8; i++) w[i] = (wchar_t)(e[i] ^ 0x5A); w[8] = 0;
+    return std::wstring(w, 8);
+}
+
+// Embedded payload: RCDATA 101 = [shareA 32][shareB 32][salt 32][len u32][ciphertext].
+// Key is reconstructed at runtime: R = shareA ^ shareB ^ SHA256(tag1||salt); stream = SHA256-CTR(SHA256(R||salt||tag2)).
+static bool LoadPayload(std::vector<uint8_t>& out) {
+    HRSRC rs = FindResourceW(nullptr, MAKEINTRESOURCEW(101), RT_RCDATA);
+    if (!rs) return false;
+    DWORD sz = SizeofResource(nullptr, rs); HGLOBAL hg = LoadResource(nullptr, rs);
+    if (!hg || sz < 104) return false;
+    const uint8_t* p = (const uint8_t*)LockResource(hg); if (!p) return false;
+    const uint8_t* shA = p; const uint8_t* shB = p + 32; const uint8_t* salt = p + 64;
+    uint32_t n = 0; memcpy(&n, p + 96, 4);
+    if ((uint64_t)100 + n > sz || n < 0x100) return false;
+    const uint8_t* ct = p + 100;
+    static const char kTag1[] = "SpufmeRuntime-v1";
+    static const char kTag2[] = "spufme-blob-v1";
+    std::vector<uint8_t> buf(kTag1, kTag1 + sizeof(kTag1) - 1);
+    buf.insert(buf.end(), salt, salt + 32);
+    uint8_t m[32]; if (!Sha256(buf.data(), buf.size(), m)) return false;
+    uint8_t R[32]; for (int i = 0; i < 32; i++) R[i] = shA[i] ^ shB[i] ^ m[i];
+    std::vector<uint8_t> kbuf(R, R + 32); kbuf.insert(kbuf.end(), salt, salt + 32);
+    kbuf.insert(kbuf.end(), kTag2, kTag2 + sizeof(kTag2) - 1);
+    uint8_t RK[32]; if (!Sha256(kbuf.data(), kbuf.size(), RK)) return false;
+    out.resize(n);
+    uint8_t blk[36]; memcpy(blk, RK, 32);
+    for (uint32_t off = 0, ctr = 0; off < n; ctr++) {
+        memcpy(blk + 32, &ctr, 4); uint8_t ks[32]; if (!Sha256(blk, 36, ks)) return false;
+        for (uint32_t i = 0; i < 32 && off < n; i++, off++) out[off] = ct[off] ^ ks[i];
+    }
+    SecureZeroMemory(R, 32); SecureZeroMemory(RK, 32); SecureZeroMemory(m, 32);
+    SecureZeroMemory(buf.data(), buf.size()); SecureZeroMemory(kbuf.data(), kbuf.size()); SecureZeroMemory(blk, sizeof(blk));
+    return out.size() >= 2 && out[0] == 'M' && out[1] == 'Z';
+}
+
+// ---------------- kernel layer lifecycle ----------------
+struct KernelLayer {
+    std::wstring svcName, tmpPath;
+    HANDLE dev = INVALID_HANDLE_VALUE;
+    uint64_t ntBase = 0;
+    uint32_t lastCode = 0;
+
+    bool Load() {
+        lastCode = 0;
+        std::vector<uint8_t> img;
+        if (!LoadPayload(img)) { lastCode = 0xE001; return false; }
+        wchar_t tb[MAX_PATH]; DWORD tn = GetTempPathW(MAX_PATH, tb);
+        if (!tn) { SecureZeroMemory(img.data(), img.size()); lastCode = 0xE002; return false; }
+        std::wstring rnd = RandHexW(12, false);
+        tmpPath = std::wstring(tb) + L"s" + rnd + L".tmp";
+        svcName = L"Spufme" + RandNameSuffix(8);
+        HANDLE f = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) { SecureZeroMemory(img.data(), img.size()); lastCode = 0xE003; return false; }
+        DWORD wr = 0; BOOL wok = WriteFile(f, img.data(), (DWORD)img.size(), &wr, nullptr) && wr == img.size();
+        FlushFileBuffers(f); CloseHandle(f);
+        SecureZeroMemory(img.data(), img.size());
+        if (!wok) { DeleteFileW(tmpPath.c_str()); tmpPath.clear(); lastCode = 0xE004; return false; }
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+        if (!scm) { lastCode = GetLastError(); DeleteFileW(tmpPath.c_str()); tmpPath.clear(); svcName.clear(); return false; }
+        SC_HANDLE h = CreateServiceW(scm, svcName.c_str(), svcName.c_str(), SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+                                     SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, tmpPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+        if (!h) {
+            lastCode = GetLastError(); CloseServiceHandle(scm);
+            DeleteFileW(tmpPath.c_str()); tmpPath.clear(); svcName.clear();
+            return false;
+        }
+        BOOL sok = StartServiceW(h, 0, nullptr); DWORD se = sok ? 0 : GetLastError();
+        CloseServiceHandle(h);
+        if (!sok && se != ERROR_SERVICE_ALREADY_RUNNING) {
+            lastCode = se; CloseServiceHandle(scm);
+            Unload();
+            return false;
+        }
+        // the loader has read the image: remove the temporary file right away
+        for (int i = 0; i < 40; i++) { if (DeleteFileW(tmpPath.c_str())) break; Sleep(25); }
+        CloseServiceHandle(scm);
+        dev = CreateFileW(DevicePath().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (dev == INVALID_HANDLE_VALUE) { lastCode = GetLastError(); Unload(); return false; }
+        return true;
+    }
+
+    void Unload() {
+        if (dev != INVALID_HANDLE_VALUE) { CloseHandle(dev); dev = INVALID_HANDLE_VALUE; }
+        if (!svcName.empty()) {
+            SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+            if (scm) {
+                SC_HANDLE h = OpenServiceW(scm, svcName.c_str(), SERVICE_ALL_ACCESS);
+                if (h) {
+                    SERVICE_STATUS st{};
+                    ControlService(h, SERVICE_CONTROL_STOP, &st);
+                    for (int i = 0; i < 80; i++) {
+                        SERVICE_STATUS_PROCESS ssp{}; DWORD need = 0;
+                        if (!QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &need)) break;
+                        if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+                        Sleep(50);
+                    }
+                    DeleteService(h);
+                    CloseServiceHandle(h);
+                }
+                CloseServiceHandle(scm);
+            }
+            std::wstring key = L"SYSTEM\\CurrentControlSet\\Services\\" + svcName;
+            for (int i = 0; i < 60; i++) {
+                if (!RegKeyExists(key.c_str())) break;
+                if (i == 25) RegDeleteTreeW(HKEY_LOCAL_MACHINE, key.c_str());
+                Sleep(50);
+            }
+        }
+        if (!tmpPath.empty()) {
+            for (int i = 0; i < 20; i++) { if (DeleteFileW(tmpPath.c_str())) break; Sleep(25); }
+            if (GetFileAttributesW(tmpPath.c_str()) != INVALID_FILE_ATTRIBUTES) MoveFileExW(tmpPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+        svcName.clear(); tmpPath.clear(); ntBase = 0;
+    }
+
+    // Resolve kernel base via LSTAR -> KiSystemCall64; verifies MZ.
+    bool ResolveBase() {
+        if (dev == INVALID_HANDLE_VALUE) return false;
+        uint64_t lstar = ReadMsr(dev, 0xC0000082);
+        if (lstar < 0xFFFF800000000000ULL) return false;
+        uint64_t kbase = lstar - 0x6B8C40ULL;
+        uint8_t hdr[64] = {};
+        if (!KRead(dev, kbase, hdr, sizeof(hdr)) || *(uint16_t*)hdr != 0x5A4D) return false;
+        ntBase = kbase; return true;
+    }
+};
+
+// ---------------- disk serial (verified path: LUN extension Identity.SerialNumber buffer) ----------------
+#ifndef SystemExtendedHandleInformation
+#define SystemExtendedHandleInformation 64
+#endif
+struct HandleEntryEx {
+    void* Object; ULONG_PTR UniqueProcessId; ULONG_PTR HandleValue; ULONG GrantedAccess;
+    USHORT CreatorBackTraceIndex; USHORT ObjectTypeIndex; ULONG HandleAttributes; ULONG Reserved;
+};
+typedef LONG (WINAPI* pNtQSI)(ULONG, PVOID, ULONG, PULONG);
+static uint64_t FindFileObject(HANDLE h) {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    auto q = (pNtQSI)GetProcAddress(nt, "NtQuerySystemInformation");
+    if (!q) return 0;
+    ULONG sz = 1 << 20; std::vector<uint8_t> buf;
+    for (int tries = 0; tries < 8; tries++) {
+        buf.resize(sz); ULONG need = 0;
+        LONG st = q(SystemExtendedHandleInformation, buf.data(), sz, &need);
+        if (st == 0) break;
+        if ((ULONG)st == 0xC0000004) { sz = need ? need + 0x10000 : sz * 2; if (sz > (128u << 20)) return 0; continue; }
+        return 0;
+    }
+    auto* hdr = (ULONG_PTR*)buf.data(); ULONG_PTR n = hdr[0];
+    auto* e = (HandleEntryEx*)(buf.data() + 2 * sizeof(ULONG_PTR));
+    ULONG_PTR mypid = (ULONG_PTR)GetCurrentProcessId(), hv = (ULONG_PTR)h;
+    for (ULONG_PTR i = 0; i < n; i++) if (e[i].UniqueProcessId == mypid && e[i].HandleValue == hv) return (uint64_t)(uintptr_t)e[i].Object;
+    return 0;
+}
+static bool SerialQuery(HANDLE h, std::string& out) {
+    STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+    BYTE buf[1024] = {}; DWORD ret = 0;
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf, sizeof(buf), &ret, nullptr)) return false;
+    if (ret < sizeof(STORAGE_DEVICE_DESCRIPTOR)) return false;
+    auto* d = (STORAGE_DEVICE_DESCRIPTOR*)buf;
+    if (!d->SerialNumberOffset || d->SerialNumberOffset >= ret) return false;
+    out.assign((char*)buf + d->SerialNumberOffset);
+    return true;
+}
+static std::string DiskSerialProp(HANDLE h) {
+    STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+    BYTE buf[1024] = {}; DWORD ret = 0;
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf, sizeof(buf), &ret, nullptr)) return "";
+    if (ret < sizeof(STORAGE_DEVICE_DESCRIPTOR)) return "";
+    auto* d = (STORAGE_DEVICE_DESCRIPTOR*)buf;
+    if (!d->SerialNumberOffset || d->SerialNumberOffset >= ret) return "";
+    return std::string((char*)buf + d->SerialNumberOffset);
+}
+static std::string DiskSerialAt(int drive) {
+    wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", drive);
+    HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return "";
+    std::string s = DiskSerialProp(h); CloseHandle(h); return s;
+}
+// _RAID_UNIT_EXTENSION.Identity (_STOR_IDENTITY at +0x70): SerialNumber _STRING at +0x78 (Length u16, MaxLength u16), Buffer ptr at +0x80.
+static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std::string& orig, const std::string& spoof) {
+    uint8_t d[0x60];
+    if (!KRead(dev, devObj, d, sizeof(d))) return false;
+    uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) return false;
+    uint16_t slen = 0; uint64_t sbuf = 0;
+    if (!KRead(dev, ext + 0x78, &slen, 2)) return false;
+    if (!KRead64(dev, ext + 0x80, sbuf)) return false;
+    if (slen == 0 || slen >= 0x200 || !IsPoolVa(sbuf)) return false;
+    std::vector<uint8_t> sb(slen, 0);
+    if (!KRead(dev, sbuf, sb.data(), slen)) return false;
+    std::string cur((const char*)sb.data(), slen);
+    if (TrimSp(cur) != orig) return false;
+    std::string rep = spoof; while (rep.size() < slen) rep.push_back(' ');
+    if (rep.size() > slen) rep.resize(slen);
+    if (!KWrite(dev, sbuf, rep.data(), slen)) return false;
+    std::string after;
+    if (SerialQuery(h, after) && TrimSp(after) == spoof) return true;
+    KWrite(dev, sbuf, cur.data(), slen);
+    return false;
+}
+static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, const std::string& spoof) {
+    uint64_t fobj = FindFileObject(h); if (!IsKernelVa(fobj)) return false;
+    uint8_t fo[0x40]; if (!KRead(dev, fobj, fo, sizeof(fo))) return false;
+    uint64_t dobj = *(uint64_t*)(fo + 0x08); if (!IsKernelVa(dobj)) return false;
+    uint8_t d[0x60]; if (!KRead(dev, dobj, d, sizeof(d))) return false;
+    uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) return false;
+    uint64_t lowerPdo = 0; if (!KRead64(dev, ext + 0x200, lowerPdo) || !IsKernelVa(lowerPdo)) return false;
+    if (PatchUnitExtSerial(dev, h, lowerPdo, orig, spoof)) return true;
+    uint8_t p[0x60];
+    if (KRead(dev, lowerPdo, p, sizeof(p))) {
+        uint64_t att = *(uint64_t*)(p + 0x18);
+        if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, spoof)) return true;
+        // last resort: cached serial bytes inside the lower PDO extension
+        uint64_t pe = *(uint64_t*)(p + 0x40);
+        std::vector<uint8_t> eb(0x2000, 0);
+        if (IsKernelVa(pe) && KRead(dev, pe, eb.data(), (uint32_t)eb.size())) {
+            std::string needle = orig; needle.push_back('\0'); std::string rep = spoof; rep.push_back('\0');
+            for (size_t k = 0; k + needle.size() <= eb.size(); k++) {
+                if (memcmp(&eb[k], needle.data(), needle.size()) == 0) {
+                    if (KWrite(dev, pe + k, rep.data(), (uint32_t)rep.size())) {
+                        std::string after;
+                        if (SerialQuery(h, after) && TrimSp(after) == spoof) return true;
+                        KWrite(dev, pe + k, orig.data(), (uint32_t)orig.size());
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}

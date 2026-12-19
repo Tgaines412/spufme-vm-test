@@ -1,0 +1,606 @@
+// spufme_gui.cpp — Spufme single-window GUI (dark, DPI aware) + headless boot mode.
+#include "sp_actions.h"
+#include <shellapi.h>
+
+// ---------------- control IDs ----------------
+#define ID_APPLY 1001
+#define ID_VERIFY 1002
+#define ID_REVERT 1003
+#define ID_BOOT 1004
+#define ID_EXIT 1005
+#define ID_DETAILS 1006
+#define ID_LOG 1007
+#define ID_TITLE 2001
+#define ID_SUBTITLE 2002
+#define ID_PILL0 2010
+#define ID_BANNER 2020
+#define ID_SUMMARY 2030
+#define ID_ROW_BASE 2100
+#define ID_DETAILS_EDIT 2200
+#define ID_LOG_EDIT 2201
+
+// ---------------- worker -> UI messages ----------------
+#define WM_APP_LAYER (WM_APP + 1)
+#define WM_APP_DETAIL (WM_APP + 2)
+#define WM_APP_LOG (WM_APP + 3)
+#define WM_APP_SUMMARY (WM_APP + 4)
+#define WM_APP_BANNER (WM_APP + 5)
+#define WM_APP_BOOTSTATE (WM_APP + 6)
+#define WM_APP_DONE (WM_APP + 7)
+
+// ---------------- colors ----------------
+static const COLORREF C_BG = RGB(13, 15, 20);
+static const COLORREF C_ROW = RGB(23, 27, 35);
+static const COLORREF C_ROW_FLASH = RGB(28, 48, 84);
+static const COLORREF C_TEXT = RGB(232, 236, 242);
+static const COLORREF C_MUTED = RGB(139, 148, 163);
+static const COLORREF C_GREEN = RGB(74, 200, 100);
+static const COLORREF C_RED = RGB(248, 92, 84);
+static const COLORREF C_GREY = RGB(122, 130, 144);
+static const COLORREF C_AMBER = RGB(214, 160, 48);
+static const COLORREF C_ACCENT = RGB(37, 99, 235);
+static const COLORREF C_ACCENT_HI = RGB(59, 130, 246);
+static const COLORREF C_ACCENT_PR = RGB(29, 78, 216);
+static const COLORREF C_ACCENT_DIS = RGB(43, 56, 82);
+static const COLORREF C_BTN = RGB(33, 38, 49);
+static const COLORREF C_BTN_PR = RGB(24, 28, 37);
+static const COLORREF C_BTN_BORDER = RGB(62, 70, 86);
+static const COLORREF C_BTN_TEXT = RGB(224, 230, 238);
+static const COLORREF C_BANNER_BG = RGB(127, 29, 29);
+static const COLORREF C_BANNER_FG = RGB(254, 226, 226);
+static const COLORREF C_EDIT_BG = RGB(9, 11, 15);
+static const COLORREF C_EDIT_FG = RGB(201, 209, 217);
+static const COLORREF C_LINK = RGB(125, 170, 255);
+
+static const wchar_t* kBannerText = L"Kernel layer unavailable on this machine \u2014 spoof will be partial. Do not launch game.";
+static const wchar_t* kGameProcs[] = {
+    L"EasyAntiCheat.exe", L"EasyAntiCheat_EOS.exe", L"BEService.exe", L"BEService_x64.exe", L"vgc.exe", L"vgtray.exe",
+    L"FaceitClient.exe", L"GameMon.des", L"GameGuard.des", L"xigncode.exe", L"PnkBstra.exe", L"PnkBstrA.exe", L"PnkBstrB.exe",
+    L"r5apex.exe", L"r5apex_dx12.exe", L"valorant.exe", L"VALORANT-Win64-Shipping.exe", L"cs2.exe", L"FortniteClient-Win64-Shipping.exe",
+    L"FortniteClient-Win64-Shipping_EAC.exe", L"RustClient.exe", L"TslGame.exe", L"GTA5.exe", L"RDR2.exe", L"destiny2.exe",
+    L"cod.exe", L"ModernWarfare.exe", L"DeadByDaylight-Win64-Shipping.exe", L"EscapeFromTarkov.exe", L"ArenaBreakout-Win64-Shipping.exe",
+    L"TheFinals.exe", L"MarvelRivals.exe", L"Overwatch.exe", L"PUBG_Steam.exe", L"TarkovArena.exe", L"DeltaForceClient-Win64-Shipping.exe",
+    L"WutheringWaves.exe"
+};
+
+static HINSTANCE g_inst = nullptr;
+static HWND g_hwnd = nullptr;
+static int g_dpi = 96;
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static HFONT g_fTitle, g_fSub, g_fPill, g_fBtn, g_fBtnBig, g_fBtnSmall, g_fSummary, g_fRowBadge, g_fRowName, g_fRowVal, g_fEdit;
+static HBRUSH g_brBg, g_brRow, g_brRowFlash, g_brEdit, g_brBanner;
+
+static HWND g_title, g_sub, g_pill[4], g_banner, g_summary;
+static HWND g_btnApply, g_btnVerify, g_btnRevert, g_btnBoot, g_btnExit, g_btnDetails, g_btnLog;
+static HWND g_editDetails, g_editLog;
+static HWND g_rowBadge[L_COUNT], g_rowName[L_COUNT], g_rowPrev[L_COUNT];
+static RECT g_rcRow[L_COUNT];
+static int g_rowSt[L_COUNT];
+static std::wstring g_rowPv[L_COUNT];
+static uint64_t g_rowFlash[L_COUNT];
+static int g_pillSt[4] = { 1, 1, 1, 1 };
+
+struct PreflightState {
+    bool admin = false, hvci = false, sb = false, game = false;
+    bool Pass() const { return admin && !hvci && !sb && !game; }
+} g_pf;
+
+static bool g_busy = false, g_bannerKernel = false, g_bannerShown = false, g_detailsVis = true, g_logVis = true, g_bootInstalled = false, g_firstTick = true;
+static COLORREF g_summaryColor = C_MUTED;
+static std::wstring g_summaryText;
+static int g_pendTick = 0;
+
+// ---------------- small helpers ----------------
+static COLORREF BadgeColor(int st) {
+    switch (st) { case ST_PASS: return C_GREEN; case ST_FAIL: return C_RED; case ST_NA: return C_GREY; default: return C_AMBER; }
+}
+static void SetCtlText(HWND h, const std::wstring& t) {
+    if (!h) return;
+    wchar_t cur[512]; int n = GetWindowTextW(h, cur, 512); std::wstring cs(cur, n < 0 ? 0 : n);
+    if (cs == t) return;
+    SetWindowTextW(h, t.c_str());
+}
+static void AppendEdit(HWND edit, const std::wstring& line) {
+    int len = GetWindowTextLengthW(edit);
+    std::wstring ins = (len > 0 ? L"\r\n" : L"") + line;
+    SendMessageW(edit, EM_SETREADONLY, FALSE, 0);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(edit, EM_REPLACESEL, FALSE, (LPARAM)ins.c_str());
+    SendMessageW(edit, EM_SETREADONLY, TRUE, 0);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+}
+static void ClearEdit(HWND edit) { SetWindowTextW(edit, L""); }
+
+// ---------------- fonts / brushes ----------------
+static HFONT MakeFont(int px, int weight, const wchar_t* face) {
+    return CreateFontW(-MulDiv(px, g_dpi, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+static void CreateFonts() {
+    if (g_fTitle) DeleteObject(g_fTitle); if (g_fSub) DeleteObject(g_fSub); if (g_fPill) DeleteObject(g_fPill);
+    if (g_fBtn) DeleteObject(g_fBtn); if (g_fBtnBig) DeleteObject(g_fBtnBig); if (g_fBtnSmall) DeleteObject(g_fBtnSmall);
+    if (g_fSummary) DeleteObject(g_fSummary); if (g_fRowBadge) DeleteObject(g_fRowBadge); if (g_fRowName) DeleteObject(g_fRowName);
+    if (g_fRowVal) DeleteObject(g_fRowVal); if (g_fEdit) DeleteObject(g_fEdit);
+    g_fTitle = MakeFont(24, FW_SEMIBOLD, L"Segoe UI");
+    g_fSub = MakeFont(11, FW_NORMAL, L"Segoe UI");
+    g_fPill = MakeFont(11, FW_SEMIBOLD, L"Segoe UI Symbol");
+    g_fBtnBig = MakeFont(15, FW_SEMIBOLD, L"Segoe UI");
+    g_fBtn = MakeFont(11, FW_SEMIBOLD, L"Segoe UI");
+    g_fBtnSmall = MakeFont(10, FW_SEMIBOLD, L"Segoe UI");
+    g_fSummary = MakeFont(14, FW_SEMIBOLD, L"Segoe UI");
+    g_fRowBadge = MakeFont(11, FW_BOLD, L"Segoe UI");
+    g_fRowName = MakeFont(11, FW_SEMIBOLD, L"Segoe UI");
+    g_fRowVal = MakeFont(10, FW_NORMAL, L"Segoe UI");
+    g_fEdit = MakeFont(10, FW_NORMAL, L"Consolas");
+}
+static void CreateBrushes() {
+    g_brBg = CreateSolidBrush(C_BG); g_brRow = CreateSolidBrush(C_ROW); g_brRowFlash = CreateSolidBrush(C_ROW_FLASH);
+    g_brEdit = CreateSolidBrush(C_EDIT_BG); g_brBanner = CreateSolidBrush(C_BANNER_BG);
+}
+static void ApplyFonts() {
+    SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fTitle, TRUE);
+    SendMessageW(g_sub, WM_SETFONT, (WPARAM)g_fSub, TRUE);
+    for (int i = 0; i < 4; i++) SendMessageW(g_pill[i], WM_SETFONT, (WPARAM)g_fPill, TRUE);
+    SendMessageW(g_banner, WM_SETFONT, (WPARAM)g_fPill, TRUE);
+    SendMessageW(g_summary, WM_SETFONT, (WPARAM)g_fSummary, TRUE);
+    SendMessageW(g_btnApply, WM_SETFONT, (WPARAM)g_fBtnBig, TRUE);
+    SendMessageW(g_btnVerify, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
+    SendMessageW(g_btnRevert, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
+    SendMessageW(g_btnBoot, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
+    SendMessageW(g_btnExit, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
+    SendMessageW(g_btnDetails, WM_SETFONT, (WPARAM)g_fBtnSmall, TRUE);
+    SendMessageW(g_btnLog, WM_SETFONT, (WPARAM)g_fBtnSmall, TRUE);
+    SendMessageW(g_editDetails, WM_SETFONT, (WPARAM)g_fEdit, TRUE);
+    SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fEdit, TRUE);
+    for (int i = 0; i < L_COUNT; i++) {
+        SendMessageW(g_rowBadge[i], WM_SETFONT, (WPARAM)g_fRowBadge, TRUE);
+        SendMessageW(g_rowName[i], WM_SETFONT, (WPARAM)g_fRowName, TRUE);
+        SendMessageW(g_rowPrev[i], WM_SETFONT, (WPARAM)g_fRowVal, TRUE);
+    }
+}
+
+// ---------------- controls ----------------
+static HWND MkStatic(HWND parent, int id, const wchar_t* text, DWORD style) {
+    return CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, g_inst, nullptr);
+}
+static HWND MkButton(HWND parent, int id, const wchar_t* text) {
+    return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, g_inst, nullptr);
+}
+static void CreateControls(HWND hwnd) {
+    g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    const wchar_t* pl[4] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
+    for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
+    ShowWindow(g_banner, SW_HIDE);
+    g_btnApply = MkButton(hwnd, ID_APPLY, L"Apply Spoof");
+    g_btnVerify = MkButton(hwnd, ID_VERIFY, L"Verify");
+    g_btnRevert = MkButton(hwnd, ID_REVERT, L"Revert");
+    g_btnBoot = MkButton(hwnd, ID_BOOT, L"Install Boot Task");
+    g_btnExit = MkButton(hwnd, ID_EXIT, L"Exit");
+    g_btnDetails = MkButton(hwnd, ID_DETAILS, L"Details \u25B2");
+    g_btnLog = MkButton(hwnd, ID_LOG, L"Log \u25B2");
+    g_summary = MkStatic(hwnd, ID_SUMMARY, L"Starting\u2026", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    for (int i = 0; i < L_COUNT; i++) {
+        g_rowBadge[i] = MkStatic(hwnd, ID_ROW_BASE + i * 3 + 0, L"pending", SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
+        g_rowName[i] = MkStatic(hwnd, ID_ROW_BASE + i * 3 + 1, kLayerNames[i], SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+        g_rowPrev[i] = MkStatic(hwnd, ID_ROW_BASE + i * 3 + 2, L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS);
+    }
+    g_editDetails = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_DETAILS_EDIT, g_inst, nullptr);
+    g_editLog = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL, 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_LOG_EDIT, g_inst, nullptr);
+}
+
+// ---------------- layout ----------------
+static void Layout() {
+    if (!g_hwnd) return;
+    RECT rc; GetClientRect(g_hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    int pad = S(20), y = S(14);
+    MoveWindow(g_title, pad, y, S(190), S(32), TRUE);
+    MoveWindow(g_sub, pad + S(124), y + S(12), W - pad * 2 - S(124), S(20), TRUE);
+    y += S(38);
+    int gap = S(8), pw = (W - 2 * pad - 3 * gap) / 4, ph = S(30);
+    if (pw < 10) pw = 10;
+    for (int i = 0; i < 4; i++) MoveWindow(g_pill[i], pad + i * (pw + gap), y, pw, ph, TRUE);
+    y += ph + S(10);
+    bool showBanner = g_pf.hvci || g_bannerKernel;
+    g_bannerShown = showBanner;
+    if (showBanner) {
+        MoveWindow(g_banner, pad, y, W - 2 * pad, S(30), TRUE);
+        ShowWindow(g_banner, SW_SHOWNA);
+        y += S(30) + S(10);
+    } else ShowWindow(g_banner, SW_HIDE);
+    int bh = S(48), by = y;
+    int applyW = S(220), b2w = S(104), bootW = S(196), exitW = S(86), b2h = S(38), b2y = by + (bh - b2h) / 2;
+    int x = pad;
+    MoveWindow(g_btnApply, x, by, applyW, bh, TRUE); x += applyW + S(12);
+    MoveWindow(g_btnVerify, x, b2y, b2w, b2h, TRUE); x += b2w + S(8);
+    MoveWindow(g_btnRevert, x, b2y, b2w, b2h, TRUE); x += b2w + S(8);
+    MoveWindow(g_btnBoot, x, b2y, bootW, b2h, TRUE); x += bootW + S(8);
+    MoveWindow(g_btnExit, x, b2y, exitW, b2h, TRUE);
+    y += bh + S(12);
+    MoveWindow(g_summary, pad, y, W - 2 * pad, S(26), TRUE);
+    y += S(26) + S(8);
+    int rowStep = S(31), rowH = S(29);
+    for (int i = 0; i < L_COUNT; i++) {
+        int ry = y + i * rowStep;
+        g_rcRow[i] = { pad, ry, W - pad, ry + rowH };
+        int rp = S(10);
+        int bx = pad + rp, nx = bx + S(92), px = nx + S(184);
+        int prw = (W - pad - rp) - px; if (prw < 10) prw = 10;
+        MoveWindow(g_rowBadge[i], bx, ry, S(86), rowH, TRUE);
+        MoveWindow(g_rowName[i], nx, ry, S(178), rowH, TRUE);
+        MoveWindow(g_rowPrev[i], px, ry, prw, rowH, TRUE);
+    }
+    y += L_COUNT * rowStep + S(8);
+    int lh = S(20);
+    MoveWindow(g_btnDetails, pad, y, S(88), lh, TRUE);
+    MoveWindow(g_btnLog, pad + S(92), y, S(66), lh, TRUE);
+    y += lh + S(4);
+    SetWindowTextW(g_btnDetails, g_detailsVis ? L"Details \u25B2" : L"Details \u25BC");
+    SetWindowTextW(g_btnLog, g_logVis ? L"Log \u25B2" : L"Log \u25BC");
+    int bottom = H - S(12);
+    int avail = bottom - y; if (avail < 0) avail = 0;
+    if (g_detailsVis && g_logVis) {
+        int dh = (avail - S(6)) * 55 / 100; int lgh = avail - S(6) - dh;
+        MoveWindow(g_editDetails, pad, y, W - 2 * pad, dh, TRUE); ShowWindow(g_editDetails, SW_SHOWNA);
+        MoveWindow(g_editLog, pad, y + dh + S(6), W - 2 * pad, lgh, TRUE); ShowWindow(g_editLog, SW_SHOWNA);
+    } else if (g_detailsVis) {
+        MoveWindow(g_editDetails, pad, y, W - 2 * pad, avail, TRUE); ShowWindow(g_editDetails, SW_SHOWNA);
+        ShowWindow(g_editLog, SW_HIDE);
+    } else if (g_logVis) {
+        ShowWindow(g_editDetails, SW_HIDE);
+        MoveWindow(g_editLog, pad, y, W - 2 * pad, avail, TRUE); ShowWindow(g_editLog, SW_SHOWNA);
+    } else {
+        ShowWindow(g_editDetails, SW_HIDE);
+        ShowWindow(g_editLog, SW_HIDE);
+    }
+    InvalidateRect(g_hwnd, nullptr, TRUE);
+}
+
+// ---------------- preflight ----------------
+static bool IsAdminToken() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION el{}; DWORD n = 0;
+    bool r = GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &n) && el.TokenIsElevated;
+    CloseHandle(tok); return r;
+}
+static bool HvciOn() {
+    DWORD v = 0;
+    if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", L"Enabled", v) && v == 1) return true;
+    return false;
+}
+static bool SecureBootOn() {
+    DWORD v = 0;
+    if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State", L"UEFISecureBootEnabled", v)) return v == 1;
+    return false;
+}
+static bool GameRunning() { return ProcessRunningAny(kGameProcs, sizeof(kGameProcs) / sizeof(kGameProcs[0])); }
+
+static void UpdateButtons() {
+    EnableWindow(g_btnApply, (!g_busy && g_pf.Pass()) ? TRUE : FALSE);
+    EnableWindow(g_btnVerify, !g_busy);
+    EnableWindow(g_btnRevert, !g_busy);
+    EnableWindow(g_btnBoot, !g_busy);
+    EnableWindow(g_btnExit, !g_busy);
+    if (g_btnApply) InvalidateRect(g_btnApply, nullptr, TRUE);
+}
+static void RefreshPreflight() {
+    PreflightState p; p.admin = IsAdminToken(); p.hvci = HvciOn(); p.sb = SecureBootOn(); p.game = GameRunning();
+    bool changed = p.admin != g_pf.admin || p.hvci != g_pf.hvci || p.sb != g_pf.sb || p.game != g_pf.game;
+    g_pf = p;
+    int st[4] = { p.admin ? 0 : 1, p.hvci ? 1 : 0, p.sb ? 1 : 0, p.game ? 1 : 0 };
+    const wchar_t* labels[4] = { L"Admin", L"HVCI / Core Isolation", L"Secure Boot", L"Game / AC closed" };
+    for (int i = 0; i < 4; i++) {
+        g_pillSt[i] = st[i];
+        SetCtlText(g_pill[i], std::wstring(labels[i]) + (st[i] == 0 ? L" \u2713" : L" \u2717"));
+        InvalidateRect(g_pill[i], nullptr, TRUE);
+    }
+    if (changed) {
+        UpdateButtons();
+        bool want = g_pf.hvci || g_bannerKernel;
+        if (want != g_bannerShown) Layout();
+    }
+}
+
+// ---------------- summary / rows ----------------
+static void SetSummary(const std::wstring& t) {
+    g_summaryText = t;
+    COLORREF c = C_TEXT;
+    if (t.find(L"All layers PASS") != std::wstring::npos || t.find(L"Reverted") != std::wstring::npos) c = C_GREEN;
+    else if (t.find(L"failed") != std::wstring::npos) c = C_RED;
+    else if (t.find(L"Applying") != std::wstring::npos || t.find(L"Verifying") != std::wstring::npos || t.find(L"Reverting") != std::wstring::npos ||
+             t.find(L"Installing") != std::wstring::npos || t.find(L"Removing") != std::wstring::npos) c = C_AMBER;
+    else if (t.find(L"Ready") != std::wstring::npos) c = C_MUTED;
+    g_summaryColor = c;
+    SetCtlText(g_summary, t);
+    InvalidateRect(g_summary, nullptr, TRUE);
+}
+static void SetRow(int idx, LStatus st, const std::wstring& preview) {
+    if (idx < 0 || idx >= L_COUNT) return;
+    g_rowSt[idx] = st; g_rowPv[idx] = preview;
+    g_rowFlash[idx] = GetTickCount64() + 650;
+    static const wchar_t* names[] = { L"pending", L"PASS", L"FAIL", L"N/A" };
+    SetCtlText(g_rowBadge[idx], names[st]);
+    SetCtlText(g_rowPrev[idx], preview);
+    InvalidateRect(g_hwnd, &g_rcRow[idx], FALSE);
+    InvalidateRect(g_rowBadge[idx], nullptr, TRUE);
+    InvalidateRect(g_rowName[idx], nullptr, TRUE);
+    InvalidateRect(g_rowPrev[idx], nullptr, TRUE);
+}
+static void ResetRowsPending() {
+    for (int i = 0; i < L_COUNT; i++) {
+        g_rowSt[i] = ST_PENDING; g_rowPv[i].clear(); g_rowFlash[i] = 0;
+        SetCtlText(g_rowBadge[i], L"pending");
+        SetCtlText(g_rowPrev[i], L"");
+        InvalidateRect(g_hwnd, &g_rcRow[i], FALSE);
+        InvalidateRect(g_rowBadge[i], nullptr, TRUE);
+        InvalidateRect(g_rowPrev[i], nullptr, TRUE);
+    }
+}
+
+// ---------------- worker plumbing ----------------
+struct LayerMsg { int idx; LStatus st; std::wstring preview; };
+struct DetailMsg { std::wstring line; bool clear; };
+struct DoneMsg { int kind; int failed; bool kernelUnavailable; };
+
+struct GuiSink : UiSink {
+    void OnLayer(int idx, LStatus st, const std::wstring& preview) override { auto* m = new LayerMsg{ idx, st, preview }; PostMessageW(g_hwnd, WM_APP_LAYER, 0, (LPARAM)m); }
+    void OnDetail(const std::wstring& line, bool clear) override { auto* m = new DetailMsg{ line, clear }; PostMessageW(g_hwnd, WM_APP_DETAIL, 0, (LPARAM)m); }
+    void OnLog(const std::wstring& line) override { auto* s = new std::wstring(line); PostMessageW(g_hwnd, WM_APP_LOG, 0, (LPARAM)s); }
+    void OnSummary(const std::wstring& text) override { auto* s = new std::wstring(text); PostMessageW(g_hwnd, WM_APP_SUMMARY, 0, (LPARAM)s); }
+    void OnBanner(bool show) override { PostMessageW(g_hwnd, WM_APP_BANNER, show ? 1 : 0, 0); }
+};
+static GuiSink g_sink;
+
+static DWORD WINAPI ApplyThreadProc(LPVOID) {
+    ApplyResult r = DoApply(&g_sink, false);
+    PostMessageW(g_hwnd, WM_APP_BOOTSTATE, BootTaskInstalled() ? 1 : 0, 0);
+    PostMessageW(g_hwnd, WM_APP_DONE, 1, (LPARAM)new DoneMsg{ 1, r.failed, r.kernelUnavailable });
+    return 0;
+}
+static DWORD WINAPI VerifyThreadProc(LPVOID) {
+    int f = DoVerify(&g_sink);
+    PostMessageW(g_hwnd, WM_APP_DONE, 2, (LPARAM)new DoneMsg{ 2, f, false });
+    return 0;
+}
+static DWORD WINAPI RevertThreadProc(LPVOID) {
+    int f = DoRevert(&g_sink);
+    PostMessageW(g_hwnd, WM_APP_BOOTSTATE, BootTaskInstalled() ? 1 : 0, 0);
+    PostMessageW(g_hwnd, WM_APP_DONE, 3, (LPARAM)new DoneMsg{ 3, f, false });
+    return 0;
+}
+static DWORD WINAPI BootThreadProc(LPVOID lp) {
+    bool install = lp != nullptr;
+    PostMessageW(g_hwnd, WM_APP_SUMMARY, 0, (LPARAM)new std::wstring(install ? L"Installing boot task\u2026" : L"Removing boot task\u2026"));
+    bool ok = install ? InstallBootTask() : UninstallBootTask();
+    std::wstring l = ok ? (install ? L"boot task installed" : L"boot task removed") : (install ? L"boot task install failed" : L"boot task removal failed");
+    PostMessageW(g_hwnd, WM_APP_LOG, 0, (LPARAM)new std::wstring(l));
+    PostMessageW(g_hwnd, WM_APP_BOOTSTATE, BootTaskInstalled() ? 1 : 0, 0);
+    std::wstring s = install ? (ok ? L"Boot task installed" : L"Boot task install failed") : (ok ? L"Boot task removed" : L"Boot task removal failed");
+    PostMessageW(g_hwnd, WM_APP_SUMMARY, 0, (LPARAM)new std::wstring(s));
+    PostMessageW(g_hwnd, WM_APP_DONE, 4, (LPARAM)new DoneMsg{ 4, ok ? 0 : 1, false });
+    return 0;
+}
+static void StartWorker(LPTHREAD_START_ROUTINE proc, LPVOID arg) {
+    if (g_busy) return;
+    g_busy = true; UpdateButtons();
+    HANDLE t = CreateThread(nullptr, 0, proc, arg, 0, nullptr);
+    if (t) CloseHandle(t); else { g_busy = false; UpdateButtons(); }
+}
+
+// ---------------- window procedure ----------------
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_hwnd = hwnd;
+        typedef UINT (WINAPI* pGetDpiForWindow)(HWND);
+        auto gdw = (pGetDpiForWindow)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+        if (gdw) { int d = (int)gdw(hwnd); if (d >= 72) g_dpi = d; }
+        CreateBrushes(); CreateFonts(); CreateControls(hwnd); ApplyFonts();
+        BOOL dark = TRUE; HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        if (dwm) { typedef HRESULT(WINAPI* pDwm)(HWND, DWORD, LPCVOID, DWORD); auto fn = (pDwm)GetProcAddress(dwm, "DwmSetWindowAttribute"); if (fn) { if (FAILED(fn(hwnd, 20, &dark, sizeof(dark)))) fn(hwnd, 19, &dark, sizeof(dark)); } }
+        for (int i = 0; i < L_COUNT; i++) { g_rowSt[i] = ST_PENDING; g_rowFlash[i] = 0; }
+        SetWindowTextW(g_editDetails, L"Apply to see exactly what changed (before \u2192 after).");
+        RefreshPreflight();
+        SetSummary(g_pf.Pass() ? L"Ready \u2014 click Apply Spoof" : L"Preflight not passed \u2014 see status above");
+        UpdateButtons();
+        Layout();
+        SetTimer(hwnd, 1, 80, nullptr);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        FillRect(dc, &rc, g_brBg);
+        for (int i = 0; i < L_COUNT; i++) {
+            RECT r = g_rcRow[i];
+            if (r.right <= r.left || r.bottom <= r.top) continue;
+            bool flash = g_rowFlash[i] > GetTickCount64();
+            FillRect(dc, &r, flash ? g_brRowFlash : g_brRow);
+            RECT sb{ r.left, r.top, r.left + S(3), r.bottom };
+            COLORREF c = C_GREY;
+            if (g_rowSt[i] == ST_PASS) c = C_GREEN; else if (g_rowSt[i] == ST_FAIL) c = C_RED; else if (g_rowSt[i] == ST_PENDING) c = C_AMBER;
+            HBRUSH bb = CreateSolidBrush(c); FillRect(dc, &sb, bb); DeleteObject(bb);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam; HWND h = (HWND)lParam;
+        if (h == g_editDetails || h == g_editLog) {
+            SetBkMode(dc, OPAQUE); SetBkColor(dc, C_EDIT_BG); SetTextColor(dc, C_EDIT_FG); return (LRESULT)g_brEdit;
+        }
+        if (h == g_banner) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BANNER_BG); SetTextColor(dc, C_BANNER_FG); return (LRESULT)g_brBanner; }
+        SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BG);
+        if (h == g_title) { SetTextColor(dc, C_TEXT); return (LRESULT)g_brBg; }
+        if (h == g_sub) { SetTextColor(dc, C_MUTED); return (LRESULT)g_brBg; }
+        if (h == g_summary) { SetTextColor(dc, g_summaryColor); return (LRESULT)g_brBg; }
+        for (int i = 0; i < 4; i++) if (h == g_pill[i]) { SetTextColor(dc, g_pillSt[i] == 0 ? C_GREEN : C_RED); return (LRESULT)g_brBg; }
+        for (int i = 0; i < L_COUNT; i++) {
+            if (h == g_rowBadge[i]) { bool fl = g_rowFlash[i] > GetTickCount64(); SetBkColor(dc, fl ? C_ROW_FLASH : C_ROW); SetTextColor(dc, BadgeColor(g_rowSt[i])); return (LRESULT)(fl ? g_brRowFlash : g_brRow); }
+            if (h == g_rowName[i]) { bool fl = g_rowFlash[i] > GetTickCount64(); SetBkColor(dc, fl ? C_ROW_FLASH : C_ROW); SetTextColor(dc, C_TEXT); return (LRESULT)(fl ? g_brRowFlash : g_brRow); }
+            if (h == g_rowPrev[i]) { bool fl = g_rowFlash[i] > GetTickCount64(); SetBkColor(dc, fl ? C_ROW_FLASH : C_ROW); SetTextColor(dc, C_MUTED); return (LRESULT)(fl ? g_brRowFlash : g_brRow); }
+        }
+        SetTextColor(dc, C_TEXT); return (LRESULT)g_brBg;
+    }
+    case WM_DRAWITEM: {
+        LPDRAWITEMSTRUCT d = (LPDRAWITEMSTRUCT)lParam; if (!d) break;
+        int id = (int)d->CtlID; HDC dc = d->hDC; RECT r = d->rcItem;
+        wchar_t txt[128] = L""; GetWindowTextW(d->hwndItem, txt, 128);
+        bool dis = (d->itemState & ODS_DISABLED) != 0, pr = (d->itemState & ODS_SELECTED) != 0;
+        if (id == ID_DETAILS || id == ID_LOG) {
+            FillRect(dc, &r, g_brBg);
+            SetBkMode(dc, TRANSPARENT); SetTextColor(dc, dis ? C_GREY : C_LINK);
+            HFONT old = (HFONT)SelectObject(dc, g_fBtnSmall);
+            DrawTextW(dc, txt, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old);
+            return TRUE;
+        }
+        bool primary = (id == ID_APPLY);
+        COLORREF bg = primary ? (dis ? C_ACCENT_DIS : (pr ? C_ACCENT_PR : C_ACCENT_HI)) : (dis ? C_BTN_PR : (pr ? C_BTN_PR : C_BTN));
+        HBRUSH br = CreateSolidBrush(bg); FillRect(dc, &r, br); DeleteObject(br);
+        if (!primary) { HBRUSH bd = CreateSolidBrush(C_BTN_BORDER); FrameRect(dc, &r, bd); DeleteObject(bd); }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, primary ? (dis ? RGB(150, 165, 195) : RGB(255, 255, 255)) : (dis ? C_GREY : C_BTN_TEXT));
+        HFONT old = (HFONT)SelectObject(dc, primary ? g_fBtnBig : g_fBtn);
+        DrawTextW(dc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+        return TRUE;
+    }
+    case WM_COMMAND: {
+        if (HIWORD(wParam) == BN_CLICKED) {
+            int id = LOWORD(wParam);
+            if (id == ID_APPLY) { if (!g_busy && g_pf.Pass()) { ResetRowsPending(); g_bannerKernel = false; SetSummary(L"Applying spoof\u2026"); StartWorker(ApplyThreadProc, nullptr); } }
+            else if (id == ID_VERIFY) { if (!g_busy) StartWorker(VerifyThreadProc, nullptr); }
+            else if (id == ID_REVERT) { if (!g_busy) StartWorker(RevertThreadProc, nullptr); }
+            else if (id == ID_BOOT) { if (!g_busy) StartWorker(BootThreadProc, g_bootInstalled ? nullptr : (LPVOID)1); }
+            else if (id == ID_EXIT) { if (!g_busy) PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+            else if (id == ID_DETAILS) { g_detailsVis = !g_detailsVis; Layout(); }
+            else if (id == ID_LOG) { g_logVis = !g_logVis; Layout(); }
+        }
+        return 0;
+    }
+    case WM_TIMER: {
+        if (wParam == 1) {
+            if (g_firstTick) { g_firstTick = false; g_bootInstalled = BootTaskInstalled(); PostMessageW(hwnd, WM_APP_BOOTSTATE, g_bootInstalled ? 1 : 0, 0); }
+            g_pendTick++;
+            static const wchar_t* kDots[4] = { L"pending", L"pending.", L"pending..", L"pending\u2026" };
+            uint64_t now = GetTickCount64();
+            for (int i = 0; i < L_COUNT; i++) {
+                if (g_rowSt[i] == ST_PENDING) SetCtlText(g_rowBadge[i], kDots[(g_pendTick / 6) & 3]);
+                if (g_rowFlash[i] && g_rowFlash[i] <= now) {
+                    g_rowFlash[i] = 0;
+                    InvalidateRect(hwnd, &g_rcRow[i], FALSE);
+                    InvalidateRect(g_rowBadge[i], nullptr, TRUE);
+                    InvalidateRect(g_rowName[i], nullptr, TRUE);
+                    InvalidateRect(g_rowPrev[i], nullptr, TRUE);
+                }
+            }
+            if ((g_pendTick % 24) == 0) RefreshPreflight();
+        }
+        return 0;
+    }
+    case WM_APP_LAYER: {
+        LayerMsg* m = (LayerMsg*)lParam;
+        if (m) { SetRow(m->idx, m->st, m->preview); delete m; }
+        return 0;
+    }
+    case WM_APP_DETAIL: {
+        DetailMsg* m = (DetailMsg*)lParam;
+        if (m) { if (m->clear) ClearEdit(g_editDetails); else if (!m->line.empty()) AppendEdit(g_editDetails, m->line); delete m; }
+        return 0;
+    }
+    case WM_APP_LOG: {
+        std::wstring* s = (std::wstring*)lParam;
+        if (s) { AppendEdit(g_editLog, *s); delete s; }
+        return 0;
+    }
+    case WM_APP_SUMMARY: {
+        std::wstring* s = (std::wstring*)lParam;
+        if (s) { SetSummary(*s); delete s; }
+        return 0;
+    }
+    case WM_APP_BANNER: {
+        g_bannerKernel = wParam != 0;
+        bool want = g_pf.hvci || g_bannerKernel;
+        if (want != g_bannerShown) Layout();
+        return 0;
+    }
+    case WM_APP_BOOTSTATE: {
+        g_bootInstalled = wParam != 0;
+        SetCtlText(g_btnBoot, g_bootInstalled ? L"Uninstall Boot Task" : L"Install Boot Task");
+        InvalidateRect(g_btnBoot, nullptr, TRUE);
+        return 0;
+    }
+    case WM_APP_DONE: {
+        DoneMsg* d = (DoneMsg*)lParam; int kind = 0; bool ku = false;
+        if (d) { kind = d->kind; ku = d->kernelUnavailable; delete d; }
+        g_busy = false;
+        if (kind == 1) g_bannerKernel = ku;
+        UpdateButtons();
+        bool want = g_pf.hvci || g_bannerKernel;
+        if (want != g_bannerShown) Layout();
+        RefreshPreflight();
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        int d = HIWORD(wParam); if (d >= 72) g_dpi = d;
+        CreateFonts(); ApplyFonts();
+        RECT* pr = (RECT*)lParam;
+        if (pr) SetWindowPos(hwnd, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        Layout(); InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mm = (MINMAXINFO*)lParam;
+        mm->ptMinTrackSize.x = S(900); mm->ptMinTrackSize.y = S(720);
+        return 0;
+    }
+    case WM_CLOSE:
+        if (g_busy) return 0;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---------------- headless boot mode ----------------
+static int RunHeadless() {
+    HeadlessSink hs;
+    hs.Out(L"spufme boot run");
+    ApplyResult r = DoApply(&hs, true);
+    return r.failed == 0 ? 0 : 2;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+    int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool boot = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--boot") == 0;
+    if (argv) LocalFree(argv);
+    if (boot) return RunHeadless();
+    g_inst = hInst;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    typedef BOOL(WINAPI* pSetCtx)(HANDLE);
+    auto setCtx = (pSetCtx)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+    if (setCtx) setCtx((HANDLE)-4);
+    typedef UINT(WINAPI* pGetDpiForSystem)(void);
+    auto gds = (pGetDpiForSystem)GetProcAddress(u32, "GetDpiForSystem");
+    g_dpi = gds ? (int)gds() : 96; if (g_dpi < 72) g_dpi = 96;
+    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW; wc.lpfnWndProc = WndProc; wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = nullptr; wc.lpszClassName = L"SpufmeWnd";
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wc.hIconSm = wc.hIcon;
+    if (!RegisterClassExW(&wc)) return 1;
+    g_hwnd = CreateWindowExW(0, L"SpufmeWnd", L"Spufme", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+                             MulDiv(1000, g_dpi, 96), MulDiv(840, g_dpi, 96), nullptr, nullptr, hInst, nullptr);
+    if (!g_hwnd) return 1;
+    ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    return 0;
+}

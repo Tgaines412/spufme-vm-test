@@ -1,0 +1,184 @@
+name: spufme-gui-test
+on:
+  push:
+    paths:
+      - 'gui/spufme.exe'
+      - 'gui/*.cpp'
+      - 'gui/*.h'
+      - 'gui/*.rc'
+      - 'gui/*.manifest'
+      - '.github/workflows/gui-test.yml'
+  workflow_dispatch:
+jobs:
+  gui:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:WINDIR\Temp\gui" | Out-Null
+          Copy-Item gui\spufme.exe "$env:WINDIR\Temp\gui\spufme.exe" -Force
+          $f = Get-Item "$env:WINDIR\Temp\gui\spufme.exe"
+          "spufme_bytes=$($f.Length) sha256=$((Get-FileHash $f.FullName -Algorithm SHA256).Hash)"
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) build=$($os.BuildNumber)"
+          "admin=" + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          "session=" + (Get-Process -Id $PID).SessionId
+          try { "secureboot=" + (Confirm-SecureBootUEFI -ErrorAction Stop) } catch { "secureboot=unknown($($_.Exception.Message))" }
+          "hvci=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -ErrorAction SilentlyContinue).Enabled
+          exit 0
+      - name: drive-gui
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $wt = "$env:WINDIR\Temp\gui"
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          $script:rep = New-Object System.Collections.Generic.List[string]
+          function Say($s) { Write-Host $s; $script:rep.Add([string]$s) }
+          Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+          Add-Type @"
+          using System; using System.Text; using System.Runtime.InteropServices; using System.Collections.Generic;
+          public static class W {
+            public delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+            [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, StringBuilder l);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            public static string Text(IntPtr h) {
+              int n = (int)SendMessage(h, 0x000E, IntPtr.Zero, IntPtr.Zero);
+              if (n <= 0) return "";
+              var sb = new StringBuilder(n + 2);
+              SendMessage(h, 0x000D, (IntPtr)(n + 1), sb);
+              return sb.ToString();
+            }
+            public static List<string> Dump(IntPtr top) {
+              var res = new List<string>();
+              EnumChildWindows(top, (h, l) => { var cls = new StringBuilder(64); GetClassName(h, cls, 64); res.Add(string.Format("{0}|{1}|vis={2}|en={3}|{4}", GetDlgCtrlID(h), cls, IsWindowVisible(h)?1:0, IsWindowEnabled(h)?1:0, Text(h).Replace("\r\n","\\n"))); return true; }, IntPtr.Zero);
+              return res;
+            }
+            public static IntPtr Find(IntPtr top, int id) { IntPtr found = IntPtr.Zero; EnumChildWindows(top, (h, l) => { if (GetDlgCtrlID(h) == id) { found = h; return false; } return true; }, IntPtr.Zero); return found; }
+            public static void Click(IntPtr top, int id) { var h = Find(top, id); if (h != IntPtr.Zero) PostMessage(h, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
+            public static string Get(IntPtr top, int id) { var h = Find(top, id); return h == IntPtr.Zero ? "" : Text(h); }
+          }
+          "@
+          function Shot($top, $path) {
+            try {
+              $r = New-Object W+RECT
+              if (-not [W]::GetWindowRect($top, [ref]$r)) { return }
+              $w = $r.R - $r.L; $h = $r.B - $r.T
+              if ($w -le 0 -or $h -le 0) { return }
+              $bmp = New-Object System.Drawing.Bitmap $w, $h
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $hdc = $g.GetHdc(); [W]::PrintWindow($top, $hdc, 2) | Out-Null; $g.ReleaseHdc($hdc); $g.Dispose()
+              $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+            } catch { Say "shot_err: $($_.Exception.Message)" }
+          }
+          function DumpUi($top, $tag) {
+            Say "==== UI $tag ===="
+            foreach ($l in [W]::Dump($top)) { Say $l }
+            Say "==== END UI $tag ===="
+          }
+          function Leftovers($tag) {
+            $svc = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^Spufme[0-9A-F]{8}$' } | ForEach-Object { $_.PSChildName })
+            Say "LEFTOVER_SERVICES[$tag]=" + ($svc -join ',')
+            $tmp = @(Get-ChildItem "$env:TEMP","$env:WINDIR\Temp" -Filter 's*.tmp' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^s[0-9a-f]{12}\.tmp$' })
+            Say "LEFTOVER_TEMP[$tag]=" + (($tmp | ForEach-Object { $_.FullName }) -join ',')
+            $drv = @(Get-ChildItem "$env:TEMP","$env:WINDIR\Temp","$env:WINDIR\System32\drivers","C:\ProgramData\Spufme" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'etdrv|\.sys$' -and $_.Name -ne 'boot.cmd' } | ForEach-Object { $_.FullName })
+            Say "SYSLIKE_FILES[$tag]=" + ($drv -join ',')
+          }
+          $p = Start-Process -FilePath "$wt\spufme.exe" -PassThru
+          $top = [IntPtr]::Zero
+          for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited) { break }; if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $top = $p.MainWindowHandle; break } }
+          Say "pid=$($p.Id) exited=$($p.HasExited) top=$top title=$($p.MainWindowTitle)"
+          if ($top -eq [IntPtr]::Zero) { Say "NO WINDOW"; $script:rep | Out-File -Encoding utf8 artifacts\report.txt; exit 1 }
+          Start-Sleep -Seconds 3
+          DumpUi $top "INITIAL"
+          $applyEn = [W]::IsWindowEnabled([W]::Find($top, 1001))
+          Say "apply_enabled=$applyEn"
+          Shot $top "artifacts\shot_initial.png"
+          if ($applyEn) {
+            [W]::Click($top, 1001)
+            Start-Sleep -Seconds 2
+            Shot $top "artifacts\shot_applying.png"
+            $deadline = (Get-Date).AddSeconds(240)
+            while ((Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 700
+              $sum = [W]::Get($top, 2030)
+              if ($sum -match 'All layers PASS' -or $sum -match 'layers failed' -or $sum -match 'Apply failed') { break }
+            }
+          }
+          DumpUi $top "AFTER_APPLY"
+          Shot $top "artifacts\shot_apply.png"
+          Leftovers "after_apply"
+          if ($applyEn) {
+            Say "==== INDEPENDENT CHECKS AFTER APPLY ===="
+            Get-Process wmiprvse -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Say ("WMI UUID=" + (Get-CimInstance Win32_ComputerSystemProduct).UUID)
+            Say ("WMI BIOS=" + (Get-CimInstance Win32_BIOS).SerialNumber)
+            Say ("WMI BB=" + (Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue).SerialNumber)
+            Say ("REG MachineGuid=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid)
+            Say ("REG ProductId=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductId)
+            Say ("REG HwProfileGuid=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001' -ErrorAction SilentlyContinue).HwProfileGuid)
+            Say ("REG TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start)
+            Say ("DISK=" + ((Get-CimInstance Win32_DiskDrive | ForEach-Object { "$($_.Index):$($_.SerialNumber)" }) -join ' | '))
+            Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { Say "NIC $($_.Name) $($_.MacAddress) $($_.Status)" }
+            Say "profile_exists=" + (Test-Path 'C:\ProgramData\Spufme\profile.bin')
+            [W]::Click($top, 1002)
+            Start-Sleep -Seconds 3
+            $deadline = (Get-Date).AddSeconds(120)
+            while ((Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 700; $sum = [W]::Get($top, 2030); if ($sum -match 'All layers PASS' -or $sum -match 'layers failed' -or $sum -match 'No profile') { break } }
+            DumpUi $top "AFTER_VERIFY"
+            Shot $top "artifacts\shot_verify.png"
+            [W]::Click($top, 1004); Start-Sleep -Seconds 7
+            Say ("boot_btn_after_install=" + [W]::Get($top, 1004))
+            schtasks.exe /Query /TN SpufmeBoot /FO LIST 2>&1 | Out-Host
+            Say ("boot_task_after_install=" + (Test-Path 'C:\ProgramData\Spufme\spufme.exe'))
+            [W]::Click($top, 1004); Start-Sleep -Seconds 5
+            Say ("boot_btn_after_uninstall=" + [W]::Get($top, 1004))
+            schtasks.exe /Query /TN SpufmeBoot 2>&1 | Out-Host
+            [W]::Click($top, 1003)
+            Start-Sleep -Seconds 2
+            $deadline = (Get-Date).AddSeconds(150)
+            while ((Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 700; $sum = [W]::Get($top, 2030); if ($sum -match 'Reverted' -or $sum -match 'revert items failed' -or $sum -match 'Nothing') { break } }
+            DumpUi $top "AFTER_REVERT"
+            Shot $top "artifacts\shot_revert.png"
+            Leftovers "after_revert"
+            Say "==== INDEPENDENT CHECKS AFTER REVERT ===="
+            Get-Process wmiprvse -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            Say ("REG MachineGuid=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid)
+            Say ("REG ProductId=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductId)
+            Say ("REG TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start)
+            Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { Say "NIC-AFTER-REVERT $($_.Name) $($_.MacAddress) $($_.Status)" }
+          }
+          $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'etdrv|ETIO' })
+          Say ("EVENTS_WITH_DRIVER_NAME=" + $ev.Count)
+          [W]::Click($top, 1005); Start-Sleep -Seconds 2
+          $p.Refresh(); Say "exited_after_close=" + $p.HasExited
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Leftovers "after_exit"
+          $script:rep | Out-File -Encoding utf8 artifacts\report.txt
+          exit 0
+      - name: collect
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path artifacts) { Get-ChildItem artifacts | ForEach-Object { "$($_.Name) $($_.Length)" } }
+          exit 0
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spufme-gui-test-outputs
+          path: artifacts/
+          if-no-files-found: warn
