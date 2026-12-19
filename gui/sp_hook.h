@@ -265,7 +265,7 @@ static bool InstallPostHook(HANDLE dev, const std::wstring& module, uint64_t mod
     HDbg(L"cave written; resolving target PA...");
     if (!KVirtToPhys(dev, targetVa, hi.targetPa)) { why = L"target PA unresolved"; return false; }
     HDbg(L"target pa=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)hi.targetPa); return std::wstring(b); }() + L"; patching entry...");
-    hi.origEntry.assign(entry, entry + stolen);
+    hi.targetVa = targetVa; hi.origEntry.assign(entry, entry + stolen);
     if (!HookPatchEntry(dev, hi, caveVa, why)) return false;
     HDbg(L"entry patched");
     hi.targetVa = targetVa; hi.stolen = (uint32_t)stolen; hi.ok = true; why = L"ok"; return true;
@@ -305,7 +305,7 @@ static bool InstallPreHook(HANDLE dev, const std::wstring& module, uint64_t modB
     uint64_t caveVa = 0;
     if (!HookWriteCave(dev, hi, stub, allocLen, caveVa, why)) return false;
     if (!KVirtToPhys(dev, targetVa, hi.targetPa)) { why = L"target PA unresolved"; return false; }
-    hi.origEntry.assign(entry, entry + stolen);
+    hi.targetVa = targetVa; hi.origEntry.assign(entry, entry + stolen);
     if (!HookPatchEntry(dev, hi, caveVa, why)) return false;
     hi.targetVa = targetVa; hi.stolen = (uint32_t)stolen; hi.ok = true; why = L"ok"; return true;
 }
