@@ -40,10 +40,12 @@ static int RunHookTestCli() {
     std::wstring o;
     auto emit = [&]() { std::string s = W2U(o + L"\r\n"); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0; if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr); };
     auto pageText = [](const uint8_t* d, int n) { std::wstring s; for (int i = 4; i < 4 + n && i < 28; i++) { wchar_t c = (wchar_t)d[i]; s += (c >= 32 && c < 127) ? c : L'.'; } return s; };
+    auto dbg = [](const std::wstring& t) { WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", W2U(t + L"\r\n"), false); };
+    WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", "start\r\n", true);
     uint8_t inq0[512] = {}; int got0 = 0;
     bool inqOk0 = PtScsiInquiry(0, true, 0x80, inq0, 512, got0);
     uint8_t std0[512] = {}; int gotStd0 = 0; bool stdOk0 = PtScsiInquiry(0, false, 0, std0, 512, gotStd0);
-    o += L"HOOKTEST before inquiry_vpd80=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" page='" + pageText(inq0, got0 > 4 ? got0 - 4 : 0) + L"' std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L" err=" + std::to_wstring(g_ptLastErr) + L" scsi=" + std::to_wstring(g_ptScsiStatus) + L"\n";
+    { std::wstring l = L"HOOKTEST before inquiry_vpd80=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" page='" + pageText(inq0, got0 > 4 ? got0 - 4 : 0) + L"' std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L" err=" + std::to_wstring(g_ptLastErr) + L" scsi=" + std::to_wstring(g_ptScsiStatus); o += l + L"\n"; dbg(l); }
 
     KernelCompat kc = CheckKernelCompat(); KernelLayer kl; bool up = kc.ok && kl.Load();
     if (!up) { o += L"HOOKTEST load_failed"; emit(); return 1; }
@@ -69,7 +71,9 @@ static int RunHookTestCli() {
     o += L"HOOKTEST mode_plans=" + std::to_wstring(nPlans) + L"\n";
     for (auto& pl : plans) { HookCtxBlob c = proto; c.kind = (uint32_t)pl.kind; memcpy(cbuf.data() + pl.ctxOff, &c, sizeof(c)); }
     bool ctxOk = allocOk && KWrite(kl.dev, ctxBase, cbuf.data(), (uint32_t)cbuf.size());
+    dbg(L"kernel resolved; alloc/ctx done; area init...");
     std::wstring why; bool areaOk = ctxOk && HookAreaInit(kl.dev, mods, why);
+    dbg(L"area ok=" + std::to_wstring(areaOk ? 1 : 0) + L" why=" + why + L" cave=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)g_hookArea.va); return std::wstring(b); }());
     o += L"HOOKTEST alloc=" + std::to_wstring(allocOk ? 1 : 0) + L" ctx=" + std::to_wstring(ctxOk ? 1 : 0) + L" area=" + std::to_wstring(areaOk ? 1 : 0) + L" cave_mod=" + g_hookArea.module + L" cave_va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)g_hookArea.va); return std::wstring(b); }() + L" cave_total=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", g_hookArea.total); return std::wstring(b); }() + L" blob=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", (unsigned)sizeof(kHookBlob)); return std::wstring(b); }() + L" why=" + why + L"\n";
     HookInst hooks[5]; bool inst[5] = { false, false, false, false, false };
     if (areaOk) {
@@ -80,8 +84,11 @@ static int RunHookTestCli() {
             inst[i] = pl.pre ? InstallPreHook(kl.dev, pl.mod, base, 0, pl.rva, pl.kind, ctxBase + pl.ctxOff, hooks[i], w)
                              : InstallPostHook(kl.dev, pl.mod, base, 0, pl.rva, pl.kind, ctxBase + pl.ctxOff, hooks[i], w);
             o += L"  hook " + std::wstring(U2W(pl.name)) + L": " + std::to_wstring(inst[i] ? 1 : 0) + L" why=" + w + L"\n";
+            dbg(L"hook " + std::wstring(U2W(pl.name)) + L" ok=" + std::to_wstring(inst[i] ? 1 : 0) + L" why=" + w);
         }
+        dbg(L"issuing SCSI INQUIRY VPD 0x80...");
         uint8_t inq1[512] = {}; int got1 = 0; bool inqOk1 = PtScsiInquiry(0, true, 0x80, inq1, 512, got1);
+        dbg(L"INQUIRY returned ok=" + std::to_wstring(inqOk1 ? 1 : 0) + L" len=" + std::to_wstring(got1));
         uint8_t std1[512] = {}; int gotStd1 = 0; bool stdOk1 = PtScsiInquiry(0, false, 0, std1, 512, gotStd1);
         bool spoofed = inqOk1 && got1 >= 24 && memcmp(inq1 + 4, kSerial, 20) == 0;
         bool stdSame = stdOk1 && gotStd1 == gotStd0 && memcmp(std1, std0, gotStd0) == 0;

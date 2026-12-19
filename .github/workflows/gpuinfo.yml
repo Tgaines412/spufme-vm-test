@@ -21,13 +21,28 @@ jobs:
           try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body ($out + "`r`n" + $pt) -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
           "--- hooktest ---"
           $ht = ""
+          function PostBeacon($b) { try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body $b -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {} }
           foreach ($mode in @('cl','scsi','ata','all')) {
             $env:SPUFME_HOOKTEST = $mode
-            $r = & .\gui\spufme.exe --hooktest 2>&1 | Out-String
-            $blk = "=== HOOKTEST MODE $mode ===`r`n" + $r
-            $blk
-            try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body $blk -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
-            $ht = $ht + "`r`n" + $blk
+            PostBeacon "=== HOOKTEST MODE $mode ==="
+            Remove-Item C:\Windows\Temp\spufme_hooktest.txt -ErrorAction SilentlyContinue
+            $proc = Start-Process -FilePath .\gui\spufme.exe -ArgumentList '--hooktest' -PassThru -WindowStyle Hidden
+            $seen = 0; $rlines = @()
+            for ($i = 0; $i -lt 45; $i++) {
+              Start-Sleep -Milliseconds 700
+              if (Test-Path C:\Windows\Temp\spufme_hooktest.txt) {
+                $lines = @(Get-Content C:\Windows\Temp\spufme_hooktest.txt -ErrorAction SilentlyContinue)
+                if ($lines.Count -gt $seen) {
+                  $newLines = @($lines[$seen..($lines.Count-1)])
+                  $seen = $lines.Count; $rlines += $newLines
+                  PostBeacon ($newLines -join "`r`n")
+                }
+              }
+              if ($proc.HasExited) { break }
+            }
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch {}; PostBeacon "MODE $mode TIMEOUT (process killed)" }
+            else { PostBeacon ("MODE $mode exit=" + $proc.ExitCode) }
+            $ht = $ht + "`r`n=== HOOKTEST MODE $mode ===`r`n" + ($rlines -join "`r`n")
           }
           $out = $out + "`r`n" + $pt + "`r`n" + $ht
           $out | Out-File -Encoding utf8 artifacts_gpuinfo.txt
