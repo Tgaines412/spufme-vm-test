@@ -234,8 +234,9 @@ static bool InstallPostHook(HANDLE dev, const std::wstring& module, uint64_t mod
     HookEmit(stub, { 0x48, 0x83, 0xC4, 0x28 });
     HookEmit(stub, { 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0xC3 });
     if (stub.size() > STUB_LEN) { why = L"stub too large"; return false; }
+    // NOTE: stolen prologue is executed verbatim at the shifted frame; its [rsp+disp] home stores pair with the
+    // function's own epilogue reads at the same shifted offsets, so they must NOT be relocated.
     std::vector<uint8_t> tramp(entry, entry + stolen);
-    if (!HookRelocateStolen(tramp, stolen, 0x50)) { why = L"stolen prologue relocation unsupported"; return false; }
     HookEmit(tramp, { 0x48, 0xB8 }); HookPut64(tramp, targetVa + stolen);
     HookEmit(tramp, { 0xFF, 0xE0 });
     if (tramp.size() > trampLen) { why = L"trampoline too large"; return false; }
