@@ -1,0 +1,23 @@
+name: sivprobe
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'gui/spufme.exe'
+      - '.github/workflows/sivprobe.yml'
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: stage
+        shell: pwsh
+        run: Copy-Item gui\spufme.exe "$env:WINDIR\Temp\spufme_probe.exe" -Force
+      - name: probe
+        shell: pwsh
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          & "$env:WINDIR\Temp\spufme_probe.exe" --sivprobe
+          "probe_exit=$LASTEXITCODE"

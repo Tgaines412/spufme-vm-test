@@ -1,5 +1,6 @@
 // spufme_gui.cpp — Spufme single-window GUI (dark, DPI aware) + headless boot mode.
 #include "sp_actions.h"
+#include "sp_probe.h"
 #include <shellapi.h>
 
 // ---------------- control IDs ----------------
@@ -744,7 +745,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool physTest = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--phystest") == 0;
     bool hookTest = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--hooktest") == 0;
     bool kCheck = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--kcheck") == 0;
+    bool sivProbe = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--sivprobe") == 0;
     if (argv) LocalFree(argv);
+    if (sivProbe) return RunSivProbeCli();
     if (gpuInfo) return RunGpuInfoCli();
     if (physTest) return RunPhysTestCli();
     if (hookTest) {
