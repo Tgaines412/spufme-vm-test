@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [windows-latest, windows-2022, windows-2019]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: stage
@@ -33,12 +33,13 @@ jobs:
           exit 0
       - name: drive
         shell: pwsh
-        timeout-minutes: 18
+        timeout-minutes: 14
         run: |
           $wt = "$env:WINDIR\Temp\gui"
           New-Item -ItemType Directory -Force artifacts | Out-Null
           $script:rep = New-Object System.Collections.Generic.List[string]
-          function Say($s) { Write-Host $s; $script:rep.Add([string]$s) }
+          function Say($s) { Write-Host $s; $script:rep.Add([string]$s); $script:rep | Out-File -Encoding utf8 artifacts\report.txt }
+          function SyncLogs { Copy-Item "C:\ProgramData\Spufme\trace.log" artifacts\trace.log -ErrorAction SilentlyContinue; Copy-Item "$env:USERPROFILE\Desktop\spufme-log.txt" artifacts\spufme-log.txt -ErrorAction SilentlyContinue }
           Add-Type @"
           using System; using System.Text; using System.Runtime.InteropServices; using System.Collections.Generic;
           public static class W {
@@ -46,12 +47,19 @@ jobs:
             [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
             [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
             [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
-            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, StringBuilder l);
-            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr w, StringBuilder l, int flags, int timeout, out IntPtr res);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr w, IntPtr l, int flags, int timeout, out IntPtr res);
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
             [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
-            public static string Text(IntPtr h) { int n = (int)SendMessage(h, 0x000E, IntPtr.Zero, IntPtr.Zero); if (n <= 0) return ""; var sb = new StringBuilder(n + 2); SendMessage(h, 0x000D, (IntPtr)(n + 1), sb); return sb.ToString(); }
+            public static string Text(IntPtr h) {
+              IntPtr r; IntPtr n = SendMessageTimeout(h, 0x000E, IntPtr.Zero, IntPtr.Zero, 2, 1500, out r);
+              int len = (int)r; if (n == IntPtr.Zero || len <= 0) return "";
+              var sb = new StringBuilder(len + 2);
+              n = SendMessageTimeout(h, 0x000D, (IntPtr)(len + 1), sb, 2, 1500, out r);
+              if (n == IntPtr.Zero) return "<timeout>";
+              return sb.ToString();
+            }
             public static List<string> Dump(IntPtr top) { var res = new List<string>(); EnumChildWindows(top, (h, l) => { var cls = new StringBuilder(64); GetClassName(h, cls, 64); res.Add(string.Format("{0}|{1}|vis={2}|en={3}|{4}", GetDlgCtrlID(h), cls, IsWindowVisible(h)?1:0, IsWindowEnabled(h)?1:0, Text(h).Replace("\r\n","\\n"))); return true; }, IntPtr.Zero); return res; }
             public static IntPtr Find(IntPtr top, int id) { IntPtr found = IntPtr.Zero; EnumChildWindows(top, (h, l) => { if (GetDlgCtrlID(h) == id) { found = h; return false; } return true; }, IntPtr.Zero); return found; }
             public static void Click(IntPtr top, int id) { var h = Find(top, id); if (h != IntPtr.Zero) PostMessage(h, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
@@ -63,29 +71,28 @@ jobs:
           $top = [IntPtr]::Zero
           for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited) { break }; if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $top = $p.MainWindowHandle; break } }
           Say "pid=$($p.Id) exited=$($p.HasExited) top=$top title=$($p.MainWindowTitle)"
-          if ($top -eq [IntPtr]::Zero) { Say "NO WINDOW"; $script:rep | Out-File -Encoding utf8 artifacts\report.txt; exit 0 }
+          if ($top -eq [IntPtr]::Zero) { Say "NO WINDOW"; SyncLogs; exit 0 }
           Start-Sleep -Seconds 3
           Say "apply_enabled=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
           [W]::Click($top, 1001)
-          $deadline = (Get-Date).AddSeconds(300)
+          $deadline = (Get-Date).AddSeconds(240)
           while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 1000
             $p.Refresh(); if ($p.HasExited) { Say "PROCESS_EXITED"; break }
             $sum = [W]::Get($top, 2030)
             if ($sum -match 'All layers PASS' -or $sum -match 'layers failed' -or $sum -match 'Apply failed') { break }
           }
+          Say "summary_seen=$([W]::Get($top, 2030))"
+          SyncLogs
           Say "==== UI AFTER APPLY ===="
           foreach ($l in [W]::Dump($top)) { Say $l }
-          $env:SPUFME_DUMMY = ''
-          Copy-Item "$env:USERPROFILE\Desktop\spufme-log.txt" artifacts\spufme-log.txt -ErrorAction SilentlyContinue
-          Copy-Item "C:\ProgramData\Spufme\trace.log" artifacts\trace.log -ErrorAction SilentlyContinue
           $svc = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^Spufme[0-9A-F]{8}$' } | ForEach-Object { $_.PSChildName })
           Say "LEFTOVER_SERVICES=" + ($svc -join ',')
           [W]::Click($top, 1005); Start-Sleep -Seconds 2
           $alive = @(Get-Process -Name spufme -ErrorAction SilentlyContinue).Count
           Say "procs_after_exit=$alive"
           if ($alive -gt 0) { Get-Process -Name spufme -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} } }
-          $script:rep | Out-File -Encoding utf8 artifacts\report.txt
+          SyncLogs
           exit 0
       - name: upload
         if: always()
