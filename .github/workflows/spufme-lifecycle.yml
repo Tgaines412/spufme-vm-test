@@ -1,0 +1,125 @@
+name: spufme-lifecycle
+on:
+  push:
+    paths:
+      - 'spufme/**'
+      - '.github/workflows/spufme-lifecycle.yml'
+  workflow_dispatch:
+jobs:
+  lifecycle:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    name: spoof-revert-boot
+    steps:
+      - uses: actions/checkout@v4
+      - name: stage
+        shell: pwsh
+        run: |
+          Expand-Archive -Force -Path tests.zip -DestinationPath tests
+          $wt = "$env:WINDIR\Temp"
+          Copy-Item spufme\revert.exe "$wt\revert.exe" -Force
+          Copy-Item spufme\spufme_boot.exe "$wt\spufme_boot.exe" -Force
+          Copy-Item tests\de867f\driver.sys "$wt\etdrv.sys" -Force
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) build=$($os.BuildNumber) whoami=$(whoami)"
+          exit 0
+      - name: 1-save-profile
+        shell: pwsh
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          & "$wt\spufme_boot.exe" save "--profile=C:\ProgramData\Spufme\profile.bin" --force 2>&1 | Out-Host
+          "save_exit=$LASTEXITCODE"
+          "profile_bytes=$((Get-Item 'C:\ProgramData\Spufme\profile.bin' -ErrorAction SilentlyContinue).Length)"
+          exit 0
+      - name: 2-spoof-apply
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          & "$wt\spufme_boot.exe" apply "--profile=C:\ProgramData\Spufme\profile.bin" "--driver=$wt\etdrv.sys" 2>&1 | Out-Host
+          "apply_exit=$LASTEXITCODE"
+          exit 0
+      - name: 3-verify-spoofed
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          "==== VERIFY SPOOFED ===="
+          & "$env:WINDIR\Temp\spufme_boot.exe" status 2>&1 | Out-Host
+          Get-Process wmiprvse -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          "WMI UUID=" + (Get-CimInstance Win32_ComputerSystemProduct).UUID
+          "WMI BIOS serial=" + (Get-CimInstance Win32_BIOS).SerialNumber
+          "WMI BaseBoard serial=" + (Get-CimInstance Win32_BaseBoard).SerialNumber
+          "REG MachineGuid=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+          "REG AdapterUUID=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000' -ErrorAction SilentlyContinue).AdapterUUID
+          "REG TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start
+          exit 0
+      - name: 4-revert
+        if: always()
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          & "$env:WINDIR\Temp\revert.exe" "--profile=C:\ProgramData\Spufme\profile.bin" 2>&1 | Out-Host
+          "revert_exit=$LASTEXITCODE"
+          exit 0
+      - name: 5-verify-reverted
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          "==== VERIFY REVERTED (persistent state) ===="
+          Get-Process wmiprvse -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          "WMI UUID=" + (Get-CimInstance Win32_ComputerSystemProduct).UUID
+          "WMI BIOS serial=" + (Get-CimInstance Win32_BIOS).SerialNumber
+          "WMI BaseBoard serial=" + (Get-CimInstance Win32_BaseBoard).SerialNumber
+          "REG MachineGuid=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+          "REG AdapterUUID='" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000' -ErrorAction SilentlyContinue).AdapterUUID + "'"
+          "REG TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start
+          Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object Name, MacAddress, Status | Format-Table -AutoSize | Out-String | Write-Host
+          exit 0
+      - name: 6-install-boot-and-simulate
+        if: always()
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $wt = "$env:WINDIR\Temp"
+          & "$wt\spufme_boot.exe" install-boot "--profile=C:\ProgramData\Spufme\profile.bin" "--driver=$wt\etdrv.sys" 2>&1 | Out-Host
+          "install_exit=$LASTEXITCODE"
+          schtasks.exe /Query /TN SpufmeBoot /FO LIST 2>&1 | Out-Host
+          Remove-Item "C:\ProgramData\Spufme\boot.log" -ErrorAction SilentlyContinue
+          schtasks.exe /Run /TN SpufmeBoot | Out-Host
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 1000
+            if (Test-Path "C:\ProgramData\Spufme\boot.log") {
+              $c = Get-Content "C:\ProgramData\Spufme\boot.log" -Raw -ErrorAction SilentlyContinue
+              if ($c -match 'APPLY SUMMARY') { break }
+            }
+          }
+          "---- boot.log ----"
+          if (Test-Path "C:\ProgramData\Spufme\boot.log") { Get-Content "C:\ProgramData\Spufme\boot.log" -Raw | Out-Host } else { "no boot.log" }
+          exit 0
+      - name: 7-verify-bootrun
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          "==== VERIFY AFTER BOOT-RUN (simulated boot task) ===="
+          Get-Process wmiprvse -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          "WMI UUID=" + (Get-CimInstance Win32_ComputerSystemProduct).UUID
+          "WMI BIOS serial=" + (Get-CimInstance Win32_BIOS).SerialNumber
+          "WMI BaseBoard serial=" + (Get-CimInstance Win32_BaseBoard).SerialNumber
+          "REG MachineGuid=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+          exit 0
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          schtasks.exe /Delete /TN SpufmeBoot /F 2>&1 | Out-Host
+          & "$env:WINDIR\Temp\revert.exe" "--profile=C:\ProgramData\Spufme\profile.bin" --no-restart --keep-boot 2>&1 | Out-Host
+          sc.exe stop spufme_boot 2>&1 | Out-Host
+          sc.exe delete spufme_boot 2>&1 | Out-Host
+          exit 0
