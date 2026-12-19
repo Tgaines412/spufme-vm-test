@@ -207,6 +207,8 @@ struct KernelLayer {
     int mapsSinceRestart = 0;
     int restartEvery = 0x40000000;   // regular refresh disabled: the helper maps/unmaps each request
     int restarts = 0;
+    uint32_t readTopChunk = 0x400000;
+    uint32_t ioCalls = 0, ioFails = 0;
     bool rangesTried = false;
     std::vector<PhysRange> ranges;
     std::wstring diag;
@@ -359,6 +361,7 @@ struct KernelLayer {
         BOOL ok = DeviceIoControl(dev, bulk ? 0x13 : 0x10, &pa, 8, out, len, &ret, nullptr) && ret == len;
         lastIoErr = ok ? 0 : GetLastError();
         mapsSinceRestart++;
+        ioCalls++; if (!ok) ioFails++;
         return ok != FALSE;
     }
     uint64_t ReadMsr(uint32_t msr) {
@@ -391,7 +394,7 @@ struct KernelLayer {
         while (!st.empty()) {
             Job j = st.back(); st.pop_back();
             if (!j.len) continue;
-            uint32_t chunk = j.len > 0x400000 ? 0x400000 : j.len;
+            uint32_t chunk = j.len > readTopChunk ? readTopChunk : j.len;
             if (chunk == j.len) {
                 if (PhysReadTry(j.pa, j.dst, j.len)) continue;
                 uint64_t pgA = j.pa & ~0xFFFULL, pgB = (j.pa + j.len + 0xFFF) & ~0xFFFULL;
