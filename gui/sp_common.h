@@ -546,6 +546,10 @@ struct DiskTgt { uint32_t index = 0; std::wstring orig, spoof; };
 struct VolTgt { std::wstring drive; uint32_t orig = 0, spoof = 0; };
 struct RenameTgt { std::wstring parent, orig, cur; };
 struct MntTgt { std::wstring orig, cur; std::vector<uint8_t> data; };
+struct GpuTgt {
+    std::wstring name; uint32_t bus = 0, vendor = 0, device = 0, subVendor = 0, subSystem = 0, revision = 0;
+    uint32_t nSubVendor = 0, nSubSystem = 0, nRevision = 0, hits = 0; bool dxgiChanged = false;
+};
 struct Prof {
     uint32_t version = 2;
     std::wstring origMachineGuid, origProductId, origHwProfileGuid, origMachineId, origAdapterUuid;
@@ -574,6 +578,7 @@ struct Prof {
     std::vector<VolTgt> lastVols;
     std::vector<RenameTgt> usbRenames;
     std::vector<MntTgt> mnts;
+    std::vector<GpuTgt> gpus;
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -621,6 +626,12 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     for (auto& u : pr.usbRenames) { PutWStr(b, u.parent); PutWStr(b, u.orig); PutWStr(b, u.cur); }
     PutU32(b, (uint32_t)pr.mnts.size());
     for (auto& m : pr.mnts) { PutWStr(b, m.orig); PutWStr(b, m.cur); PutBytes(b, m.data); }
+    PutU32(b, (uint32_t)pr.gpus.size());
+    for (auto& g : pr.gpus) {
+        PutWStr(b, g.name);
+        PutU32(b, g.bus); PutU32(b, g.vendor); PutU32(b, g.device); PutU32(b, g.subVendor); PutU32(b, g.subSystem); PutU32(b, g.revision);
+        PutU32(b, g.nSubVendor); PutU32(b, g.nSubSystem); PutU32(b, g.nRevision); PutU32(b, g.hits); PutU32(b, g.dxgiChanged ? 1 : 0);
+    }
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -662,6 +673,14 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
     for (uint32_t i = 0; i < nu && r.ok; i++) { RenameTgt u; u.parent = r.WStr(); u.orig = r.WStr(); u.cur = r.WStr(); pr.usbRenames.push_back(u); }
     uint32_t nm = r.U32(); pr.mnts.clear();
     for (uint32_t i = 0; i < nm && r.ok; i++) { MntTgt m; m.orig = r.WStr(); m.cur = r.WStr(); m.data = r.Bytes(); pr.mnts.push_back(m); }
+    if (r.ok && r.Rem() < 4) return true;
+    uint32_t ng = r.U32(); pr.gpus.clear();
+    for (uint32_t i = 0; i < ng && r.ok; i++) {
+        GpuTgt g; g.name = r.WStr();
+        g.bus = r.U32(); g.vendor = r.U32(); g.device = r.U32(); g.subVendor = r.U32(); g.subSystem = r.U32(); g.revision = r.U32();
+        g.nSubVendor = r.U32(); g.nSubSystem = r.U32(); g.nRevision = r.U32(); g.hits = r.U32(); g.dxgiChanged = r.U32() != 0;
+        pr.gpus.push_back(g);
+    }
     return r.ok;
 }
 static bool DpapiCrypt(bool protect, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {

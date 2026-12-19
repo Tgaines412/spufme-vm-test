@@ -15,6 +15,10 @@ jobs:
           try { "video=" + ((Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name)|$($_.PNPDeviceID)|$($_.DriverVersion)" }) -join ' ; ') } catch { "video=err" }
           $out = & .\gui\spufme.exe --gpuinfo 2>&1 | Out-String
           $out
+          "--- phystest ---"
+          $pt = & .\gui\spufme.exe --phystest 2>&1 | Out-String
+          $pt
+          $out = $out + "`r`n" + $pt
           $out | Out-File -Encoding utf8 artifacts_gpuinfo.txt
           try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body $out -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
       - uses: actions/upload-artifact@v4

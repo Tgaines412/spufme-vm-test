@@ -2,15 +2,15 @@
 #pragma once
 #include "sp_common.h"
 #include "sp_ids.h"
-#include "sp_gpu.h"
 #include "sp_kernel.h"
+#include "sp_gpu.h"
 #include "sp_wmi.h"
 
-enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MOUNT, L_MAC, L_REG, L_EXTRA, L_USB, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
+enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MOUNT, L_MAC, L_REG, L_EXTRA, L_GPU, L_USB, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
 enum LStatus { ST_PENDING = 0, ST_PASS, ST_FAIL, ST_NA };
 static const wchar_t* kLayerNames[L_COUNT] = {
     L"SMBIOS UUID", L"SMBIOS Serials", L"Disk Serial", L"Volume Serial", L"Mounted Volume ID", L"MAC Address",
-    L"Registry ID", L"Display / Monitor ID", L"USB Serial", L"TPM Presence", L"Kernel Base (KASLR)", L"Physical Map"
+    L"Registry ID", L"Display / Monitor ID", L"GPU Adapter ID", L"USB Serial", L"TPM Presence", L"Kernel Base (KASLR)", L"Physical Map"
 };
 static bool BootTaskInstalled();
 static bool InstallResetTask();
@@ -203,6 +203,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         ui->OnDetail(L"Physical Map   : unavailable");
         setL(L_DISK, ST_FAIL, L"kernel layer unavailable");
         ui->OnDetail(L"Disk Serial    : unavailable (kernel layer unavailable)");
+        setL(L_GPU, ST_FAIL, L"kernel layer unavailable");
+        ui->OnDetail(L"GPU Adapter ID : unavailable (kernel layer unavailable)");
     } else {
         ui->OnLog(L"kernel layer loaded");
         kaslrAttempted = true;
@@ -369,6 +371,19 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             else { setL(L_VOL, ST_FAIL, std::to_wstring(failN) + L" of " + std::to_wstring(seen) + L" volumes failed"); ui->OnDetail(dd + (whyAll.empty() ? L"" : L"  (" + whyAll + L")")); }
         }
         Trace(L"vol end");
+        // GPU adapter PCI IDs (data-only: DXGKRNL FDO extension tuple, memory-resident)
+        Trace(L"gpu begin");
+        {
+            std::vector<GpuTgt> gt; int gok = 0, gfail = 0, gna = 0; std::wstring gdet, gwhy;
+            bool gran = false;
+            if (kaslrOk) gran = DoGpuApply(kl.dev, gt, gok, gfail, gna, gdet, gwhy);
+            Trace(L"gpu done ok=%d fail=%d na=%d ran=%d", gok, gfail, gna, gran ? 1 : 0);
+            if (!kaslrOk) { setL(L_GPU, ST_FAIL, L"kernel base unresolved"); ui->OnDetail(L"GPU Adapter ID : unavailable (kernel base unresolved)"); }
+            else if (gna && gok == 0 && gfail == 0) { prof.gpus.clear(); setL(L_GPU, ST_NA, L"no hardware GPU adapter"); ui->OnDetail(L"GPU Adapter ID : " + gdet); }
+            else if (gran && gfail == 0 && gok > 0) { prof.gpus = gt; setL(L_GPU, ST_PASS, std::to_wstring(gok) + L" adapter(s)"); ui->OnDetail(L"GPU Adapter ID : " + gdet + L"  (device IDs verified via query; registry/Enum PCI unchanged; clears on restart)"); ui->OnLog(L"GPU adapter IDs updated"); }
+            else { prof.gpus = gt; setL(L_GPU, ST_FAIL, std::to_wstring(gfail) + L" adapter(s) failed"); ui->OnDetail(L"GPU Adapter ID : " + (gdet.empty() ? L"(none changed)" : gdet) + (gwhy.empty() ? L"" : L"  (" + gwhy + L")")); if (gok > 0) ui->OnLog(L"GPU adapter IDs partially updated"); }
+        }
+        Trace(L"gpu end");
         Trace(L"unload begin");
         kl.Unload();
         Trace(L"unload end");
@@ -818,6 +833,11 @@ static int DoVerify(UiSink* ui) {
             bool ok = applied && all; st[L_EXTRA] = ok ? ST_PASS : ST_FAIL; prv[L_EXTRA] = ok ? L"EDID serial spoofed" : L"not spoofed"; det[L_EXTRA] = d;
         }
     }
+    // GPU Adapter ID
+    {
+        if (prof.gpus.empty()) { st[L_GPU] = ST_NA; prv[L_GPU] = L"no recorded GPU targets"; det[L_GPU] = L"GPU Adapter ID : no recorded GPU targets"; }
+        else { std::wstring d; bool ok = VerifyGpu(prof.gpus, d); bool pass = applied && ok; st[L_GPU] = pass ? ST_PASS : ST_FAIL; prv[L_GPU] = pass ? L"adapter IDs spoofed" : L"not spoofed"; det[L_GPU] = d; }
+    }
     // Mounted Volume ID
     {
         if (prof.mnts.empty()) { st[L_MOUNT] = ST_NA; prv[L_MOUNT] = L"no recorded volume IDs"; det[L_MOUNT] = L"Mounted Volume ID : no recorded volume IDs"; }
@@ -941,6 +961,7 @@ static int DoRevert(UiSink* ui) {
         if (uok + ufail == 0) ui->OnDetail(L"Restore USB Serial: nothing to restore");
         else { size_t p = 0; while (p <= udet.size()) { size_t e = udet.find(L'\n', p); if (e == std::wstring::npos) e = udet.size(); if (e > p) ui->OnDetail(udet.substr(p, e - p)); if (e == udet.size()) break; p = e + 1; } }
     }
+    if (!prof.gpus.empty()) ui->OnDetail(L"Restore GPU Adapter ID: memory-resident, cleared on restart");
     RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 15000);
     ui->OnLog(L"persistent values restored: " + std::to_wstring(pass) + L"/" + std::to_wstring(pass + fail));
     if (!touched.empty()) { ui->OnLog(L"restarting network adapters"); RestartAdaptersForKeys(touched, 4000); }
