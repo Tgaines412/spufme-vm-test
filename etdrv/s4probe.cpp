@@ -573,84 +573,88 @@ static bool SerialQuery(HANDLE h, std::string& out) {
 }
 
 // Scan all RAM via 0xc3502004 bulk maps for the serial string; patch hits one by one and re-query.
+struct ScanJob {
+    uint64_t a; uint64_t va; uint32_t safe; uint32_t firstPage;
+    const std::string* serial;
+    volatile LONG curPage; volatile LONG done;
+};
+static DWORD WINAPI ScanWorker(LPVOID lp) {
+    ScanJob* j = (ScanJob*)lp;
+    const char* nd = j->serial->data(); size_t nl = j->serial->size();
+    uint32_t pages = (j->safe + 0xFFF) / 0x1000;
+    std::vector<uint8_t> obuf(0x1000 + 128);
+    size_t tail = 0;
+    for (uint32_t pi = j->firstPage; pi < pages; pi++) {
+        InterlockedExchange(&j->curPage, (LONG)pi);
+        uint32_t off = pi * 0x1000;
+        uint32_t want = (j->safe - off) < 0x1000 ? (j->safe - off) : 0x1000;
+        SIZE_T got = 0;
+        BOOL rd = ReadProcessMemory(GetCurrentProcess(), (const void*)(uintptr_t)(j->va + off), obuf.data() + tail, want, &got);
+        if (!rd || got == 0) { tail = 0; continue; }
+        size_t total = tail + (size_t)got;
+        for (size_t k = 0; k + nl <= total; k++) {
+            if (obuf[k] == (uint8_t)nd[0] && memcmp(&obuf[k], nd, nl) == 0) {
+                if (g_serialHits.size() < 64) g_serialHits.push_back(j->a + off - tail + k);
+            }
+        }
+        tail = (nl - 1) < total ? (nl - 1) : total;
+        memmove(obuf.data(), obuf.data() + total - tail, tail);
+    }
+    InterlockedExchange(&j->done, 1);
+    return 0;
+}
+
+// Scan RAM via 0xc3502004 bulk maps. Pages are read one at a time with ReadProcessMemory inside a worker
+// thread with a timeout: poison pages (e.g. phys 0x280000 on these VMs) hang the read and the worker is
+// abandoned while the scan continues from the next page on the same mapped view.
 static int ScanPhysForSerial(HANDLE dev, HANDLE h, int driveIdx, const std::string& serial, const std::string& spoof) {
     if (serial.size() < 6) { Log("SCAN Drive%d: serial too short (%u chars) - physical scan skipped", driveIdx, (unsigned)serial.size()); return 0; }
     Log("SCAN Drive%d: searching physical RAM for '%s'", driveIdx, serial.c_str());
     uint32_t chunk = 0x100000;
     for (int attempt = 0; attempt < 3; attempt++) {
-        DWORD e = 0;
-        uint64_t tv = MapPhys(dev, 0x100000, chunk, e);
+        DWORD e = 0; uint64_t tv = MapPhys(dev, 0x100000, chunk, e);
         if (tv) { UnmapPhys(dev, tv); break; }
         chunk >>= 4;
     }
     Log("SCAN Drive%d: chunk=0x%X", driveIdx, chunk);
     g_serialHits.clear();
-    uint64_t scanned = 0; int mapFail = 0;
+    uint64_t scanned = 0; int mapFail = 0, hangs = 0, badChunks = 0;
     for (auto& r : g_ram) {
-        // 64KB-aligned spans so ZwMapViewOfSection never rounds the offset (delta=0, exact ViewSize)
         uint64_t lo = (r.first + 0xFFFFULL) & ~0xFFFFULL, hi = (r.first + r.second) & ~0xFFFFULL;
         if (hi <= lo) continue;
         for (uint64_t a = lo; a < hi; a += chunk) {
             uint32_t len = (uint32_t)((hi - a) < chunk ? (hi - a) : chunk);
-            DWORD e = 0;
-            LogF("SCAN Drive%d: map a=0x%llX len=0x%X ...", driveIdx, (unsigned long long)a, len);
-            uint64_t va = MapPhys(dev, a, len, e);
-            LogF("SCAN Drive%d: map a=0x%llX -> va=0x%llX err=%lu", driveIdx, (unsigned long long)a, (unsigned long long)va, e);
+            DWORD e = 0; uint64_t va = MapPhys(dev, a, len, e);
             if (!va) { mapFail++; continue; }
-            if (va < 0x10000 || va > 0x7FFFFFFFFFFFULL) { LogF("SCAN Drive%d: bad va 0x%llX - skip", driveIdx, (unsigned long long)va); UnmapPhys(dev, va); mapFail++; continue; }
-            MEMORY_BASIC_INFORMATION mbi{};
-            SIZE_T q = VirtualQuery((LPCVOID)(uintptr_t)va, &mbi, sizeof(mbi));
-            uint32_t safe = len;
-            if (!q || (q && mbi.RegionSize < len)) {
-                if (q && mbi.RegionSize > 0) safe = (uint32_t)mbi.RegionSize; else safe = 0;
-                if (mapFail < 8) LogF("SCAN Drive%d: short view at phys 0x%llX len 0x%X vq=%llu rgn=0x%llX -> scanning 0x%X", driveIdx, (unsigned long long)a, len, (unsigned long long)q, q ? (unsigned long long)mbi.RegionSize : 0ULL, safe);
+            if (va < 0x10000 || va > 0x7FFFFFFFFFFFULL) { UnmapPhys(dev, va); mapFail++; continue; }
+            uint32_t pages = (len + 0xFFF) / 0x1000, nextPage = 0; int leaksHere = 0; bool finished = false, leakView = false;
+            while (nextPage < pages && leaksHere < 12) {
+                ScanJob* job = new ScanJob{}; job->a = a; job->va = va; job->safe = len; job->firstPage = nextPage; job->serial = &serial;
+                job->curPage = (LONG)nextPage; job->done = 0;
+                HANDLE th = CreateThread(nullptr, 64 * 1024, ScanWorker, job, 0, nullptr);
+                if (!th) { delete job; break; }
+                DWORD w = WaitForSingleObject(th, 2000);
+                if (w == WAIT_OBJECT_0) { finished = true; CloseHandle(th); delete job; break; }
+                uint32_t stuck = (uint32_t)job->curPage;
+                Log("SCAN Drive%d: page phys 0x%llX READ HANG -> thread abandoned", driveIdx, (unsigned long long)(a + (uint64_t)stuck * 0x1000));
+                hangs++; leaksHere++; leakView = true; nextPage = stuck + 1; // job + thread leaked on purpose
             }
-            // Read page-by-page through ReadProcessMemory so an unresolvable section page cannot AV the process.
-            const char* nd = serial.data(); size_t nl = serial.size();
-            std::vector<uint8_t> obuf(0x1000 + 128);
-            size_t tail = 0; uint32_t badPages = 0;
-            for (uint32_t off = 0; off < safe; off += 0x1000) {
-                uint32_t want = (safe - off) < 0x1000 ? (safe - off) : 0x1000;
-                SIZE_T got = 0;
-                BOOL rd = ReadProcessMemory(GetCurrentProcess(), (const void*)(uintptr_t)(va + off), obuf.data() + tail, want, &got);
-                if (!rd || got == 0) {
-                    badPages++;
-                    if (badPages <= 6) LogF("SCAN Drive%d: page phys 0x%llX unreadable (rpm) - skipped", driveIdx, (unsigned long long)(a + off));
-                    tail = 0; continue;
-                }
-                size_t total = tail + (size_t)got;
-                for (size_t k = 0; k + nl <= total; k++) {
-                    if (obuf[k] == (uint8_t)nd[0] && memcmp(&obuf[k], nd, nl) == 0) {
-                        uint64_t pa = a + off - tail + k;
-                        if (g_serialHits.size() < 64) {
-                            g_serialHits.push_back(pa);
-                            size_t ctxLo = k > 0x30 ? k - 0x30 : 0; size_t ctxHi = (k + nl + 0x30 < total) ? k + nl + 0x30 : total;
-                            LogF("SCANHIT Drive%d pa=0x%llX ctx=[%s]", driveIdx, (unsigned long long)pa, Hex(&obuf[ctxLo], ctxHi - ctxLo).c_str());
-                        }
-                    }
-                }
-                tail = (nl - 1) < total ? (nl - 1) : total;
-                memmove(obuf.data(), obuf.data() + total - tail, tail);
-            }
-            if (badPages && badPages > 6) LogF("SCAN Drive%d: chunk 0x%llX badPages=%u", driveIdx, (unsigned long long)a, badPages);
-            scanned += safe;
-            UnmapPhys(dev, va);
+            if (!leakView) UnmapPhys(dev, va);
+            if (!finished) badChunks++;
+            scanned += len;
         }
     }
-    Log("SCAN Drive%d: scanned=%lluMB hits=%u mapFail=%d", driveIdx, (unsigned long long)(scanned >> 20), (unsigned)g_serialHits.size(), mapFail);
+    Log("SCAN Drive%d: scanned=%lluMB hits=%u mapFail=%d hangs=%d badChunks=%d", driveIdx, (unsigned long long)(scanned >> 20), (unsigned)g_serialHits.size(), mapFail, hangs, badChunks);
     if (g_serialHits.empty()) return 0;
     int flipped = 0;
     for (size_t hi = 0; hi < g_serialHits.size(); hi++) {
-        uint64_t pa = g_serialHits[hi];
-        uint64_t base = pa & ~(uint64_t)0xFFF;
-        DWORD e = 0;
-        uint64_t va = MapPhys(dev, base, 0x1000, e);
+        uint64_t pa = g_serialHits[hi]; uint64_t base = pa & ~(uint64_t)0xFFF;
+        DWORD e = 0; uint64_t va = MapPhys(dev, base, 0x1000, e);
         if (!va) { LogF("SCANPATCH hit[%u] pa=0x%llX mapfail err=%lu", (unsigned)hi, (unsigned long long)pa, e); continue; }
         uint8_t* dst = (uint8_t*)(uintptr_t)(va + (pa - base));
         memcpy(dst, spoof.data(), spoof.size());
         UnmapPhys(dev, va);
-        std::string after;
-        bool qok = SerialQuery(h, after);
+        std::string after; bool qok = SerialQuery(h, after);
         if (qok && after == spoof) {
             Log("SCANPATCH hit[%u] pa=0x%llX -> query now='%s' => FLIPPED", (unsigned)hi, (unsigned long long)pa, after.c_str());
             flipped = 1; break;
@@ -790,6 +794,30 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
                     patched = true; break;
                 }
             }
+        }
+        // Generic: cached serial string sits near the vendor/product strings (storvsc PDO ext e.g.:
+        // vendor @+0xA8, product @+0xB1, serial @+0xF2 for '2'). Search windows around product hits.
+        if (!patched && !ph.empty()) {
+            std::string needle = serial; needle.push_back('\0');
+            std::string rep = spoof; rep.push_back('\0');
+            for (size_t hh : ph) {
+                size_t lo = hh > 0x400 ? hh - 0x400 : 0;
+                size_t hi = (hh + 0x400 < EL) ? hh + 0x400 : EL;
+                for (size_t k = lo; k + needle.size() <= hi; k++) {
+                    if (eb[k] == (uint8_t)serial[0] && memcmp(&eb[k], needle.data(), needle.size()) == 0) {
+                        if (k >= hh && k < hh + prodT.size() + 1) continue; // the product string itself
+                        Log("LOWER %s serial-string candidate ext+0x%llX ('%s') ctx=[%s]", label, (unsigned long long)k, serial.c_str(), Hex(&eb[k > 0x18 ? k - 0x18 : 0], 0x40).c_str());
+                        bool w = KWrite(dev, ext + k, rep.data(), (uint32_t)rep.size());
+                        std::string after; bool qok = SerialQuery(h, after);
+                        bool good = qok && after == spoof;
+                        Log("LOWER %s PATCH-SER ext+0x%llX -> '%s' write=%d requery='%s' => %s", label, (unsigned long long)k, spoof.c_str(), w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+                        if (good) { patched = true; break; }
+                        KWrite(dev, ext + k, serial.data(), (uint32_t)serial.size());
+                    }
+                }
+                if (patched) break;
+            }
+            if (!patched) Log("LOWER %s: serial string near product not found or not the query source (product hits=%u)", label, (unsigned)ph.size());
         }
         if (!patched) {
             LogF("LOWER[%s dump 0x200] %s", label, Hex(eb.data(), 0x200).c_str());
