@@ -1021,6 +1021,12 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
         std::vector<uint8_t> eb(EL, 0);
         if (!KRead(dev, ext, eb.data(), EL)) { Log("LOWER %s KRead ext 0x%llX failed", label, (unsigned long long)ext); return false; }
         MatchPtrsToHits(dev, label, eb);
+        { uint32_t t0 = *(const uint32_t*)eb.data(); Log("UNITEXT-HEAD %s ext=0x%llX dword0=0x%08X head16=[%s] +0x10=0x%llX +0x18=0x%llX +0x28=0x%llX", label, (unsigned long long)ext, t0, Hex(eb.data(), 16).c_str(), (unsigned long long)*(const uint64_t*)(eb.data() + 0x10), (unsigned long long)*(const uint64_t*)(eb.data() + 0x18), (unsigned long long)*(const uint64_t*)(eb.data() + 0x28)); }
+        if (*(const uint32_t*)eb.data() == 0x4E564E4D && !patched) HandleNvmeNamespaceObj(dev, h, ext, "pdo-ext-tag", serial, spoof, patched);
+        if (*(const uint32_t*)eb.data() == 0x4E564144 && !patched) {
+            uint64_t ctrl = 0;
+            if (KRead64(dev, ext + 0x470, ctrl) && IsPoolVa(ctrl)) HandleNvmeController(dev, h, ctrl, serial, spoof, patched);
+        }
         // distinctive strings from the STORAGE_DEVICE_DESCRIPTOR
         auto report = [&](const std::string& pat, const char* what, size_t nv) -> std::vector<size_t> {
             if (pat.size() < 3) return {};
@@ -1183,6 +1189,22 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
                 uint64_t next = *(uint64_t*)(d2 + 0x10), ext2 = *(uint64_t*)(d2 + 0x40);
                 uint16_t t2 = *(uint16_t*)(d2 + 0), sz2 = *(uint16_t*)(d2 + 2); uint32_t dt2 = *(uint32_t*)(d2 + 0x48);
                 Log("DRVDEV %s[%d] devobj=0x%llX type=%u size=0x%X devType=0x%X ext=0x%llX", label, di, (unsigned long long)cur, t2, sz2, dt2, (unsigned long long)ext2);
+                if (IsKernelVa(ext2) && !patched) {
+                    uint8_t eh[16] = {};
+                    if (KRead(dev, ext2, eh, sizeof(eh))) {
+                        uint32_t tag0 = *(const uint32_t*)eh;
+                        Log("DRVDEVEXT %s[%d] ext=0x%llX head16=[%s] dword0=0x%08X", label, di, (unsigned long long)ext2, Hex(eh, 16).c_str(), tag0);
+                        if (tag0 == 0x4E564144) { // _NVME_ADAPTER_EXTENSION right at DeviceExtension
+                            uint64_t ctrl = 0;
+                            if (KRead64(dev, ext2 + 0x470, ctrl) && IsPoolVa(ctrl)) {
+                                Log("NVMEADAPT-AT-EXT %s[%d] ext=0x%llX NVMeController(+0x470)=0x%llX -> controller walk", label, di, (unsigned long long)ext2, (unsigned long long)ctrl);
+                                HandleNvmeController(dev, h, ctrl, serial, spoof, patched);
+                            }
+                        } else if (tag0 == 0x4E564E4D) {
+                            HandleNvmeNamespaceObj(dev, h, ext2, "devobj-ext", serial, spoof, patched);
+                        }
+                    }
+                }
                 if (dt2 == 4 && IsKernelVa(ext2) && !patched) {
                     std::vector<uint8_t> aeb(0x4880, 0);
                     if (KRead(dev, ext2, aeb.data(), (uint32_t)aeb.size())) {
