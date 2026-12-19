@@ -710,12 +710,21 @@ static void MatchPtrsToHits(HANDLE dev, const char* label, const std::vector<uin
 static bool ProbeNvmeAdapterChain(HANDLE dev, HANDLE h, const char* label, int di, uint64_t devObj, uint64_t ext,
                                   const std::vector<uint8_t>& aeb, const std::string& serial, const std::string& spoof) {
     if (aeb.size() < 0x1880 + 0x590) return false;
-    uint64_t devAt = *(const uint64_t*)(aeb.data() + 0x1880 + 0x08);
-    Log("NVMEADAPT %s[%d] ext=0x%llX ext+0x1880 candidate DeviceObject=0x%llX (want 0x%llX)", label, di, (unsigned long long)ext, (unsigned long long)devAt, (unsigned long long)devObj);
+    // _RAID_ADAPTER_EXTENSION (+0x178) -> _RAID_MINIPORT -> PrivateDeviceExt (+0xF0) -> _RAID_HW_DEVICE_EXT
+    // -> HwDeviceExtension at +0x10 = miniport adapter extension (_NVME_ADAPTER_EXTENSION, 0x590 bytes)
+    uint64_t pde = *(const uint64_t*)(aeb.data() + 0x178 + 0xF0);
+    Log("NVMEADAPT %s[%d] ext=0x%llX RAID_MINIPORT.PrivateDeviceExt(ext+0x268)=0x%llX", label, di, (unsigned long long)ext, (unsigned long long)pde);
+    if (!IsKernelVa(pde)) return false;
+    uint64_t meVa = pde + 0x10;
+    std::vector<uint8_t> me(0x590, 0);
+    if (!KRead(dev, meVa, me.data(), (uint32_t)me.size())) { Log("NVMEADAPT: KRead HwDeviceExtension 0x%llX failed", (unsigned long long)meVa); return false; }
+    uint64_t devAt = *(const uint64_t*)(me.data() + 0x08);
+    Log("NVMEADAPT %s[%d] HwDeviceExtension=0x%llX ObjectType=%u DeviceObject=0x%llX (want 0x%llX) AdapterGuid=%08x-%04x-%04x", label, di,
+        (unsigned long long)meVa, *(const uint32_t*)me.data(), (unsigned long long)devAt, (unsigned long long)devObj,
+        *(const uint32_t*)(me.data() + 0x408), *(const uint16_t*)(me.data() + 0x40c), *(const uint16_t*)(me.data() + 0x40e));
     if (devAt != devObj) return false;
-    uint64_t ctrl = *(const uint64_t*)(aeb.data() + 0x1880 + 0x470);
-    Log("NVMEADAPT %s[%d] _NVME_ADAPTER_EXTENSION AdapterGuid=%08x-%04x-%04x NVMeController(+0x470)=0x%llX", label, di,
-        *(const uint32_t*)(aeb.data() + 0x1880 + 0x408), *(const uint16_t*)(aeb.data() + 0x1880 + 0x40c), *(const uint16_t*)(aeb.data() + 0x1880 + 0x40e), (unsigned long long)ctrl);
+    uint64_t ctrl = *(const uint64_t*)(me.data() + 0x470);
+    Log("NVMEADAPT %s[%d] _NVME_ADAPTER_EXTENSION NVMeController(+0x470)=0x%llX", label, di, (unsigned long long)ctrl);
     if (!IsKernelVa(ctrl)) return false;
     std::vector<uint8_t> cb(0x700, 0);
     if (!KRead(dev, ctrl, cb.data(), (uint32_t)cb.size())) { Log("NVME_CTRL: KRead controller 0x%llX failed", (unsigned long long)ctrl); return false; }
