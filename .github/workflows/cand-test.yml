@@ -1,0 +1,99 @@
+name: cand-test
+on:
+  push:
+    paths:
+      - 'cands/**'
+      - 'candprobe/**'
+      - '.github/workflows/cand-test.yml'
+  workflow_dispatch:
+jobs:
+  prepare:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: static-prepass
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force candprobe_out | Out-Null
+          python -m pip install --quiet --disable-pip-version-check pefile capstone 2>&1 | Out-Host
+          python candprobe\static.py cands candprobe_out\probe_plan.json 2>&1 | Out-Host
+          if (-not (Test-Path candprobe_out\probe_plan.json)) { Write-Host 'static.py produced no plan'; exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cand-plan
+          path: candprobe_out/probe_plan.json
+  probe:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix:
+        include:
+          - { idx: 0, name: 'TeeDriverW8x64.sys' }
+          - { idx: 1, name: 'physX64.sys' }
+          - { idx: 2, name: 'xvdd.sys' }
+          - { idx: 3, name: 'gameflt.sys' }
+          - { idx: 4, name: 'nvpcf.sys' }
+          - { idx: 5, name: 'usbaapl64.sys' }
+          - { idx: 6, name: 'wintun.sys' }
+          - { idx: 7, name: 'bertreader.sys' }
+          - { idx: 8, name: 'IntcDAud.sys' }
+          - { idx: 9, name: 'logi_joy_hid_filter.sys' }
+          - { idx: 10, name: 'netaapl64.sys' }
+          - { idx: 11, name: 'UcmCxUcsiNvppc.sys' }
+          - { idx: 12, name: 'tap-pia-0901.sys' }
+          - { idx: 13, name: 'tapexpressvpn.sys' }
+          - { idx: 14, name: 'tapprotonvpn.sys' }
+          - { idx: 15, name: 'rt640x64.sys' }
+          - { idx: 16, name: 'wireguard.sys' }
+          - { idx: 17, name: 'nvvhci.sys' }
+          - { idx: 18, name: 'logi_lamparray.AMD64.sys' }
+          - { idx: 19, name: 'pelusblf.sys' }
+          - { idx: 20, name: 'phidmice.sys' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cand-plan
+          path: plan
+      - name: load-and-probe
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./candprobe/probe.ps1 -Plan plan\probe_plan.json -Idx ${{ matrix.idx }} -Name ${{ matrix.name }}
+      - name: upload-result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cand-res-${{ matrix.idx }}
+          path: out/
+          if-no-files-found: warn
+  report:
+    needs: probe
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: cand-res-*
+          merge-multiple: true
+          path: results
+      - uses: actions/download-artifact@v4
+        with:
+          name: cand-plan
+          path: plan
+      - name: build-report
+        shell: pwsh
+        run: ./candprobe/report.ps1 -ResultsDir results -Plan plan\probe_plan.json -OutDir artifacts
+      - name: upload-report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cand-test-outputs
+          path: artifacts/
+          if-no-files-found: warn
