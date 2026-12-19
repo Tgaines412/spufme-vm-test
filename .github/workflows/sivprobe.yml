@@ -19,5 +19,5 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         run: |
-          & "$env:WINDIR\Temp\spufme_probe.exe" --sivprobe
-          "probe_exit=$LASTEXITCODE"
+          $p = Start-Process -FilePath "$env:WINDIR\Temp\spufme_probe.exe" -ArgumentList '--sivprobe' -PassThru
+          if (-not $p.WaitForExit(240000)) { "probe_timeout"; try { $p.Kill() } catch {} } else { "probe_exit=$($p.ExitCode)" }
