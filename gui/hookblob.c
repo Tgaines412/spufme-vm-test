@@ -40,7 +40,7 @@ static int patch_inquiry(u8* data, u32 len, struct PtSlotBlob* sl, u32 evpd, u32
     // standard INQUIRY (36+ bytes): byte0 peripheral type; Vendor@8 (8), Product@16 (16), Revision@32 (4)
     if (len < 36) return 0;
     if ((data[0] & 0x1F) != 0) return 0;
-    for (u32 i = 0; i < 8; i++) data[8 + i] = (u8)"SPUFME  "[i];
+    data[8] = 'S'; data[9] = 'P'; data[10] = 'U'; data[11] = 'F'; data[12] = 'M'; data[13] = 'E'; data[14] = ' '; data[15] = ' ';
     for (u32 i = 0; i < 16; i++) data[16 + i] = (sl->model[i]) ? (u8)sl->model[i] : (u8)' ';
     for (u32 i = 0; i < 4; i++) data[32 + i] = (sl->fw[i]) ? (u8)sl->fw[i] : (u8)' ';
     return 1;
