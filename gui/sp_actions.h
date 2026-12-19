@@ -219,55 +219,48 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             setL(L_KASLR, ST_FAIL, L"unresolved");
             ui->OnDetail(L"Kernel Base    : unresolved");
         }
-        // physical SMBIOS table (firmware entry point) + every RAM copy of the table (system management cache / provider buffers)
-        std::vector<uint8_t> origTbl, patchedTbl; SmbApplyRes smbAr{};
+        // SMBIOS table: scan physical RAM for every copy of the original table bytes and patch each one in place
+        // (firmware table, system management cache, provider buffers)
+        std::vector<uint8_t> patchedTbl; SmbApplyRes smbAr{};
         if (kaslrOk) {
             Trace(L"smbios table lookup begin");
-            uint64_t smbPhys = 0; uint32_t smbLen = 0;
-            bool found = kl.FindSmbiosTable(smbPhys, smbLen, origTbl);
-            Trace(L"smbios table found=%d phys=0x%llX len=%u", found ? 1 : 0, (unsigned long long)smbPhys, smbLen);
-            if (found && smbLen == (uint32_t)prof.origTable.size()) {
+            std::vector<uint8_t> origTbl = prof.origTable;
+            if (origTbl.empty()) { std::vector<uint8_t> raw; ReadRsmbRaw(raw, &origTbl); }
+            if (origTbl.size() >= 0x1E && origTbl.size() <= 0x2000) {
                 patchedTbl = origTbl; smbAr = ApplySmbTargets(patchedTbl, tg.smb);
-                bool wrOk = kl.PhysWriteVerify(smbPhys, patchedTbl.data(), smbLen);
-                physAddr = smbPhys; physLen = smbLen;
-                physUuidOk = wrOk && smbAr.uuid; physSerOk = wrOk && smbAr.t1 && smbAr.t1sku && smbAr.t2 && smbAr.t4;
-                physTableOk = wrOk;
-                if (wrOk) patchedTable = patchedTbl;
-                Trace(L"phys write ok=%d", wrOk ? 1 : 0);
-                if (wrOk) {
-                    setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(smbPhys) + L" (" + std::to_wstring(smbLen) + L" B)");
-                    ui->OnDetail(L"Physical Map   : SMBIOS table @ " + HexW(smbPhys) + L" (" + std::to_wstring(smbLen) + L" bytes, re-read match)");
-                } else { setL(L_PHYSMAP, ST_FAIL, L"write verify failed"); ui->OnDetail(L"Physical Map   : write verify failed"); }
-            } else if (found) {
-                Trace(L"smbios table length differs from snapshot (%u vs %u)", smbLen, (unsigned)prof.origTable.size());
-                setL(L_PHYSMAP, ST_FAIL, L"table changed since boot");
-                ui->OnDetail(L"Physical Map   : table changed since boot (restart Windows and try again)");
-            } else { setL(L_PHYSMAP, ST_FAIL, L"table not found"); ui->OnDetail(L"Physical Map   : table not found"); }
-        } else { setL(L_PHYSMAP, ST_FAIL, L"unresolved"); ui->OnDetail(L"Physical Map   : unavailable (kernel base unresolved)"); }
-        // in-memory SMBIOS copies: scan physical RAM for the exact original table bytes and patch every copy
-        if (kaslrOk && !origTbl.empty() && !patchedTbl.empty()) {
-            std::vector<uint64_t> hits; std::wstring why;
-            bool scanOk = kl.ScanPhys(origTbl, hits, 32, why);
-            Trace(L"smbios copies scan ok=%d hits=%u why=%ls", scanOk ? 1 : 0, (unsigned)hits.size(), why.c_str());
-            if (scanOk) {
-                int patchedN = 0;
-                for (uint64_t hp : hits) {
-                    bool w = kl.PhysWriteVerify(hp, patchedTbl.data(), (uint32_t)patchedTbl.size());
-                    if (w) patchedN++;
-                    Trace(L"  smbios copy @0x%llX write=%d", (unsigned long long)hp, w ? 1 : 0);
-                }
-                if (patchedN > 0) {
-                    bool rdOk = true;
+                std::vector<uint64_t> hits; std::wstring why;
+                bool scanOk = kl.ScanPhys(origTbl, hits, 32, why);
+                Trace(L"smbios table scan ok=%d hits=%u why=%ls", scanOk ? 1 : 0, (unsigned)hits.size(), why.c_str());
+                if (scanOk) {
+                    int patchedN = 0;
                     for (uint64_t hp : hits) {
+                        bool w = kl.PhysWriteVerify(hp, patchedTbl.data(), (uint32_t)patchedTbl.size());
+                        if (w) patchedN++;
+                        Trace(L"  smbios copy @0x%llX write=%d", (unsigned long long)hp, w ? 1 : 0);
+                    }
+                    bool rdOk = patchedN == (int)hits.size();
+                    if (rdOk) for (uint64_t hp : hits) {
                         std::vector<uint8_t> rb(patchedTbl.size());
                         if (!kl.PhysRead(hp, rb.data(), (uint32_t)rb.size()) || rb != patchedTbl) { rdOk = false; break; }
                     }
+                    physAddr = hits[0]; physLen = (uint32_t)origTbl.size();
+                    physTableOk = rdOk && patchedN > 0;
+                    physUuidOk = physTableOk && smbAr.uuid;
+                    physSerOk = physTableOk && smbAr.t1 && smbAr.t1sku && smbAr.t2 && smbAr.t4;
+                    mssUuidOk = physUuidOk;
+                    mssSerOk = physSerOk;
+                    if (physTableOk) patchedTable = patchedTbl;
                     Trace(L"smbios copies patched=%d/%u reread=%d", patchedN, (unsigned)hits.size(), rdOk ? 1 : 0);
-                    if (rdOk && smbAr.uuid) mssUuidOk = true;
-                    if (rdOk && smbAr.t1 && smbAr.t1sku && smbAr.t2 && smbAr.t4) mssSerOk = true;
+                    if (physTableOk) {
+                        setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" B)");
+                        ui->OnDetail(L"Physical Map   : SMBIOS table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" bytes, " + std::to_wstring(hits.size()) + L" copy/copies, re-read match)");
+                    } else { setL(L_PHYSMAP, ST_FAIL, L"write verify failed"); ui->OnDetail(L"Physical Map   : write verify failed"); }
+                } else {
+                    std::wstring w = why.empty() ? L"table not found" : why;
+                    setL(L_PHYSMAP, ST_FAIL, w); ui->OnDetail(L"Physical Map   : " + w);
                 }
-            }
-        }
+            } else { setL(L_PHYSMAP, ST_FAIL, L"table unavailable"); ui->OnDetail(L"Physical Map   : table unavailable"); }
+        } else { setL(L_PHYSMAP, ST_FAIL, L"unresolved"); ui->OnDetail(L"Physical Map   : unavailable (kernel base unresolved)"); }
         // disk serials: scan physical RAM for the identity text, write in place, confirm through the storage query
         int disksSeen = 0, disksOk = 0, disksFail = 0; std::wstring diskWhy;
         if (kaslrOk) {
@@ -618,6 +611,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     prof.lastDpPresent = prof.origDpPresent; prof.lastDigitalProductId = lastDp;
     prof.lastDp4Present = prof.origDp4Present; prof.lastDigitalProductId4 = lastDp4;
     prof.lastComputerName = lastName;
+    prof.lastSmbTable = physTableOk ? patchedTable : std::vector<uint8_t>{};
     prof.lastStamp = (uint64_t)time(nullptr);
     SaveProfile(prof);
 
@@ -668,8 +662,21 @@ static int DoVerify(UiSink* ui) {
         kaslrOk = kl.ResolveBase(kc.prof); kbase = kl.ntBase;
         if (kaslrOk) {
             ui->OnLog(L"kernel layer ready");
-            uint64_t ph = 0; uint32_t len = 0; std::vector<uint8_t> tbl;
-            if (kl.FindSmbiosTable(ph, len, tbl)) { pv = ReadSmbVals(tbl); phys = ph; tlen = len; physRead = true; }
+            bool got = false;
+            // preferred: locate a physical copy of the exact table written by the last Apply
+            if (prof.lastSmbTable.size() >= 0x1E) {
+                std::vector<uint64_t> hits; std::wstring why;
+                if (kl.ScanPhys(prof.lastSmbTable, hits, 16, why)) {
+                    std::vector<uint8_t> tbl(prof.lastSmbTable.size());
+                    if (kl.PhysRead(hits[0], tbl.data(), (uint32_t)tbl.size()) && tbl == prof.lastSmbTable) {
+                        pv = ReadSmbVals(tbl); phys = hits[0]; tlen = (uint32_t)tbl.size(); physRead = true; got = true;
+                    }
+                }
+            }
+            if (!got) {
+                uint64_t ph = 0; uint32_t len = 0; std::vector<uint8_t> tbl;
+                if (kl.FindSmbiosTable(ph, len, tbl)) { pv = ReadSmbVals(tbl); phys = ph; tlen = len; physRead = true; }
+            }
         }
         kl.Unload();
         ui->OnLog(L"kernel layer unloaded");

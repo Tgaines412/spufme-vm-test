@@ -353,13 +353,13 @@ struct KernelLayer {
     }
 
     // ---- raw IOCTL primitives (codes are plain integers; no names are stored) ----
-    bool RawRead13(uint64_t pa, void* out, uint32_t len) {
-        DWORD ret = 0;
-        return DeviceIoControl(dev, 0x13, &pa, 8, out, len, &ret, nullptr) && ret == len;
-    }
-    bool RawRead10(uint64_t pa, void* out, uint32_t len) {
-        DWORD ret = 0;
-        return DeviceIoControl(dev, 0x10, &pa, 8, out, len, &ret, nullptr) && ret == len;
+    DWORD lastIoErr = 0;
+    bool IoctlPhysRead(uint64_t pa, void* out, uint32_t len, bool bulk) {
+        DWORD ret = 0; SetLastError(0);
+        BOOL ok = DeviceIoControl(dev, bulk ? 0x13 : 0x10, &pa, 8, out, len, &ret, nullptr) && ret == len;
+        lastIoErr = ok ? 0 : GetLastError();
+        mapsSinceRestart++;
+        return ok != FALSE;
     }
     uint64_t ReadMsr(uint32_t msr) {
         if (dev == INVALID_HANDLE_VALUE) return 0;
@@ -367,33 +367,44 @@ struct KernelLayer {
         if (!DeviceIoControl(dev, 0x08, &in, 4, &out, 8, &ret, nullptr) || ret < 8) return 0;
         return out;
     }
-    // One mapping event: large physical reads use the bulk path; falls back to the buffered path;
-    // refreshes the helper after 32 mappings (its internal mapping cache is finite) and on failure.
-    bool ReadChunk(uint64_t pa, void* dst, uint32_t n) {
+    // One physical read attempt. A range that contains a page-table page cannot be mapped by the helper
+    // (error 1360) and must be split by the caller; other failures refresh the helper once.
+    bool PhysReadTry(uint64_t pa, void* dst, uint32_t len) {
         for (int attempt = 0; attempt < 2; attempt++) {
-            if (dev == INVALID_HANDLE_VALUE || mapsSinceRestart >= restartEvery) { if (!RestartDriver() && dev == INVALID_HANDLE_VALUE) return false; }
+            if (dev == INVALID_HANDLE_VALUE) { if (!RestartDriver() && dev == INVALID_HANDLE_VALUE) return false; }
+            if (mapsSinceRestart >= restartEvery) RestartDriver();
             bool ok = false;
-            if (n >= 0x400 && n <= 0xFFFC00) ok = RawRead13(pa, dst, n);
-            if (!ok && n <= 0x40000) ok = RawRead10(pa, dst, n);
-            mapsSinceRestart++;
+            if (len >= 0x400) ok = IoctlPhysRead(pa, dst, len, true);
+            if (!ok && lastIoErr != 1360 && len <= 0x40000) ok = IoctlPhysRead(pa, dst, len, false);
             if (ok) return true;
-            RestartDriver();
+            if (lastIoErr == 1360) return false;
+            if (attempt == 0) RestartDriver();
         }
         return false;
     }
-    // Physical read: never fails; unreachable pages are zero-filled.
+    // Physical read: never fails; ranges that cannot be mapped are split down to single pages and zero-filled.
     bool PhysRead(uint64_t pa, void* out, uint32_t len) {
-        uint8_t* o = (uint8_t*)out; uint32_t done = 0;
-        while (done < len) {
-            uint64_t cur = pa + done;
-            uint32_t chunk = len - done; if (chunk > 0x400000) chunk = 0x400000;
-            if (!ReadChunk(cur, o + done, chunk)) {
-                for (uint32_t off = 0; off < chunk; off += 0x1000) {
-                    uint32_t pn = chunk - off; if (pn > 0x1000) pn = 0x1000;
-                    if (!ReadChunk(cur + off, o + done + off, pn)) memset(o + done + off, 0, pn);
-                }
+        uint8_t* o = (uint8_t*)out;
+        if (len < 4) { uint64_t base = pa & ~3ULL; uint8_t t[4] = {}; PhysRead(base, t, 4); memcpy(o, t + (pa & 3), len); return true; }
+        struct Job { uint64_t pa; uint8_t* dst; uint32_t len; };
+        std::vector<Job> st; st.push_back({ pa, o, len });
+        while (!st.empty()) {
+            Job j = st.back(); st.pop_back();
+            if (!j.len) continue;
+            uint32_t chunk = j.len > 0x400000 ? 0x400000 : j.len;
+            if (chunk == j.len) {
+                if (PhysReadTry(j.pa, j.dst, j.len)) continue;
+                uint64_t pgA = j.pa & ~0xFFFULL, pgB = (j.pa + j.len + 0xFFF) & ~0xFFFULL;
+                uint64_t pages = (pgB - pgA) >> 12;
+                if (pages <= 1) { memset(j.dst, 0, j.len); continue; }
+                uint64_t mid = pgA + (pages / 2) * 0x1000;
+                uint32_t leftLen = (uint32_t)(mid - j.pa);
+                st.push_back({ mid, j.dst + leftLen, j.len - leftLen });
+                st.push_back({ j.pa, j.dst, leftLen });
+            } else {
+                st.push_back({ j.pa + chunk, j.dst + chunk, j.len - chunk });
+                st.push_back({ j.pa, j.dst, chunk });
             }
-            done += chunk;
         }
         return true;
     }
@@ -420,7 +431,8 @@ struct KernelLayer {
             *(uint32_t*)(e + 8) = v;
         }
         for (int attempt = 0; attempt < 2; attempt++) {
-            if (dev == INVALID_HANDLE_VALUE || mapsSinceRestart >= restartEvery) { if (!RestartDriver() && dev == INVALID_HANDLE_VALUE) return false; }
+            if (dev == INVALID_HANDLE_VALUE) { if (!RestartDriver() && dev == INVALID_HANDLE_VALUE) return false; }
+            if (mapsSinceRestart >= restartEvery) RestartDriver();
             DWORD ret = 0;
             BOOL ok = DeviceIoControl(dev, 0x14, in.data(), (DWORD)inlen, ob.data(), (DWORD)inlen, &ret, nullptr);
             mapsSinceRestart++;

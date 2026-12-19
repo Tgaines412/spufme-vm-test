@@ -581,6 +581,7 @@ struct Prof {
     std::vector<MntTgt> mnts;
     std::vector<GpuTgt> gpus;
     std::wstring lastT4Mfg, lastT4Ver, lastT4Asset, lastT4Part;
+    std::vector<uint8_t> lastSmbTable;            // patched SMBIOS table written by the last Apply (verify marker)
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -635,6 +636,7 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
         PutU32(b, g.nSubVendor); PutU32(b, g.nSubSystem); PutU32(b, g.nRevision); PutU32(b, g.hits); PutU32(b, g.dxgiChanged ? 1 : 0);
     }
     PutWStr(b, pr.lastT4Mfg); PutWStr(b, pr.lastT4Ver); PutWStr(b, pr.lastT4Asset); PutWStr(b, pr.lastT4Part);
+    PutBytes(b, pr.lastSmbTable);
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -686,6 +688,7 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
     }
     if (r.ok && r.Rem() < 4) return true;
     pr.lastT4Mfg = r.WStr(); pr.lastT4Ver = r.WStr(); pr.lastT4Asset = r.WStr(); pr.lastT4Part = r.WStr();
+    if (r.ok && r.Rem() >= 4) pr.lastSmbTable = r.Bytes();
     return r.ok;
 }
 static bool DpapiCrypt(bool protect, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
