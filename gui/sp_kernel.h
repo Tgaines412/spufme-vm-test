@@ -2,6 +2,39 @@
 // KASLR resolution, module walk, physical map, disk serial patch). No user-facing names here.
 #pragma once
 #include "sp_common.h"
+#include <winver.h>
+
+// ---------------- kernel build gate ----------------
+// Kernel offsets are only valid for the exact kernel/storage driver builds listed here.
+// The check runs in user mode BEFORE the helper is loaded, so an unknown Windows build can
+// never reach a pointer chase with stale offsets.
+struct KernelCompat { bool ok = false; bool diskOk = false; std::wstring ntVer, storportVer, mssVer, classpnpVer; };
+static std::wstring FileVersionOf(const std::wstring& path) {
+    DWORD dummy = 0; DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (!sz) return L"";
+    std::vector<uint8_t> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return L"";
+    VS_FIXEDFILEINFO* fi = nullptr; UINT n = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", (void**)&fi, &n) || !fi) return L"";
+    wchar_t s[64];
+    swprintf(s, 64, L"%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+    return s;
+}
+static KernelCompat CheckKernelCompat() {
+    KernelCompat k;
+    wchar_t wd[MAX_PATH] = L""; UINT n = GetSystemWindowsDirectoryW(wd, MAX_PATH);
+    std::wstring base = n ? std::wstring(wd, n) : L"C:\\Windows";
+    k.ntVer = FileVersionOf(base + L"\\System32\\ntoskrnl.exe");
+    k.storportVer = FileVersionOf(base + L"\\System32\\drivers\\storport.sys");
+    k.mssVer = FileVersionOf(base + L"\\System32\\drivers\\mssmbios.sys");
+    k.classpnpVer = FileVersionOf(base + L"\\System32\\drivers\\classpnp.sys");
+    // Tested profile: Windows 11 24H2 / Server 2025 kernel 10.0.26100.34029
+    if (k.ntVer == L"10.0.26100.34029" && k.mssVer == L"10.0.26100.1") {
+        k.ok = true;
+        k.diskOk = (k.storportVer == L"10.0.26100.34029" && k.classpnpVer == L"10.0.26100.33822");
+    }
+    return k;
+}
 
 #pragma pack(push, 8)
 struct MsrPacket { uint32_t op; uint32_t msr; uint64_t value; };

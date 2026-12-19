@@ -150,15 +150,22 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     std::vector<DiskTgt> diskTg;
 
     // ---------- kernel phase ----------
+    KernelCompat kc = CheckKernelCompat();
     KernelLayer kl;
-    bool kernelUp = kl.Load();
+    bool kernelUp = kc.ok && kl.Load();
     if (!kernelUp) {
-        res.kernelUnavailable = true; res.code = kl.lastCode;
-        std::wstring cs = std::to_wstring(kl.lastCode);
-        ui->OnLog(L"kernel layer unavailable (code " + cs + L")");
+        res.kernelUnavailable = true; res.code = kc.ok ? kl.lastCode : 0xE100;
         ui->OnBanner(true);
-        setL(L_KASLR, ST_FAIL, L"unavailable (code " + cs + L")");
-        ui->OnDetail(L"Kernel Base    : unavailable (code " + cs + L")");
+        if (kc.ok) {
+            std::wstring cs = std::to_wstring(kl.lastCode);
+            ui->OnLog(L"kernel layer unavailable (code " + cs + L")");
+            setL(L_KASLR, ST_FAIL, L"unavailable (code " + cs + L")");
+            ui->OnDetail(L"Kernel Base    : unavailable (code " + cs + L")");
+        } else {
+            ui->OnLog(L"kernel layer unavailable (unsupported Windows build " + kc.ntVer + L")");
+            setL(L_KASLR, ST_FAIL, L"unsupported build");
+            ui->OnDetail(L"Kernel Base    : unavailable (Windows build " + kc.ntVer + L" is not supported)");
+        }
         setL(L_PHYSMAP, ST_FAIL, L"unavailable");
         ui->OnDetail(L"Physical Map   : unavailable");
         setL(L_DISK, ST_FAIL, L"kernel layer unavailable");
@@ -228,7 +235,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         }
         // disk serials (lower LUN extension Identity.SerialNumber)
         int disksSeen = 0, disksOk = 0, disksFail = 0;
-        if (kaslrOk) {
+        if (kaslrOk && kc.diskOk) {
             for (int di = 0; di < 8; di++) {
                 wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", di);
                 HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -251,7 +258,11 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 }
             }
         }
-        if (kaslrOk) {
+        if (kaslrOk && !kc.diskOk) {
+            setL(L_DISK, ST_FAIL, L"unsupported storage build");
+            ui->OnDetail(L"Disk Serial    : unavailable (storage driver build " + kc.storportVer + L" / " + kc.classpnpVer + L" is not supported)");
+        }
+        if (kaslrOk && kc.diskOk) {
             if (disksSeen == 0) {
                 setL(L_DISK, ST_NA, L"no disk serial exposed");
                 ui->OnDetail(L"Disk Serial    : not exposed by this system");
@@ -436,11 +447,13 @@ static int DoVerify(UiSink* ui) {
     std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
 
     // kernel layer: physical read (brief load) + KASLR
-    KernelLayer kl; bool kup = kl.Load();
+    KernelCompat kc = CheckKernelCompat();
+    KernelLayer kl; bool kup = kc.ok && kl.Load();
     bool kaslrOk = false, physRead = false; uint64_t kbase = 0, phys = 0; uint32_t tlen = 0;
     SmbVals pv;
     if (!kup) {
-        ui->OnLog(L"kernel layer unavailable (code " + std::to_wstring(kl.lastCode) + L")");
+        if (kc.ok) ui->OnLog(L"kernel layer unavailable (code " + std::to_wstring(kl.lastCode) + L")");
+        else ui->OnLog(L"kernel layer unavailable (unsupported Windows build " + kc.ntVer + L")");
     } else {
         ui->OnLog(L"kernel layer loaded");
         kaslrOk = kl.ResolveBase(); kbase = kl.ntBase;
@@ -566,7 +579,7 @@ static int DoVerify(UiSink* ui) {
     }
     // KASLR
     if (kaslrOk) { st[L_KASLR] = ST_PASS; prv[L_KASLR] = HexW(kbase); det[L_KASLR] = L"Kernel Base    : " + HexW(kbase) + L" (KASLR resolved, image verified)"; }
-    else { st[L_KASLR] = ST_FAIL; prv[L_KASLR] = kup ? L"unresolved" : L"kernel layer unavailable (code " + std::to_wstring(kl.lastCode) + L")"; det[L_KASLR] = L"Kernel Base    : unavailable"; }
+    else { st[L_KASLR] = ST_FAIL; prv[L_KASLR] = kup ? L"unresolved" : (kc.ok ? (L"kernel layer unavailable (code " + std::to_wstring(kl.lastCode) + L")") : L"unsupported build"); det[L_KASLR] = kc.ok ? L"Kernel Base    : unavailable" : (L"Kernel Base    : unavailable (Windows build " + kc.ntVer + L" is not supported)"); }
     // Physical map
     if (physRead) { st[L_PHYSMAP] = ST_PASS; prv[L_PHYSMAP] = L"table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" B)"; det[L_PHYSMAP] = L"Physical Map   : SMBIOS table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" bytes)"; }
     else { st[L_PHYSMAP] = ST_FAIL; prv[L_PHYSMAP] = kup ? L"table not found" : L"unavailable"; det[L_PHYSMAP] = L"Physical Map   : unavailable"; }
