@@ -38,6 +38,7 @@ static std::wstring FileVersionOf(const std::wstring& path) {
     swprintf(s, 64, L"%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
     return s;
 }
+#include "sp_resolve.h"
 static KernelCompat CheckKernelCompat() {
     KernelCompat k;
     wchar_t wd[MAX_PATH] = L""; UINT n = GetSystemWindowsDirectoryW(wd, MAX_PATH);
@@ -46,12 +47,35 @@ static KernelCompat CheckKernelCompat() {
     k.storportVer = FileVersionOf(base + L"\\System32\\drivers\\storport.sys");
     k.mssVer = FileVersionOf(base + L"\\System32\\drivers\\mssmbios.sys");
     k.classpnpVer = FileVersionOf(base + L"\\System32\\drivers\\classpnp.sys");
-    for (const auto& p : kKernelProfiles) {
-        if (k.ntVer == p.ntVer && k.mssVer == p.mssVer) {
-            k.ok = true; k.prof = &p;
-            k.diskOk = (k.storportVer == p.spVer && k.classpnpVer == p.cpVer);
-            break;
+    bool force = false;
+    { wchar_t v[8] = L""; if (GetEnvironmentVariableW(L"SPUFME_RESOLVE", v, 8) && v[0] == L'1') force = true; }
+    if (!force) {
+        for (const auto& p : kKernelProfiles) {
+            if (k.ntVer == p.ntVer && k.mssVer == p.mssVer) {
+                k.ok = true; k.prof = &p;
+                k.diskOk = (k.storportVer == p.spVer && k.classpnpVer == p.cpVer);
+                break;
+            }
         }
+    } else Trace(L"resolve: forced dynamic");
+    if (!k.prof && !k.ntVer.empty()) {
+        static KernelProfile dyn; static std::wstring sNt, sMss, sSp, sCp, dynKey;
+        if (dynKey.empty() || dynKey != k.ntVer) {
+            std::wstring log;
+            KernelProfile tmp{};
+            bool ok = ResolveDynamicProfile(k, L"C:\\ProgramData\\Spufme\\cache", tmp, log);
+            Trace(L"resolve dynamic: %ls", log.c_str());
+            if (ok) {
+                sNt = k.ntVer; sMss = k.mssVer; sSp = k.storportVer; sCp = k.classpnpVer;
+                tmp.ntVer = sNt.c_str(); tmp.mssVer = sMss.c_str(); tmp.spVer = sSp.c_str(); tmp.cpVer = sCp.c_str();
+                dyn = tmp; dynKey = k.ntVer;
+                Trace(L"resolve offsets: ki=0x%llX shadow=0x%llX phys=0x%llX len=0x%llX ver=0x%llX mod=0x%llX mss=0x%X/0x%X fdo=0x%X serLen=0x%X serBuf=0x%X",
+                    (unsigned long long)dyn.rvaKiSystemCall64, (unsigned long long)dyn.rvaKiSystemCall64Shadow, (unsigned long long)dyn.rvaWmipPhys,
+                    (unsigned long long)dyn.rvaWmipLen, (unsigned long long)dyn.rvaWmipVer, (unsigned long long)dyn.rvaPsLoadedModuleList,
+                    dyn.mssObj0, dyn.mssObj1, dyn.fdoLowerPdo, dyn.unitSerialLen, dyn.unitSerialBuf);
+            }
+        }
+        if (!dynKey.empty() && dynKey == k.ntVer) { k.ok = true; k.prof = &dyn; k.diskOk = true; }
     }
     return k;
 }
@@ -326,7 +350,7 @@ static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std:
     uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) { why = L"no extension"; return false; }
     uint32_t tag = 0; if (!KRead32(dev, ext, tag)) { why = L"tag unreadable"; return false; }
     Trace(L"    unit ext=0x%llX tag=0x%08X", (unsigned long long)ext, tag);
-    if (tag != kp->unitTag) { why = L"tag=" + HexU32(tag); return false; }   // only touch a known LUN extension object
+    if (kp->unitTag != 0 && tag != kp->unitTag) { why = L"tag=" + HexU32(tag); return false; }   // only touch a known LUN extension object
     uint16_t slen = 0; uint64_t sbuf = 0;
     if (!KRead(dev, ext + kp->unitSerialLen, &slen, 2)) { why = L"len unreadable"; return false; }
     if (!KRead64(dev, ext + kp->unitSerialBuf, sbuf)) { why = L"bufptr unreadable"; return false; }

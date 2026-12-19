@@ -95,6 +95,8 @@ jobs:
             $drv = @(Get-ChildItem "$env:TEMP","$env:WINDIR\Temp","$env:WINDIR\System32\drivers","C:\ProgramData\Spufme" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'etdrv|\.sys$' -and $_.Name -ne 'boot.cmd' } | ForEach-Object { $_.FullName })
             Say "SYSLIKE_FILES[$tag]=" + ($drv -join ',')
           }
+          $env:SPUFME_RESOLVE = '1'
+          Say "SPUFME_RESOLVE=$env:SPUFME_RESOLVE (exercise runtime PDB resolver)"
           $p = Start-Process -FilePath "$wt\spufme.exe" -PassThru
           $top = [IntPtr]::Zero
           for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited) { break }; if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $top = $p.MainWindowHandle; break } }
@@ -210,6 +212,8 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item "$env:USERPROFILE\Desktop\spufme-log.txt" artifacts\spufme-log.txt -ErrorAction SilentlyContinue
           if (Test-Path artifacts) { Get-ChildItem artifacts | ForEach-Object { "$($_.Name) $($_.Length)" } }
           exit 0
       - name: upload
