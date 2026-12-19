@@ -10,11 +10,13 @@
 #define ID_EXIT 1005
 #define ID_DETAILS 1006
 #define ID_LOG 1007
+#define ID_ACK 1008
 #define ID_TITLE 2001
 #define ID_SUBTITLE 2002
 #define ID_PILL0 2010
 #define ID_BANNER 2020
 #define ID_SUMMARY 2030
+#define ID_PANEL 2040
 #define ID_ROW_BASE 2100
 #define ID_DETAILS_EDIT 2200
 #define ID_LOG_EDIT 2201
@@ -51,8 +53,17 @@ static const COLORREF C_BANNER_FG = RGB(254, 226, 226);
 static const COLORREF C_EDIT_BG = RGB(9, 11, 15);
 static const COLORREF C_EDIT_FG = RGB(201, 209, 217);
 static const COLORREF C_LINK = RGB(125, 170, 255);
+static const COLORREF C_PANEL = RGB(19, 23, 30);
+static const COLORREF C_PANEL_BORDER = RGB(48, 57, 72);
 
 static const wchar_t* kBannerText = L"Kernel layer unavailable on this machine \u2014 spoof will be partial. Do not launch game.";
+static const wchar_t* kPanelText =
+    L"BEFORE YOU CLICK APPLY SPOOF \u2014 turn these OFF, then Start \u2192 Power \u2192 Restart:\r\n"
+    L"     \u2022  Memory integrity  \u2014  Windows Security \u2192 Device security \u2192 Core isolation\r\n"
+    L"     \u2022  Microsoft Vulnerable Driver Blocklist  \u2014  same page (bottom toggle)\r\n"
+    L"     \u2022  Smart App Control  \u2014  Windows Security \u2192 App & browser control \u2192 Smart App Control\r\n"
+    L"     \u2022  Secure Boot  \u2014  BIOS / UEFI setup  (Boot \u2192 Secure Boot \u2192 Disabled)\r\n"
+    L"Games that require Secure Boot or TPM will not launch while these are off.";
 static const wchar_t* kGameProcs[] = {
     L"EasyAntiCheat.exe", L"EasyAntiCheat_EOS.exe", L"BEService.exe", L"BEService_x64.exe", L"vgc.exe", L"vgtray.exe",
     L"FaceitClient.exe", L"GameMon.des", L"GameGuard.des", L"xigncode.exe", L"PnkBstra.exe", L"PnkBstrA.exe", L"PnkBstrB.exe",
@@ -68,10 +79,10 @@ static HWND g_hwnd = nullptr;
 static int g_dpi = 96;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
-static HFONT g_fTitle, g_fSub, g_fPill, g_fBtn, g_fBtnBig, g_fBtnSmall, g_fSummary, g_fRowBadge, g_fRowName, g_fRowVal, g_fEdit;
-static HBRUSH g_brBg, g_brRow, g_brRowFlash, g_brEdit, g_brBanner;
+static HFONT g_fTitle, g_fSub, g_fPill, g_fBtn, g_fBtnBig, g_fBtnSmall, g_fSummary, g_fRowBadge, g_fRowName, g_fRowVal, g_fEdit, g_fPanel;
+static HBRUSH g_brBg, g_brRow, g_brRowFlash, g_brEdit, g_brBanner, g_brPanel;
 
-static HWND g_title, g_sub, g_pill[4], g_banner, g_summary;
+static HWND g_title, g_sub, g_pill[5], g_banner, g_summary, g_panel, g_btnAck;
 static HWND g_btnApply, g_btnVerify, g_btnRevert, g_btnBoot, g_btnExit, g_btnDetails, g_btnLog;
 static HWND g_editDetails, g_editLog;
 static HWND g_rowBadge[L_COUNT], g_rowName[L_COUNT], g_rowPrev[L_COUNT];
@@ -79,14 +90,16 @@ static RECT g_rcRow[L_COUNT];
 static int g_rowSt[L_COUNT];
 static std::wstring g_rowPv[L_COUNT];
 static uint64_t g_rowFlash[L_COUNT];
-static int g_pillSt[4] = { 1, 1, 1, 1 };
+static int g_pillSt[5] = { 1, 1, 1, 1, 1 };
 
 struct PreflightState {
-    bool admin = false, hvci = false, sb = false, game = false;
-    bool Pass() const { return admin && !hvci && !sb && !game; }
+    bool admin = false, hvci = false, blocklist = false, sac = false, sb = false, game = false;
+    bool Pass() const { return admin && !game; }                 // Apply allowed after the instructions are acknowledged
+    bool KernelClean() const { return !hvci && !blocklist && !sac && !sb; }
 } g_pf;
 
 static bool g_busy = false, g_bannerKernel = false, g_bannerShown = false, g_detailsVis = true, g_logVis = true, g_bootInstalled = false, g_firstTick = true;
+static bool g_ack = false, g_runStarted = false;
 static COLORREF g_summaryColor = C_MUTED;
 static std::wstring g_summaryText;
 static int g_pendTick = 0;
@@ -120,7 +133,7 @@ static void CreateFonts() {
     if (g_fTitle) DeleteObject(g_fTitle); if (g_fSub) DeleteObject(g_fSub); if (g_fPill) DeleteObject(g_fPill);
     if (g_fBtn) DeleteObject(g_fBtn); if (g_fBtnBig) DeleteObject(g_fBtnBig); if (g_fBtnSmall) DeleteObject(g_fBtnSmall);
     if (g_fSummary) DeleteObject(g_fSummary); if (g_fRowBadge) DeleteObject(g_fRowBadge); if (g_fRowName) DeleteObject(g_fRowName);
-    if (g_fRowVal) DeleteObject(g_fRowVal); if (g_fEdit) DeleteObject(g_fEdit);
+    if (g_fRowVal) DeleteObject(g_fRowVal); if (g_fEdit) DeleteObject(g_fEdit); if (g_fPanel) DeleteObject(g_fPanel);
     g_fTitle = MakeFont(24, FW_SEMIBOLD, L"Segoe UI");
     g_fSub = MakeFont(11, FW_NORMAL, L"Segoe UI");
     g_fPill = MakeFont(11, FW_SEMIBOLD, L"Segoe UI Symbol");
@@ -132,16 +145,19 @@ static void CreateFonts() {
     g_fRowName = MakeFont(11, FW_SEMIBOLD, L"Segoe UI");
     g_fRowVal = MakeFont(10, FW_NORMAL, L"Segoe UI");
     g_fEdit = MakeFont(10, FW_NORMAL, L"Consolas");
+    g_fPanel = MakeFont(10, FW_NORMAL, L"Segoe UI");
 }
 static void CreateBrushes() {
     g_brBg = CreateSolidBrush(C_BG); g_brRow = CreateSolidBrush(C_ROW); g_brRowFlash = CreateSolidBrush(C_ROW_FLASH);
-    g_brEdit = CreateSolidBrush(C_EDIT_BG); g_brBanner = CreateSolidBrush(C_BANNER_BG);
+    g_brEdit = CreateSolidBrush(C_EDIT_BG); g_brBanner = CreateSolidBrush(C_BANNER_BG); g_brPanel = CreateSolidBrush(C_PANEL);
 }
 static void ApplyFonts() {
     SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fTitle, TRUE);
     SendMessageW(g_sub, WM_SETFONT, (WPARAM)g_fSub, TRUE);
-    for (int i = 0; i < 4; i++) SendMessageW(g_pill[i], WM_SETFONT, (WPARAM)g_fPill, TRUE);
+    for (int i = 0; i < 5; i++) SendMessageW(g_pill[i], WM_SETFONT, (WPARAM)g_fPill, TRUE);
     SendMessageW(g_banner, WM_SETFONT, (WPARAM)g_fPill, TRUE);
+    SendMessageW(g_panel, WM_SETFONT, (WPARAM)g_fPanel, TRUE);
+    SendMessageW(g_btnAck, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
     SendMessageW(g_summary, WM_SETFONT, (WPARAM)g_fSummary, TRUE);
     SendMessageW(g_btnApply, WM_SETFONT, (WPARAM)g_fBtnBig, TRUE);
     SendMessageW(g_btnVerify, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
@@ -168,11 +184,13 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.15", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    const wchar_t* pl[4] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
-    for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.16", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    const wchar_t* pl[5] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Blocklist / SAC \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
+    for (int i = 0; i < 5; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     ShowWindow(g_banner, SW_HIDE);
+    g_panel = MkStatic(hwnd, ID_PANEL, kPanelText, SS_LEFT | SS_NOPREFIX | WS_BORDER);
+    g_btnAck = MkButton(hwnd, ID_ACK, L"I have turned these OFF and restarted Windows");
     g_btnApply = MkButton(hwnd, ID_APPLY, L"Apply Spoof");
     g_btnVerify = MkButton(hwnd, ID_VERIFY, L"Verify");
     g_btnRevert = MkButton(hwnd, ID_REVERT, L"Revert");
@@ -199,17 +217,21 @@ static void Layout() {
     MoveWindow(g_title, pad, y, S(190), S(32), TRUE);
     MoveWindow(g_sub, pad + S(124), y + S(12), W - pad * 2 - S(124), S(20), TRUE);
     y += S(38);
-    int gap = S(8), pw = (W - 2 * pad - 3 * gap) / 4, ph = S(30);
+    int gap = S(8), pw = (W - 2 * pad - 4 * gap) / 5, ph = S(30);
     if (pw < 10) pw = 10;
-    for (int i = 0; i < 4; i++) MoveWindow(g_pill[i], pad + i * (pw + gap), y, pw, ph, TRUE);
+    for (int i = 0; i < 5; i++) MoveWindow(g_pill[i], pad + i * (pw + gap), y, pw, ph, TRUE);
     y += ph + S(10);
-    bool showBanner = g_pf.hvci || g_bannerKernel;
+    bool showBanner = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
     g_bannerShown = showBanner;
     if (showBanner) {
         MoveWindow(g_banner, pad, y, W - 2 * pad, S(30), TRUE);
         ShowWindow(g_banner, SW_SHOWNA);
         y += S(30) + S(10);
     } else ShowWindow(g_banner, SW_HIDE);
+    MoveWindow(g_panel, pad, y, W - 2 * pad, S(106), TRUE);
+    y += S(106) + S(6);
+    MoveWindow(g_btnAck, pad, y, W - 2 * pad, S(30), TRUE);
+    y += S(30) + S(10);
     int bh = S(48), by = y;
     int applyW = S(220), b2w = S(104), bootW = S(196), exitW = S(86), b2h = S(38), b2y = by + (bh - b2h) / 2;
     int x = pad;
@@ -276,10 +298,28 @@ static bool SecureBootOn() {
     if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State", L"UEFISecureBootEnabled", v)) return v == 1;
     return false;
 }
+static bool BlocklistOn() {
+    DWORD v = 0;
+    if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", v)) return v != 0;
+    return false;
+}
+static bool SacOn() {
+    DWORD v = 0;
+    if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", L"VerifiedAndReputablePolicyState", v)) return v == 1 || v == 2;
+    return false;
+}
 static bool GameRunning() { return ProcessRunningAny(kGameProcs, sizeof(kGameProcs) / sizeof(kGameProcs[0])); }
 
+static void SetSummary(const std::wstring& t);
+static std::wstring IdleSummary() {
+    if (!g_pf.admin) return L"Run as administrator";
+    if (g_pf.game) return L"Game / anti-cheat running \u2014 close it first";
+    if (!g_ack) return L"Read the steps above, then tick the box to enable Apply Spoof";
+    if (!g_pf.KernelClean()) return L"Settings still ON \u2014 turn them off, restart Windows, then click Apply Spoof";
+    return L"Ready \u2014 click Apply Spoof";
+}
 static void UpdateButtons() {
-    EnableWindow(g_btnApply, (!g_busy && g_pf.Pass()) ? TRUE : FALSE);
+    EnableWindow(g_btnApply, (!g_busy && g_pf.Pass() && g_ack) ? TRUE : FALSE);
     EnableWindow(g_btnVerify, !g_busy);
     EnableWindow(g_btnRevert, !g_busy);
     EnableWindow(g_btnBoot, !g_busy);
@@ -287,20 +327,21 @@ static void UpdateButtons() {
     if (g_btnApply) InvalidateRect(g_btnApply, nullptr, TRUE);
 }
 static void RefreshPreflight() {
-    PreflightState p; p.admin = IsAdminToken(); p.hvci = HvciOn(); p.sb = SecureBootOn(); p.game = GameRunning();
-    bool changed = p.admin != g_pf.admin || p.hvci != g_pf.hvci || p.sb != g_pf.sb || p.game != g_pf.game;
+    PreflightState p; p.admin = IsAdminToken(); p.hvci = HvciOn(); p.blocklist = BlocklistOn(); p.sac = SacOn(); p.sb = SecureBootOn(); p.game = GameRunning();
+    bool changed = p.admin != g_pf.admin || p.hvci != g_pf.hvci || p.blocklist != g_pf.blocklist || p.sac != g_pf.sac || p.sb != g_pf.sb || p.game != g_pf.game;
     g_pf = p;
-    int st[4] = { p.admin ? 0 : 1, p.hvci ? 1 : 0, p.sb ? 1 : 0, p.game ? 1 : 0 };
-    const wchar_t* labels[4] = { L"Admin", L"HVCI / Core Isolation", L"Secure Boot", L"Game / AC closed" };
-    for (int i = 0; i < 4; i++) {
+    int st[5] = { p.admin ? 0 : 1, p.hvci ? 1 : 0, (p.blocklist || p.sac) ? 1 : 0, p.sb ? 1 : 0, p.game ? 1 : 0 };
+    const wchar_t* labels[5] = { L"Admin", L"HVCI / Core Isolation", L"Blocklist / SAC", L"Secure Boot", L"Game / AC closed" };
+    for (int i = 0; i < 5; i++) {
         g_pillSt[i] = st[i];
         SetCtlText(g_pill[i], std::wstring(labels[i]) + (st[i] == 0 ? L" \u2713" : L" \u2717"));
         InvalidateRect(g_pill[i], nullptr, TRUE);
     }
     if (changed) {
         UpdateButtons();
-        bool want = g_pf.hvci || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
         if (want != g_bannerShown) Layout();
+        if (!g_runStarted && !g_busy) SetSummary(IdleSummary());
     }
 }
 
@@ -417,7 +458,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         for (int i = 0; i < L_COUNT; i++) { g_rowSt[i] = ST_PENDING; g_rowFlash[i] = 0; }
         SetWindowTextW(g_editDetails, L"Apply to see exactly what changed (before \u2192 after).");
         RefreshPreflight();
-        SetSummary(g_pf.Pass() ? L"Ready \u2014 click Apply Spoof" : L"Preflight not passed \u2014 see status above");
+        SetSummary(IdleSummary());
         UpdateButtons();
         Layout();
         SetTimer(hwnd, 1, 80, nullptr);
@@ -447,11 +488,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SetBkMode(dc, OPAQUE); SetBkColor(dc, C_EDIT_BG); SetTextColor(dc, C_EDIT_FG); return (LRESULT)g_brEdit;
         }
         if (h == g_banner) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BANNER_BG); SetTextColor(dc, C_BANNER_FG); return (LRESULT)g_brBanner; }
+        if (h == g_panel) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_PANEL); SetTextColor(dc, C_TEXT); return (LRESULT)g_brPanel; }
         SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BG);
         if (h == g_title) { SetTextColor(dc, C_TEXT); return (LRESULT)g_brBg; }
         if (h == g_sub) { SetTextColor(dc, C_MUTED); return (LRESULT)g_brBg; }
         if (h == g_summary) { SetTextColor(dc, g_summaryColor); return (LRESULT)g_brBg; }
-        for (int i = 0; i < 4; i++) if (h == g_pill[i]) { SetTextColor(dc, g_pillSt[i] == 0 ? C_GREEN : C_RED); return (LRESULT)g_brBg; }
+        for (int i = 0; i < 5; i++) if (h == g_pill[i]) { SetTextColor(dc, g_pillSt[i] == 0 ? C_GREEN : C_RED); return (LRESULT)g_brBg; }
         for (int i = 0; i < L_COUNT; i++) {
             if (h == g_rowBadge[i]) { bool fl = g_rowFlash[i] > GetTickCount64(); SetBkColor(dc, fl ? C_ROW_FLASH : C_ROW); SetTextColor(dc, BadgeColor(g_rowSt[i])); return (LRESULT)(fl ? g_brRowFlash : g_brRow); }
             if (h == g_rowName[i]) { bool fl = g_rowFlash[i] > GetTickCount64(); SetBkColor(dc, fl ? C_ROW_FLASH : C_ROW); SetTextColor(dc, C_TEXT); return (LRESULT)(fl ? g_brRowFlash : g_brRow); }
@@ -472,6 +514,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SelectObject(dc, old);
             return TRUE;
         }
+        if (id == ID_ACK) {
+            FillRect(dc, &r, g_brPanel);
+            int bx = r.left + S(12), bs = S(16), by = r.top + (r.bottom - r.top - bs) / 2;
+            RECT box{ bx, by, bx + bs, by + bs };
+            HBRUSH bb = CreateSolidBrush(g_ack ? C_GREEN : C_BTN); FillRect(dc, &box, bb); DeleteObject(bb);
+            HBRUSH bd = CreateSolidBrush(g_ack ? C_GREEN : C_BTN_BORDER); FrameRect(dc, &box, bd); DeleteObject(bd);
+            if (g_ack) {
+                HPEN pen = CreatePen(PS_SOLID, S(2), C_BG); HPEN oldp = (HPEN)SelectObject(dc, pen);
+                MoveToEx(dc, bx + S(3), by + S(8), nullptr); LineTo(dc, bx + S(7), by + S(12)); LineTo(dc, bx + S(13), by + S(4));
+                SelectObject(dc, oldp); DeleteObject(pen);
+            }
+            RECT tr = r; tr.left = bx + bs + S(10);
+            SetBkMode(dc, TRANSPARENT); SetTextColor(dc, g_ack ? C_GREEN : C_TEXT);
+            HFONT old = (HFONT)SelectObject(dc, g_fBtn);
+            DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old);
+            return TRUE;
+        }
         bool primary = (id == ID_APPLY);
         COLORREF bg = primary ? (dis ? C_ACCENT_DIS : (pr ? C_ACCENT_PR : C_ACCENT_HI)) : (dis ? C_BTN_PR : (pr ? C_BTN_PR : C_BTN));
         HBRUSH br = CreateSolidBrush(bg); FillRect(dc, &r, br); DeleteObject(br);
@@ -486,7 +546,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_COMMAND: {
         if (HIWORD(wParam) == BN_CLICKED) {
             int id = LOWORD(wParam);
-            if (id == ID_APPLY) { if (!g_busy && g_pf.Pass()) { ResetRowsPending(); g_bannerKernel = false; SetSummary(L"Applying spoof\u2026"); StartWorker(ApplyThreadProc, nullptr); } }
+            if (id == ID_ACK) { if (!g_busy) { g_ack = !g_ack; InvalidateRect(g_btnAck, nullptr, TRUE); UpdateButtons(); if (!g_runStarted) SetSummary(IdleSummary()); } }
+            else if (id == ID_APPLY) { if (!g_busy && g_pf.Pass() && g_ack) { g_runStarted = true; ResetRowsPending(); g_bannerKernel = false; SetSummary(L"Applying spoof\u2026"); StartWorker(ApplyThreadProc, nullptr); } }
             else if (id == ID_VERIFY) { if (!g_busy) StartWorker(VerifyThreadProc, nullptr); }
             else if (id == ID_REVERT) { if (!g_busy) StartWorker(RevertThreadProc, nullptr); }
             else if (id == ID_BOOT) { if (!g_busy) StartWorker(BootThreadProc, g_bootInstalled ? nullptr : (LPVOID)1); }
@@ -538,7 +599,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_APP_BANNER: {
         g_bannerKernel = wParam != 0;
-        bool want = g_pf.hvci || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         return 0;
     }
@@ -554,7 +615,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_busy = false;
         if (kind == 1) g_bannerKernel = ku;
         UpdateButtons();
-        bool want = g_pf.hvci || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         RefreshPreflight();
         return 0;
@@ -569,7 +630,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lParam;
-        mm->ptMinTrackSize.x = S(900); mm->ptMinTrackSize.y = S(720);
+        mm->ptMinTrackSize.x = S(920); mm->ptMinTrackSize.y = S(880);
         return 0;
     }
     case WM_CLOSE:
@@ -610,7 +671,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION); wc.hIconSm = wc.hIcon;
     if (!RegisterClassExW(&wc)) return 1;
     g_hwnd = CreateWindowExW(0, L"SpufmeWnd", L"Spufme", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                             MulDiv(1000, g_dpi, 96), MulDiv(840, g_dpi, 96), nullptr, nullptr, hInst, nullptr);
+                             MulDiv(1000, g_dpi, 96), MulDiv(1000, g_dpi, 96), nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
     ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd);
     MSG msg;

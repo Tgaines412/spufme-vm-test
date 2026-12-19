@@ -127,8 +127,10 @@ jobs:
             Say "apply_enabled_after_game_closed=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
           } catch { Say "gamecheck_err: $($_.Exception.Message)" }
           Remove-Item "$env:TEMP\EasyAntiCheat.exe" -Force -ErrorAction SilentlyContinue
+          Say "apply_enabled_before_ack=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
+          [W]::Click($top, 1008); Start-Sleep -Milliseconds 500
           $applyEn = [W]::IsWindowEnabled([W]::Find($top, 1001))
-          Say "apply_enabled=$applyEn"
+          Say "apply_enabled_after_ack=$applyEn"
           Say "==== INDEPENDENT CHECKS BEFORE APPLY ===="
           Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-BEFORE $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status) | $($_.InterfaceGuid)" }
           Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-BEFORE $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)" } }

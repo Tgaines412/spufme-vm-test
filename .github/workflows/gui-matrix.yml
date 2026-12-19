@@ -73,7 +73,9 @@ jobs:
           Say "pid=$($p.Id) exited=$($p.HasExited) top=$top title=$($p.MainWindowTitle)"
           if ($top -eq [IntPtr]::Zero) { Say "NO WINDOW"; SyncLogs; exit 0 }
           Start-Sleep -Seconds 3
-          Say "apply_enabled=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
+          Say "apply_enabled_before_ack=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
+          [W]::Click($top, 1008); Start-Sleep -Milliseconds 500
+          Say "apply_enabled_after_ack=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
           [W]::Click($top, 1001)
           $deadline = (Get-Date).AddSeconds(240)
           while ((Get-Date) -lt $deadline) {

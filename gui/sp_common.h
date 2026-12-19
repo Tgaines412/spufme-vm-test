@@ -95,7 +95,7 @@ static std::wstring LogStamp() {
 }
 static void TraceReset() {
     CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
-    std::string head = W2U(L"spufme log  build 1.15  " + LogStamp() + L"\r\n");
+    std::string head = W2U(L"spufme log  build 1.16  " + LogStamp() + L"\r\n");
     WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", head, true);
     WriteThroughFile(DesktopLogPath(), head, true);
 }
