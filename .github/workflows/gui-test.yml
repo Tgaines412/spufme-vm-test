@@ -194,9 +194,9 @@ jobs:
           $ev | Select-Object -First 4 | ForEach-Object { Say ("EVT " + $_.ProviderName + " " + $_.Id + " " + (($_.Message -replace '\s+', ' ').Substring(0, [Math]::Min(300, ($_.Message -replace '\s+', ' ').Length)))) }
           $script:rep | Out-File -Encoding utf8 artifacts\report.txt
           [W]::Click($top, 1005); Start-Sleep -Seconds 2
-          $exited = $true; try { $exited = $p.HasExited } catch { $exited = $true }
-          Say "exited_after_close=$exited"
-          if (-not $exited) { try { $p.Kill() } catch {} }
+          $alive = @(Get-Process -Name spufme -ErrorAction SilentlyContinue).Count
+          Say "spufme_procs_after_exit=$alive"
+          if ($alive -gt 0) { Get-Process -Name spufme -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} } }
           Leftovers "after_exit"
           $script:rep | Out-File -Encoding utf8 artifacts\report.txt
           exit 0
