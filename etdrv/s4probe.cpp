@@ -605,17 +605,34 @@ static int ScanPhysForSerial(HANDLE dev, HANDLE h, int driveIdx, const std::stri
                 if (q && mbi.RegionSize > 0) safe = (uint32_t)mbi.RegionSize; else safe = 0;
                 if (mapFail < 8) LogF("SCAN Drive%d: short view at phys 0x%llX len 0x%X vq=%llu rgn=0x%llX -> scanning 0x%X", driveIdx, (unsigned long long)a, len, (unsigned long long)q, q ? (unsigned long long)mbi.RegionSize : 0ULL, safe);
             }
-            const uint8_t* p = (const uint8_t*)(uintptr_t)va;
+            // Read page-by-page through ReadProcessMemory so an unresolvable section page cannot AV the process.
             const char* nd = serial.data(); size_t nl = serial.size();
-            for (size_t k = 0; k + nl <= safe; k++) {
-                if (p[k] == (uint8_t)nd[0] && memcmp(p + k, nd, nl) == 0) {
-                    if (g_serialHits.size() < 64) {
-                        g_serialHits.push_back(a + k);
-                        size_t ctxLo = k > 0x30 ? k - 0x30 : 0; size_t ctxHi = (k + nl + 0x30 < safe) ? k + nl + 0x30 : safe;
-                        LogF("SCANHIT Drive%d pa=0x%llX ctx=[%s]", driveIdx, (unsigned long long)(a + k), Hex(p + ctxLo, ctxHi - ctxLo).c_str());
+            std::vector<uint8_t> obuf(0x1000 + 128);
+            size_t tail = 0; uint32_t badPages = 0;
+            for (uint32_t off = 0; off < safe; off += 0x1000) {
+                uint32_t want = (safe - off) < 0x1000 ? (safe - off) : 0x1000;
+                SIZE_T got = 0;
+                BOOL rd = ReadProcessMemory(GetCurrentProcess(), (const void*)(uintptr_t)(va + off), obuf.data() + tail, want, &got);
+                if (!rd || got == 0) {
+                    badPages++;
+                    if (badPages <= 6) LogF("SCAN Drive%d: page phys 0x%llX unreadable (rpm) - skipped", driveIdx, (unsigned long long)(a + off));
+                    tail = 0; continue;
+                }
+                size_t total = tail + (size_t)got;
+                for (size_t k = 0; k + nl <= total; k++) {
+                    if (obuf[k] == (uint8_t)nd[0] && memcmp(&obuf[k], nd, nl) == 0) {
+                        uint64_t pa = a + off - tail + k;
+                        if (g_serialHits.size() < 64) {
+                            g_serialHits.push_back(pa);
+                            size_t ctxLo = k > 0x30 ? k - 0x30 : 0; size_t ctxHi = (k + nl + 0x30 < total) ? k + nl + 0x30 : total;
+                            LogF("SCANHIT Drive%d pa=0x%llX ctx=[%s]", driveIdx, (unsigned long long)pa, Hex(&obuf[ctxLo], ctxHi - ctxLo).c_str());
+                        }
                     }
                 }
+                tail = (nl - 1) < total ? (nl - 1) : total;
+                memmove(obuf.data(), obuf.data() + total - tail, tail);
             }
+            if (badPages && badPages > 6) LogF("SCAN Drive%d: chunk 0x%llX badPages=%u", driveIdx, (unsigned long long)a, badPages);
             scanned += safe;
             UnmapPhys(dev, va);
         }
