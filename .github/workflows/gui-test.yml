@@ -232,8 +232,8 @@ jobs:
             reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_1234&PID_5678\SN1234567890" /v FriendlyName /t REG_SZ /d "Test USB Device" /f > nul
             reg add "HKLM\SYSTEM\MountedDevices" /v "\??\Volume{11111111-2222-4333-8444-555555555555}" /t REG_BINARY /d 0102030405060708090a0b0c /f > nul
             echo done > C:\Windows\Temp\reseed.done
-            "@
-            Set-Content -Path "$env:WINDIR\Temp\reseed.cmd" -Value $reseed -Encoding ASCII
+          "@
+          Set-Content -Path "$env:WINDIR\Temp\reseed.cmd" -Value $reseed -Encoding ASCII -ErrorAction Stop
             Remove-Item "$env:WINDIR\Temp\reseed.done" -ErrorAction SilentlyContinue
             schtasks.exe /Create /TN SeedUsb2 /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c $env:WINDIR\Temp\reseed.cmd" /F | Out-Null
             schtasks.exe /Run /TN SeedUsb2 | Out-Null
