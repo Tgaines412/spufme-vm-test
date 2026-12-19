@@ -587,25 +587,33 @@ static int ScanPhysForSerial(HANDLE dev, HANDLE h, int driveIdx, const std::stri
     g_serialHits.clear();
     uint64_t scanned = 0; int mapFail = 0;
     for (auto& r : g_ram) {
-        uint64_t lo = r.first & ~(uint64_t)0xFFF, hi = (r.first + r.second) & ~(uint64_t)0xFFF;
+        // 64KB-aligned spans so ZwMapViewOfSection never rounds the offset (delta=0, exact ViewSize)
+        uint64_t lo = (r.first + 0xFFFFULL) & ~0xFFFFULL, hi = (r.first + r.second) & ~0xFFFFULL;
         if (hi <= lo) continue;
         for (uint64_t a = lo; a < hi; a += chunk) {
             uint32_t len = (uint32_t)((hi - a) < chunk ? (hi - a) : chunk);
             DWORD e = 0;
             uint64_t va = MapPhys(dev, a, len, e);
             if (!va) { mapFail++; continue; }
+            MEMORY_BASIC_INFORMATION mbi{};
+            SIZE_T q = VirtualQuery((LPCVOID)(uintptr_t)va, &mbi, sizeof(mbi));
+            uint32_t safe = len;
+            if (!q || (q && mbi.RegionSize < len)) {
+                if (q && mbi.RegionSize > 0) safe = (uint32_t)mbi.RegionSize; else safe = 0;
+                if (mapFail < 8) LogF("SCAN Drive%d: short view at phys 0x%llX len 0x%X vq=%llu rgn=0x%llX -> scanning 0x%X", driveIdx, (unsigned long long)a, len, (unsigned long long)q, q ? (unsigned long long)mbi.RegionSize : 0ULL, safe);
+            }
             const uint8_t* p = (const uint8_t*)(uintptr_t)va;
             const char* nd = serial.data(); size_t nl = serial.size();
-            for (size_t k = 0; k + nl <= len; k++) {
+            for (size_t k = 0; k + nl <= safe; k++) {
                 if (p[k] == (uint8_t)nd[0] && memcmp(p + k, nd, nl) == 0) {
                     if (g_serialHits.size() < 64) {
                         g_serialHits.push_back(a + k);
-                        size_t ctxLo = k > 0x30 ? k - 0x30 : 0; size_t ctxHi = (k + nl + 0x30 < len) ? k + nl + 0x30 : len;
+                        size_t ctxLo = k > 0x30 ? k - 0x30 : 0; size_t ctxHi = (k + nl + 0x30 < safe) ? k + nl + 0x30 : safe;
                         LogF("SCANHIT Drive%d pa=0x%llX ctx=[%s]", driveIdx, (unsigned long long)(a + k), Hex(p + ctxLo, ctxHi - ctxLo).c_str());
                     }
                 }
             }
-            scanned += len;
+            scanned += safe;
             UnmapPhys(dev, va);
         }
     }
