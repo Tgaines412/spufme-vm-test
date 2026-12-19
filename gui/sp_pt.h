@@ -5,14 +5,15 @@
 
 struct PtScsiHdr {
     USHORT Length; UCHAR ScsiStatus, PathId, TargetId, Lun, CdbLength, SenseInfoLength, DataIn;
-    ULONG DataTransferLength, TimeOutValue; ULONG_PTR DataBufferOffset; ULONG SenseInfoOffset; UCHAR Cdb[16];
+    ULONG DataTransferLength, TimeOutValue, ReservedAsUlong; ULONG_PTR DataBufferOffset; ULONG SenseInfoOffset; UCHAR Cdb[16];
 };
 static DWORD g_ptLastErr = 0; static int g_ptScsiStatus = -1; static DWORD g_ptRet = 0; static DWORD g_ptHdrSize = 0; static int g_ptOpened = 0;
 // Sends a SCSI INQUIRY (non-direct IOCTL_SCSI_PASS_THROUGH) to the given physical drive. Returns bytes read.
 static bool PtScsiInquiry(int drive, bool evpd, uint8_t page, uint8_t* out, int outCap, int& got, const uint8_t* customCdb = nullptr, int cdbLen = 0) {
     got = 0; g_ptLastErr = 0; g_ptScsiStatus = -1; g_ptRet = 0; g_ptHdrSize = sizeof(PtScsiHdr); g_ptOpened = 0;
     wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", drive);
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { g_ptLastErr = GetLastError(); return false; }
     g_ptOpened = 1;

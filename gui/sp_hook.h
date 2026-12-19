@@ -110,6 +110,31 @@ static int HookStealLen(const uint8_t* code, int maxBytes) {
 static void HookPut64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void HookEmit(std::vector<uint8_t>& b, std::initializer_list<uint8_t> v) { for (uint8_t x : v) b.push_back(x); }
 
+// Relocates stolen prologue instructions that write to [rsp+disp8] by delta (the trampoline runs 0x50 below the original frame).
+static bool HookRelocateStolen(std::vector<uint8_t>& code, int len, int delta) {
+    int off = 0;
+    while (off < len) {
+        int il = HookInstrLen(code.data() + off, len - off); if (il <= 0) return false;
+        int i = off; if ((code[i] & 0xF0) == 0x40) i++;
+        uint8_t op = code[i];
+        if (op == 0x89 || op == 0x8B || op == 0x8D) {
+            uint8_t modrm = code[i + 1]; int m = modrm >> 6;
+            if (m == 1 && (modrm & 7) == 4) {
+                uint8_t sib = code[i + 2];
+                if ((sib & 0xC7) != 0x24) return false;                 // only [rsp+disp8]
+                int dispOff = i + 3; int nd = (int)(int8_t)code[dispOff] + delta;
+                if (nd > 127 || nd < -128) return false;
+                code[dispOff] = (uint8_t)nd;
+            } else if (m != 3) return false;                             // other memory forms not relocatable
+        } else if (op == 0x83 || op == 0x81 || (op >= 0x50 && op <= 0x5F) || op == 0x90 || op == 0xF3 || op == 0x6A || op == 0x68 ||
+                   (op >= 0xB8 && op <= 0xBF) || op == 0x85 || op == 0x33 || op == 0x31 || op == 0x3B || op == 0x39 || op == 0x03 || op == 0x2B || op == 0x29) {
+            // no stack-relative memory operand
+        } else return false;
+        off += il;
+    }
+    return true;
+}
+
 struct HookInst {
     bool ok = false; int kind = -1; std::wstring module; uint64_t targetVa = 0, caveVa = 0, ctxVa = 0;
     uint32_t caveSize = 0, stolen = 0, targetRva = 0;
@@ -159,6 +184,7 @@ static bool InstallPostHook(HANDLE dev, const std::wstring& module, uint64_t mod
     if (stub.size() > STUB_LEN) { why = L"stub too large"; return false; }
     // trampoline
     std::vector<uint8_t> tramp(entry, entry + stolen);
+    if (!HookRelocateStolen(tramp, stolen, 0x50)) { why = L"stolen prologue relocation unsupported"; return false; }
     HookEmit(tramp, { 0x48, 0xB8 }); HookPut64(tramp, targetVa + stolen);
     HookEmit(tramp, { 0xFF, 0xE0 });                                  // jmp rax
     if (tramp.size() > trampLen) { why = L"trampoline too large"; return false; }
@@ -191,4 +217,59 @@ static bool RemovePostHook(HANDLE dev, HookInst& hi) {
     KPhysWrite(dev, hi.cavePa, hi.origCave.data(), (uint32_t)hi.origCave.size());
     uint8_t check[16] = {}; if (KRead(dev, hi.targetVa, check, 12) && memcmp(check, hi.origEntry.data(), 12) == 0 && ok) { hi.ok = false; return true; }
     return false;
+}
+
+// Pre-work detour: runs the blob before the original function, then executes the stolen prologue verbatim and jumps back.
+static bool InstallPreHook(HANDLE dev, const std::wstring& module, uint64_t modBase, uint32_t modSize, uint64_t targetRva,
+                           int kind, uint64_t ctxVa, HookInst& hi, std::wstring& why) {
+    hi = HookInst{}; hi.kind = kind; hi.module = module; hi.targetRva = (uint32_t)targetRva; hi.ctxVa = ctxVa;
+    if (!targetRva) { why = L"hook rva unavailable"; return false; }
+    uint64_t targetVa = modBase + targetRva;
+    uint8_t entry[32] = {}; if (!KRead(dev, targetVa, entry, sizeof(entry))) { why = L"target unreadable"; return false; }
+    int stolen = HookStealLen(entry, 24);
+    if (stolen < 12) { why = L"prologue not eligible for detour"; return false; }
+    const uint32_t STUB_LEN = 0x80;
+    const uint32_t blobLen = (uint32_t)sizeof(kHookBlob);
+    uint32_t blobOff = STUB_LEN, blobEntryOff = blobOff + kHookBlobEntryOff;
+    uint32_t need = blobOff + ((blobLen + 15) & ~15u) + 32;
+    uint64_t caveVa = 0; uint32_t caveRva = 0, caveRun = 0;
+    if (!FindCodeCave(dev, modBase, modSize, need, caveVa, caveRva, caveRun)) { why = L"no code cave in " + module; return false; }
+    hi.caveVa = caveVa; hi.caveSize = caveRun; hi.stolen = (uint32_t)stolen;
+    std::vector<uint8_t> stub;
+    HookEmit(stub, { 0x51, 0x52, 0x41, 0x50, 0x41, 0x51 });          // push rcx,rdx,r8,r9
+    HookEmit(stub, { 0x48, 0x83, 0xEC, 0x28 });                       // sub rsp,0x28  (aligned for call)
+    HookEmit(stub, { 0x48, 0x83, 0xEC, 0x30 });                       // sub rsp,0x30  (shadow + 2 stack args)
+    HookEmit(stub, { 0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0 });     // mov qword [rsp+0x28], 0   (retVal arg)
+    HookEmit(stub, { 0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0 });     // mov qword [rsp+0x20], 0   (a4 arg)
+    HookEmit(stub, { 0x48, 0xB9 }); HookPut64(stub, ctxVa);           // mov rcx, ctx
+    HookEmit(stub, { 0x48, 0x8B, 0x54, 0x24, 0x70 });                 // mov rdx, [rsp+0x70]  (orig rcx)
+    HookEmit(stub, { 0x4C, 0x8B, 0x44, 0x24, 0x68 });                 // mov r8,  [rsp+0x68]  (orig rdx)
+    HookEmit(stub, { 0x4C, 0x8B, 0x4C, 0x24, 0x60 });                 // mov r9,  [rsp+0x60]  (orig r8)
+    HookEmit(stub, { 0x48, 0xB8 }); HookPut64(stub, caveVa + blobEntryOff); // mov rax, blob
+    HookEmit(stub, { 0xFF, 0xD0 });                                   // call rax
+    HookEmit(stub, { 0x48, 0x83, 0xC4, 0x30 });                       // add rsp,0x30
+    HookEmit(stub, { 0x48, 0x83, 0xC4, 0x28 });                       // add rsp,0x28
+    HookEmit(stub, { 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59 });           // pop r9,r8,rdx,rcx
+    for (int i = 0; i < stolen; i++) stub.push_back(entry[i]);        // stolen prologue verbatim (RSP == original entry RSP)
+    HookEmit(stub, { 0x48, 0xB8 }); HookPut64(stub, targetVa + stolen);
+    HookEmit(stub, { 0xFF, 0xE0 });                                   // jmp rax
+    if (stub.size() > STUB_LEN) { why = L"pre-stub too large"; return false; }
+    std::vector<uint8_t> img(need, 0xCC);
+    memcpy(img.data(), stub.data(), stub.size());
+    memcpy(img.data() + blobOff, kHookBlob, blobLen);
+    hi.origCave.assign(img.size(), 0);
+    if (!KRead(dev, caveVa, hi.origCave.data(), (uint32_t)img.size())) { why = L"cave unreadable"; return false; }
+    if (!KVirtToPhys(dev, caveVa, hi.cavePa)) { why = L"cave PA unresolved"; return false; }
+    if (!KVirtToPhys(dev, targetVa, hi.targetPa)) { why = L"target PA unresolved"; return false; }
+    if (!KPhysWriteVerify(dev, hi.cavePa, img.data(), (uint32_t)img.size())) { why = L"cave write failed"; return false; }
+    std::vector<uint8_t> patch(entry, entry + stolen);
+    patch[0] = 0x48; patch[1] = 0xB8; for (int i = 0; i < 8; i++) patch[2 + i] = (uint8_t)(caveVa >> (8 * i));
+    patch[10] = 0xFF; patch[11] = 0xE0; for (int i = 12; i < stolen; i++) patch[i] = 0x90;
+    hi.origEntry.assign(entry, entry + stolen);
+    if (!KPhysWriteVerify(dev, hi.targetPa, patch.data(), (uint32_t)patch.size())) { why = L"entry patch failed"; return false; }
+    uint8_t check[16] = {}; if (!KRead(dev, targetVa, check, 12) || memcmp(check, patch.data(), 12) != 0) {
+        KPhysWrite(dev, hi.targetPa, hi.origEntry.data(), (uint32_t)hi.origEntry.size());
+        why = L"entry readback mismatch"; return false;
+    }
+    hi.targetVa = targetVa; hi.ok = true; why = L"ok"; return true;
 }
