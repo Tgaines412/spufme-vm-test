@@ -339,22 +339,20 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 keys.push_back(prof.nics[i].key);
             }
             RestartAdaptersForKeys(keys, 1200);
-            std::vector<LiveNic> live = EnumLiveNics();
-            bool liveAny = false, liveMatch = false, liveAll = false;
-            for (int attempt = 0; attempt < 40; attempt++) {
-                liveAny = false; liveMatch = false; bool bad = false;
-                for (auto& a : live) {
-                    for (auto& n : prof.nics) {
-                        if (!n.guid.empty() && _wcsicmp(n.guid.c_str(), a.guid.c_str()) == 0) {
-                            liveAny = true;
-                            if (_wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatch = true; else bad = true;
-                        }
-                    }
+            std::vector<LiveNic> live;
+            bool liveMatch = false;
+            for (int round = 0; round < 2 && !liveMatch; round++) {
+                if (round > 0) RestartAdaptersForKeys(keys, 1200);
+                for (int attempt = 0; attempt < (round == 0 ? 20 : 30); attempt++) {
+                    live = EnumLiveNics();
+                    for (auto& a : live) for (auto& n : prof.nics)
+                        if (!n.guid.empty() && _wcsicmp(n.guid.c_str(), a.guid.c_str()) == 0 && _wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatch = true;
+                    if (liveMatch) break;
+                    Sleep(400);
                 }
-                if (liveAny && !bad) { liveAll = true; break; }
-                Sleep(400); live = EnumLiveNics();
             }
-            bool pass = regOk && liveAll;
+            live = EnumLiveNics();
+            bool pass = regOk && liveMatch;
             std::wstring d = L"MAC Address    : ";
             for (size_t i = 0; i < prof.nics.size(); i++) {
                 if (i) d += L" | ";
@@ -365,7 +363,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 d += prof.nics[i].desc + L": " + origMac + L" \u2192 " + prof.nics[i].spoofMac + L" (live " + liveMac + L")";
             }
             if (pass) { setL(L_MAC, ST_PASS, prof.nics[0].spoofMac); ui->OnDetail(d + L"  (registry + live verified)"); }
-            else { setL(L_MAC, ST_FAIL, L"not active (live=" + std::wstring(liveMatch ? L"ok" : L"old") + L")"); ui->OnDetail(d + L"  (registry=" + std::wstring(regOk ? L"ok" : L"fail") + L" live=" + std::wstring(liveMatch ? L"ok" : (liveAny ? L"old" : L"none")) + L")"); }
+            else { setL(L_MAC, ST_FAIL, liveMatch ? L"registry write failed" : L"not active (live=old)"); ui->OnDetail(d + L"  (registry=" + std::wstring(regOk ? L"ok" : L"fail") + L" live=" + std::wstring(liveMatch ? L"ok" : L"old") + L")"); }
             ui->OnLog(L"network address updated");
         }
     }

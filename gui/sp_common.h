@@ -286,16 +286,27 @@ static void RestartAdaptersForKeys(const std::vector<std::wstring>& keys, int se
     if (keys.empty()) return;
     auto keysNow = EnumNicKeys(false);
     auto live = EnumLiveNics();
+    struct Cand { std::wstring name, desc; int prio; };
+    std::vector<Cand> cands;
     for (auto& a : live) {
         if (!a.up) continue;
         for (auto& k : keysNow) {
             if (!k.guid.empty() && _wcsicmp(k.guid.c_str(), a.guid.c_str()) == 0) {
                 bool want = false; for (auto& wk : keys) if (wk == k.key) want = true;
-                if (want) { RestartAdapterByName(a.name); Sleep(1200); }
+                if (want) {
+                    // virtual functions / accelerators first, Hyper-V synthetic adapter last so its registry MAC override is not reset by a VF bounce
+                    int prio = 0;
+                    if (k.desc.find(L"Hyper-V Network") != std::wstring::npos) prio = 1;
+                    else if (k.desc.find(L"Mellanox") != std::wstring::npos || k.desc.find(L"ConnectX") != std::wstring::npos ||
+                             k.desc.find(L"Azure Network") != std::wstring::npos || k.desc.find(L"Virtio") != std::wstring::npos) prio = -1;
+                    cands.push_back({ a.name, k.desc, prio });
+                }
                 break;
             }
         }
     }
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.prio < y.prio; });
+    for (auto& c : cands) { RestartAdapterByName(c.name); Sleep(1500); }
     if (settleMs > 0) Sleep(settleMs);
 }
 
