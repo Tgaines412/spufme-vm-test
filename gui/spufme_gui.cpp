@@ -187,7 +187,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.22", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.23", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[5] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Blocklist / SAC \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 5; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -319,6 +319,56 @@ static bool SacOn() {
     return false;
 }
 static bool GameRunning() { return ProcessRunningAny(kGameProcs, sizeof(kGameProcs) / sizeof(kGameProcs[0])); }
+static bool AutoSetDword(const wchar_t* path, const wchar_t* name, DWORD val) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) return false;
+    LONG r = RegSetValueExW(hk, name, 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+    RegCloseKey(hk);
+    DWORD back = 0xFFFFFFFF;
+    return r == ERROR_SUCCESS && RegGetDword(path, name, back) && back == val;
+}
+// Startup helper: if Memory integrity/VBS/Credential Guard or the Vulnerable Driver Blocklist are ON, offer to turn them
+// off and restart. Smart App Control cannot be changed programmatically, so in that case the app exits with instructions.
+// Returns true when the caller should exit (restart scheduled or manual SAC step required).
+static bool AutoPrepareProtections() {
+    wchar_t ev[16] = L"";
+    if (GetEnvironmentVariableW(L"SPUFME_RESOLVE", ev, 16) && ev[0] == L'1') return false;   // automated test hook
+    if (GetEnvironmentVariableW(L"SPUFME_NO_AUTOFIX", ev, 16) && ev[0] == L'1') return false;
+    if (!IsAdminToken()) return false;
+    DWORD v = 0;
+    bool hvci = RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", L"Enabled", v) && v == 1;
+    bool vbs = (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", L"EnableVirtualizationBasedSecurity", v) && v == 1) ||
+               (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\Lsa", L"LsaCfgFlags", v) && v != 0);
+    bool blk = RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", v) && v != 0;
+    bool sac = RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", L"VerifiedAndReputablePolicyState", v) && (v == 1 || v == 2);
+    if (!hvci && !vbs && !blk) return false;
+    std::wstring msg = L"Spufme needs these Windows protections OFF before it can load its kernel layer:\n\n";
+    if (hvci || vbs) msg += L"  \u2022 Memory integrity / Core isolation (HVCI, VBS, Credential Guard)\n";
+    if (blk) msg += L"  \u2022 Microsoft Vulnerable Driver Blocklist\n";
+    if (sac) msg += L"  \u2022 Smart App Control (must be turned off manually in Windows Security)\n";
+    msg += L"\nDisable the settings above now?\n\nYes  =  disable them and restart Windows automatically\nNo   =  leave everything as it is and continue to Spufme";
+    if (MessageBoxW(nullptr, msg.c_str(), L"Spufme \u2014 prepare Windows", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1) != IDYES) return false;
+    std::wstring log = L"prepare: ";
+    if (hvci) { bool ok = AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", L"Enabled", 0); log += ok ? L"hvci=off " : L"hvci=FAILED "; }
+    if (vbs) {
+        bool a = AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", L"EnableVirtualizationBasedSecurity", 0);
+        AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\Lsa", L"LsaCfgFlags", 0);
+        RunHidden(L"bcdedit.exe /set hypervisorlaunchtype off", 15000);
+        log += a ? L"vbs=off " : L"vbs=FAILED ";
+    }
+    if (blk) { bool ok = AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", 0); log += ok ? L"blocklist=off " : L"blocklist=FAILED "; }
+    log += L"\r\n"; WriteThroughFile(DesktopLogPath(), W2U(log), false);
+    if (sac) {
+        std::wstring m2 = L"Memory integrity / VBS / Blocklist changes were saved.\n\nSmart App Control cannot be changed by Spufme. Turn it off manually:\n\nWindows Security \u2192 App & browser control \u2192 Smart App Control \u2192 Off\n\nThen restart Windows and start Spufme again.";
+        MessageBoxW(nullptr, m2.c_str(), L"Spufme \u2014 one manual step left", MB_OK | MB_ICONINFORMATION);
+        return true;
+    }
+    std::wstring m3 = L"The required settings were changed.\n\nWindows will restart in 10 seconds to apply them. After the restart, start Spufme again and click Apply Spoof.";
+    MessageBoxW(nullptr, m3.c_str(), L"Spufme \u2014 restarting Windows", MB_OK | MB_ICONINFORMATION);
+    RunHidden(L"shutdown.exe /r /t 10 /c \"Spufme: restarting to apply required settings\"", 15000);
+    return true;
+}
+
 
 static void SetSummary(const std::wstring& t);
 static std::wstring IdleSummary() {
@@ -680,6 +730,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     if (boot) return RunHeadless();
     if (restoreOnce) return RunRestoreOnce();
     if (sysJob) return RunSysJobHelper();
+    if (AutoPrepareProtections()) return 0;
     g_inst = hInst;
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     typedef BOOL(WINAPI* pSetCtx)(HANDLE);
