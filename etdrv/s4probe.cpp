@@ -1022,11 +1022,13 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
         if (!KRead(dev, ext, eb.data(), EL)) { Log("LOWER %s KRead ext 0x%llX failed", label, (unsigned long long)ext); return false; }
         MatchPtrsToHits(dev, label, eb);
         { uint32_t t0 = *(const uint32_t*)eb.data(); Log("UNITEXT-HEAD %s ext=0x%llX dword0=0x%08X head16=[%s] +0x10=0x%llX +0x18=0x%llX +0x28=0x%llX", label, (unsigned long long)ext, t0, Hex(eb.data(), 16).c_str(), (unsigned long long)*(const uint64_t*)(eb.data() + 0x10), (unsigned long long)*(const uint64_t*)(eb.data() + 0x18), (unsigned long long)*(const uint64_t*)(eb.data() + 0x28)); }
-        if (*(const uint32_t*)eb.data() == 0x4E564E4D && !patched) HandleNvmeNamespaceObj(dev, h, ext, "pdo-ext-tag", serial, spoof, patched);
-        if (*(const uint32_t*)eb.data() == 0x4E564144 && !patched) {
+        bool p0 = false;
+        if (*(const uint32_t*)eb.data() == 0x4E564E4D) HandleNvmeNamespaceObj(dev, h, ext, "pdo-ext-tag", serial, spoof, p0);
+        if (*(const uint32_t*)eb.data() == 0x4E564144) {
             uint64_t ctrl = 0;
-            if (KRead64(dev, ext + 0x470, ctrl) && IsPoolVa(ctrl)) HandleNvmeController(dev, h, ctrl, serial, spoof, patched);
+            if (KRead64(dev, ext + 0x470, ctrl) && IsPoolVa(ctrl)) HandleNvmeController(dev, h, ctrl, serial, spoof, p0);
         }
+        if (p0) Log("UNITEXT-HEAD %s: tagged extension handled at PDO ext", label);
         // distinctive strings from the STORAGE_DEVICE_DESCRIPTOR
         auto report = [&](const std::string& pat, const char* what, size_t nv) -> std::vector<size_t> {
             if (pat.size() < 3) return {};
@@ -1042,7 +1044,7 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
         auto ph = report(prodT, "product", 0);
         report(vendT, "vendor", 0);
         report(revT, "rev", 0);
-        bool patched = false;
+        bool patched = p0;
         // NVMe Identify Controller: SN[20] at 0x04, MN[40] at 0x18 (MN - SN = 0x14)
         for (size_t hh : ph) {
             if (hh >= 0x14) {
