@@ -555,6 +555,17 @@ static std::string DiskSerialProp(HANDLE h) {
 }
 
 
+
+static bool ParseNguidSerial(const std::string& str, uint8_t out[16]) {
+    if (str.size() != 40 || str[4] != '_' || str.back() != '.') return false;
+    std::string hx;
+    for (char c : str) if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) hx += c;
+    if (hx.size() != 32) return false;
+    auto hv = [](char c) -> int { if (c <= '9') return c - '0'; c = (char)toupper(c); return c - 'A' + 10; };
+    for (int i = 0; i < 16; i++) out[i] = (uint8_t)((hv(hx[i * 2]) << 4) | hv(hx[i * 2 + 1]));
+    return true;
+}
+
 static uint32_t KGetPa(HANDLE dev, uint64_t va) {
     uint64_t in = va; uint8_t out[8] = {}; DWORD ret = 0;
     if (!DeviceIoControl(dev, 0xC350280C, &in, 8, out, 8, &ret, nullptr)) return 0;
@@ -860,6 +871,44 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
                         if (tryPatch(pb, sizeof(pb), v, "pool")) patched = true;
                     }
                     Log("LOWER %s NGUID pointer-follow: checked=%d", label, checked);
+                }
+            }
+        }
+        // storport per-LUN NVMe path (storport.pdb symbols):
+        //   _RAID_UNIT_EXTENSION (+0x10 UnitExtension) -> _NVME_NAMESPACE_EXTENSION
+        //     +0x10 NvmeController, +0xA0 DeviceGuid, +0xB0 IdentifyNamespaceData, +0xB8 IdentifyNamespaceDescriptor
+        //   StorBuildNVMeSerialNumber -> StorSerialNumberFromNvmeId reads NGUID at IdentifyNamespaceData+0x68 (16 B)
+        //   (or EUI64 at +0x78, 8 B) and formats "XXXX_XXXX_..._XXXX."
+        if (!patched) {
+            uint64_t uext = 0;
+            if (IsKernelVa(ext)) { KRead64(dev, ext + 0x10, uext); Log("LOWER %s UnitExtension(+0x10)=0x%llX", label, (unsigned long long)uext); }
+            if (IsKernelVa(uext)) {
+                uint8_t nb[0x2C0] = {};
+                if (KRead(dev, uext, nb, sizeof(nb))) {
+                    uint64_t ctl = *(uint64_t*)(nb + 0x10), ins = *(uint64_t*)(nb + 0xB0), insd = *(uint64_t*)(nb + 0xB8);
+                    Log("UNITEXT %s +0x10 NvmeController=0x%llX +0xB0 IdentifyNamespaceData=0x%llX +0xB8 IdentifyNamespaceDescriptor=0x%llX guid=%08x-%04x-%04x",
+                        label, (unsigned long long)ctl, (unsigned long long)ins, (unsigned long long)insd,
+                        *(uint32_t*)(nb + 0xA0), *(uint16_t*)(nb + 0xA4), *(uint16_t*)(nb + 0xA6));
+                    if (IsKernelVa(ins)) {
+                        std::vector<uint8_t> idb(0x1000, 0);
+                        if (KRead(dev, ins, idb.data(), (uint32_t)idb.size())) {
+                            Log("IDENTNS %s va=0x%llX head64=[%s]", label, (unsigned long long)ins, Hex(idb.data(), 64).c_str());
+                            Log("IDENTNS %s NGUID@+0x68=[%s] EUI64@+0x78=[%s]", label, Hex(idb.data() + 0x68, 16).c_str(), Hex(idb.data() + 0x78, 8).c_str());
+                            uint8_t ng3[16], ngS3[16];
+                            if (ParseNguidSerial(serial, ng3) && ParseNguidSerial(spoof, ngS3)) {
+                                if (memcmp(idb.data() + 0x68, ng3, 16) == 0) {
+                                    Log("IDENTNS %s NGUID matches serial at +0x68 => patching", label);
+                                    bool w = KWrite(dev, ins + 0x68, ngS3, 16);
+                                    std::string after; bool qok = SerialQuery(h, after);
+                                    bool good = qok && after == spoof;
+                                    Log("IDENTNS %s PATCH +0x68 write=%d requery='%s' => %s", label, w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+                                    if (good) patched = true; else KWrite(dev, ins + 0x68, ng3, 16);
+                                } else {
+                                    Log("IDENTNS %s: NGUID@+0x68 mismatch (want %02x%02x%02x%02x... got %02x%02x%02x%02x...)", label, ng3[0], ng3[1], ng3[2], ng3[3], idb[0x68], idb[0x69], idb[0x6a], idb[0x6b]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
