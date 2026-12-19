@@ -142,7 +142,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_PENDING, L"pending");
     ui->OnSummary(L"Applying spoof\u2026");
     ui->OnLog(L"starting spoof");
-    TraceReset(); Trace(L"apply start build=1.9");
+    TraceReset(); Trace(L"apply start");
 
     Prof prof; bool created = false;
     LStatus st[L_COUNT]; std::wstring pv[L_COUNT];

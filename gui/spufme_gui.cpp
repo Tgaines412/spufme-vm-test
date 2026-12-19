@@ -168,7 +168,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.9", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.10", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[4] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -346,10 +346,23 @@ struct DetailMsg { std::wstring line; bool clear; };
 struct DoneMsg { int kind; int failed; bool kernelUnavailable; };
 
 struct GuiSink : UiSink {
-    void OnLayer(int idx, LStatus st, const std::wstring& preview) override { auto* m = new LayerMsg{ idx, st, preview }; PostMessageW(g_hwnd, WM_APP_LAYER, 0, (LPARAM)m); }
-    void OnDetail(const std::wstring& line, bool clear) override { auto* m = new DetailMsg{ line, clear }; PostMessageW(g_hwnd, WM_APP_DETAIL, 0, (LPARAM)m); }
-    void OnLog(const std::wstring& line) override { auto* s = new std::wstring(line); PostMessageW(g_hwnd, WM_APP_LOG, 0, (LPARAM)s); }
-    void OnSummary(const std::wstring& text) override { auto* s = new std::wstring(text); PostMessageW(g_hwnd, WM_APP_SUMMARY, 0, (LPARAM)s); }
+    void OnLayer(int idx, LStatus st, const std::wstring& preview) override {
+        static const wchar_t* names[] = { L"pending", L"PASS", L"FAIL", L"N/A" };
+        DeskLog(std::wstring(L"LAYER   ") + kLayerNames[idx] + L" = " + names[st] + (preview.empty() ? L"" : L"  [" + preview + L"]"));
+        auto* m = new LayerMsg{ idx, st, preview }; PostMessageW(g_hwnd, WM_APP_LAYER, 0, (LPARAM)m);
+    }
+    void OnDetail(const std::wstring& line, bool clear) override {
+        if (!clear && !line.empty()) DeskLog(L"DETAIL  " + line);
+        auto* m = new DetailMsg{ line, clear }; PostMessageW(g_hwnd, WM_APP_DETAIL, 0, (LPARAM)m);
+    }
+    void OnLog(const std::wstring& line) override {
+        DeskLog(L"LOG     " + line);
+        auto* s = new std::wstring(line); PostMessageW(g_hwnd, WM_APP_LOG, 0, (LPARAM)s);
+    }
+    void OnSummary(const std::wstring& text) override {
+        DeskLog(L"SUMMARY " + text);
+        auto* s = new std::wstring(text); PostMessageW(g_hwnd, WM_APP_SUMMARY, 0, (LPARAM)s);
+    }
     void OnBanner(bool show) override { PostMessageW(g_hwnd, WM_APP_BANNER, show ? 1 : 0, 0); }
 };
 static GuiSink g_sink;
