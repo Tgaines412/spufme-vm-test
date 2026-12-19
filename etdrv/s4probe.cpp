@@ -277,6 +277,7 @@ static std::string SpoofSameLen(const std::string& in) {
 }
 
 static std::vector<uint8_t> g_smbOrig, g_smbPatched;
+static std::vector<uint64_t> g_serialHits;
 
 // search for needle in buffer; returns all offsets
 static std::vector<size_t> FindAll(const std::vector<uint8_t>& hay, const std::string& needle) {
@@ -553,6 +554,109 @@ static std::string DiskSerialProp(HANDLE h) {
     return std::string((char*)buf + d->SerialNumberOffset);
 }
 
+
+static uint32_t KGetPa(HANDLE dev, uint64_t va) {
+    uint64_t in = va; uint8_t out[8] = {}; DWORD ret = 0;
+    if (!DeviceIoControl(dev, 0xC350280C, &in, 8, out, 8, &ret, nullptr)) return 0;
+    uint32_t pa = 0; memcpy(&pa, out, 4); return pa;
+}
+
+static bool SerialQuery(HANDLE h, std::string& out) {
+    STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+    BYTE buf[1024] = {}; DWORD ret = 0;
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf, sizeof(buf), &ret, nullptr)) return false;
+    if (ret < sizeof(STORAGE_DEVICE_DESCRIPTOR)) return false;
+    auto* d = (STORAGE_DEVICE_DESCRIPTOR*)buf;
+    if (!d->SerialNumberOffset || d->SerialNumberOffset >= ret) return false;
+    out.assign((char*)buf + d->SerialNumberOffset);
+    return true;
+}
+
+// Scan all RAM via 0xc3502004 bulk maps for the serial string; patch hits one by one and re-query.
+static int ScanPhysForSerial(HANDLE dev, HANDLE h, int driveIdx, const std::string& serial, const std::string& spoof) {
+    if (serial.size() < 6) { Log("SCAN Drive%d: serial too short (%u chars) - physical scan skipped", driveIdx, (unsigned)serial.size()); return 0; }
+    Log("SCAN Drive%d: searching physical RAM for '%s'", driveIdx, serial.c_str());
+    uint32_t chunk = 0x100000;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        DWORD e = 0;
+        uint64_t tv = MapPhys(dev, 0x100000, chunk, e);
+        if (tv) { UnmapPhys(dev, tv); break; }
+        chunk >>= 4;
+    }
+    Log("SCAN Drive%d: chunk=0x%X", driveIdx, chunk);
+    g_serialHits.clear();
+    uint64_t scanned = 0; int mapFail = 0;
+    for (auto& r : g_ram) {
+        uint64_t lo = r.first & ~(uint64_t)0xFFF, hi = (r.first + r.second) & ~(uint64_t)0xFFF;
+        if (hi <= lo) continue;
+        for (uint64_t a = lo; a < hi; a += chunk) {
+            uint32_t len = (uint32_t)((hi - a) < chunk ? (hi - a) : chunk);
+            DWORD e = 0;
+            uint64_t va = MapPhys(dev, a, len, e);
+            if (!va) { mapFail++; continue; }
+            const uint8_t* p = (const uint8_t*)(uintptr_t)va;
+            const char* nd = serial.data(); size_t nl = serial.size();
+            for (size_t k = 0; k + nl <= len; k++) {
+                if (p[k] == (uint8_t)nd[0] && memcmp(p + k, nd, nl) == 0) {
+                    if (g_serialHits.size() < 64) {
+                        g_serialHits.push_back(a + k);
+                        size_t ctxLo = k > 0x30 ? k - 0x30 : 0; size_t ctxHi = (k + nl + 0x30 < len) ? k + nl + 0x30 : len;
+                        LogF("SCANHIT Drive%d pa=0x%llX ctx=[%s]", driveIdx, (unsigned long long)(a + k), Hex(p + ctxLo, ctxHi - ctxLo).c_str());
+                    }
+                }
+            }
+            scanned += len;
+            UnmapPhys(dev, va);
+        }
+    }
+    Log("SCAN Drive%d: scanned=%lluMB hits=%u mapFail=%d", driveIdx, (unsigned long long)(scanned >> 20), (unsigned)g_serialHits.size(), mapFail);
+    if (g_serialHits.empty()) return 0;
+    int flipped = 0;
+    for (size_t hi = 0; hi < g_serialHits.size(); hi++) {
+        uint64_t pa = g_serialHits[hi];
+        uint64_t base = pa & ~(uint64_t)0xFFF;
+        DWORD e = 0;
+        uint64_t va = MapPhys(dev, base, 0x1000, e);
+        if (!va) { LogF("SCANPATCH hit[%u] pa=0x%llX mapfail err=%lu", (unsigned)hi, (unsigned long long)pa, e); continue; }
+        uint8_t* dst = (uint8_t*)(uintptr_t)(va + (pa - base));
+        memcpy(dst, spoof.data(), spoof.size());
+        UnmapPhys(dev, va);
+        std::string after;
+        bool qok = SerialQuery(h, after);
+        if (qok && after == spoof) {
+            Log("SCANPATCH hit[%u] pa=0x%llX -> query now='%s' => FLIPPED", (unsigned)hi, (unsigned long long)pa, after.c_str());
+            flipped = 1; break;
+        }
+        LogF("SCANPATCH hit[%u] pa=0x%llX patched, query still='%s'", (unsigned)hi, (unsigned long long)pa, after.c_str());
+    }
+    if (!flipped) {
+        std::string after; SerialQuery(h, after);
+        Log("SCAN Drive%d: patched every hit, query still='%s' => none was the query source", driveIdx, after.c_str());
+    }
+    return flipped;
+}
+
+static void MatchPtrsToHits(HANDLE dev, const char* label, const std::vector<uint8_t>& eb) {
+    if (g_serialHits.empty()) return;
+    int checked = 0, matched = 0;
+    for (size_t q = 0; q + 8 <= eb.size(); q += 8) {
+        uint64_t v = *(const uint64_t*)(eb.data() + q);
+        if (v < 0xFFFF800000000000ULL || v >= 0xFFFFF00000000000ULL) continue;
+        if (checked >= 400) break;
+        checked++;
+        uint32_t pa = KGetPa(dev, v);
+        if (!pa) continue;
+        for (uint64_t hp : g_serialHits) {
+            if ((uint32_t)(hp & 0xFFFFFFFFULL) == pa) {
+                Log("PTRMAP %s ext+0x%llX -> va=0x%llX pa=0x%08X => MATCHES serial buffer (pa=0x%llX)", label, (unsigned long long)q, (unsigned long long)v, pa, (unsigned long long)hp);
+                matched++;
+                break;
+            }
+        }
+    }
+    Log("PTRMAP %s: ptrs_checked=%d matches=%d", label, checked, matched);
+}
+
 static void DumpDeviceCtx(HANDLE dev, uint64_t devObjVa, int depth) {
     for (int d = 0; d < depth && IsKernelVa(devObjVa); d++) {
         uint8_t dobj[0x60]; if (!KRead(dev, devObjVa, dobj, sizeof(dobj))) { Log("DISK: KRead DEVICE_OBJECT 0x%llX failed", (unsigned long long)devObjVa); return; }
@@ -627,6 +731,7 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
         const uint32_t EL = 0x8000;
         std::vector<uint8_t> eb(EL, 0);
         if (!KRead(dev, ext, eb.data(), EL)) { Log("LOWER %s KRead ext 0x%llX failed", label, (unsigned long long)ext); return false; }
+        MatchPtrsToHits(dev, label, eb);
         // distinctive strings from the STORAGE_DEVICE_DESCRIPTOR
         auto report = [&](const std::string& pat, const char* what, size_t nv) -> std::vector<size_t> {
             if (pat.size() < 3) return {};
@@ -687,6 +792,10 @@ static void StepDisk(HANDLE dev) {
         std::string serial = DiskSerialProp(h);
         Log("DISK Drive%d handle=0x%p serial='%s'", i, h, serial.c_str());
         if (serial.empty()) { Log("DISK Drive%d: StorageQuery exposes no serial on this VM image - skip", i); CloseHandle(h); continue; }
+        {
+            std::string sp = SpoofSameLen(serial);
+            ScanPhysForSerial(dev, h, i, serial, sp);
+        }
         uint64_t fobj = FindFileObject(h);
         Log("DISK Drive%d FILE_OBJECT=0x%llX", i, (unsigned long long)fobj);
         if (IsKernelVa(fobj)) {
