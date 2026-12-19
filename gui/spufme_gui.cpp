@@ -65,8 +65,7 @@ static const wchar_t* kPanelText =
     L"     \u2022  Smart App Control  \u2014  Windows Security \u2192 App & browser control \u2192 Smart App Control\r\n"
     L"     \u2022  Virtualization-Based Security / Hyper-V  \u2014  Windows features: untick Hyper-V, Virtual Machine Platform, Windows Hypervisor Platform;\r\n"
     L"        then in an admin terminal:  bcdedit /set hypervisorlaunchtype off   (and VT-x / SVM off in BIOS if available)\r\n"
-    L"     \u2022  Secure Boot  \u2014  BIOS / UEFI setup  (Boot \u2192 Secure Boot \u2192 Disabled)\r\n"
-    L"Games that require Secure Boot or TPM will not launch while these are off.";
+    L"Secure Boot can stay ON. Games or apps that require TPM or Memory integrity will not work while these are off.";
 static const wchar_t* kGameProcs[] = {
     L"EasyAntiCheat.exe", L"EasyAntiCheat_EOS.exe", L"BEService.exe", L"BEService_x64.exe", L"vgc.exe", L"vgtray.exe",
     L"FaceitClient.exe", L"GameMon.des", L"GameGuard.des", L"xigncode.exe", L"PnkBstra.exe", L"PnkBstrA.exe", L"PnkBstrB.exe",
@@ -96,9 +95,9 @@ static uint64_t g_rowFlash[L_COUNT];
 static int g_pillSt[5] = { 1, 1, 1, 1, 1 };
 
 struct PreflightState {
-    bool admin = false, hvci = false, vbs = false, blocklist = false, sac = false, sb = false, game = false;
+    bool admin = false, hvci = false, vbs = false, blocklist = false, sac = false, pol = false, game = false;
     bool Pass() const { return admin && !game; }                 // Apply allowed after the instructions are acknowledged
-    bool KernelClean() const { return !hvci && !vbs && !blocklist && !sac && !sb; }
+    bool KernelClean() const { return !hvci && !vbs && !blocklist && !sac && !pol; }
 } g_pf;
 
 static bool g_busy = false, g_bannerKernel = false, g_bannerShown = false, g_detailsVis = true, g_logVis = true, g_bootInstalled = false, g_firstTick = true;
@@ -187,8 +186,8 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.25", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    const wchar_t* pl[5] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Blocklist / SAC \u2717", L"Secure Boot \u2717", L"Game / AC closed \u2717" };
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.26", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    const wchar_t* pl[5] = { L"Admin \u2717", L"HVCI / Core Isolation \u2717", L"Blocklist / SAC \u2717", L"System Policy \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 5; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     ShowWindow(g_banner, SW_HIDE);
@@ -224,7 +223,7 @@ static void Layout() {
     if (pw < 10) pw = 10;
     for (int i = 0; i < 5; i++) MoveWindow(g_pill[i], pad + i * (pw + gap), y, pw, ph, TRUE);
     y += ph + S(10);
-    bool showBanner = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+    bool showBanner = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.pol || g_bannerKernel;
     g_bannerShown = showBanner;
     if (showBanner) {
         MoveWindow(g_banner, pad, y, W - 2 * pad, S(30), TRUE);
@@ -318,6 +317,14 @@ static bool SacOn() {
     if (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", L"VerifiedAndReputablePolicyState", v)) return v == 1 || v == 2;
     return false;
 }
+// True when an earlier build's test-signing / cross-certificate policy override is still active.
+static bool PolicyOverridePresent() {
+    DWORD a = GetFileAttributesW(L"C:\\Windows\\System32\\CodeIntegrity\\CIPolicies\\Reserved\\{8F9CB695-5D48-48D6-A329-7202B44607E3}.cip");
+    DWORD b = GetFileAttributesW(L"C:\\Windows\\System32\\CodeIntegrity\\CIPolicies\\Reserved\\{8F9CB695-5D48-48D6-A329-7202B44607E3}.cip.bak");
+    std::wstring so; RegGetStr(L"SYSTEM\\CurrentControlSet\\Control", L"SystemStartOptions", so);
+    bool tsOn = so.find(L"TESTSIGNING") != std::wstring::npos;
+    return ((a == INVALID_FILE_ATTRIBUTES) && (b != INVALID_FILE_ATTRIBUTES)) || tsOn;
+}
 static bool GameRunning() { return ProcessRunningAny(kGameProcs, sizeof(kGameProcs) / sizeof(kGameProcs[0])); }
 static bool AutoSetDword(const wchar_t* path, const wchar_t* name, DWORD val) {
     HKEY hk = nullptr;
@@ -327,9 +334,10 @@ static bool AutoSetDword(const wchar_t* path, const wchar_t* name, DWORD val) {
     DWORD back = 0xFFFFFFFF;
     return r == ERROR_SUCCESS && RegGetDword(path, name, back) && back == val;
 }
-// Startup helper: turns off Memory integrity/VBS/Credential Guard + Vulnerable Driver Blocklist, handles Microsoft's
-// reserved cross-certificate Code Integrity policy (renames the .cip and enables test signing), then restarts Windows.
-// Smart App Control cannot be changed programmatically -> manual instructions + exit.  Skipped with SPUFME_RESOLVE=1 / SPUFME_NO_AUTOFIX=1.
+// Startup helper: turns off Memory integrity/VBS/Credential Guard + Vulnerable Driver Blocklist, restores Windows'
+// default code-integrity policy / test-signing state if an earlier build changed it, then restarts Windows.
+// Secure Boot may stay ON. Smart App Control cannot be changed programmatically -> manual instructions + exit.
+// Skipped with SPUFME_RESOLVE=1 / SPUFME_NO_AUTOFIX=1 (automated tests).
 static bool AutoPrepareProtections() {
     wchar_t ev[16] = L"";
     if (GetEnvironmentVariableW(L"SPUFME_RESOLVE", ev, 16) && ev[0] == L'1') return false;   // automated test hook
@@ -341,23 +349,19 @@ static bool AutoPrepareProtections() {
                (RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\Lsa", L"LsaCfgFlags", v) && v != 0);
     bool blk = RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", v) && v != 0;
     bool sac = RegGetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", L"VerifiedAndReputablePolicyState", v) && (v == 1 || v == 2);
-    std::wstring so; bool tsOn = RegGetStr(L"SYSTEM\\CurrentControlSet\\Control", L"SystemStartOptions", so) && so.find(L"TESTSIGNING") != std::wstring::npos;
     const wchar_t* kBlockPolicy = L"C:\\Windows\\System32\\CodeIntegrity\\CIPolicies\\Reserved\\{8F9CB695-5D48-48D6-A329-7202B44607E3}.cip";
-    bool blockPol = GetFileAttributesW(kBlockPolicy) != INVALID_FILE_ATTRIBUTES;
-    bool bootOn = SecureBootOn();
-    if (!hvci && !vbs && !blk && !blockPol) return false;
-    if (hvci || vbs) { /* listed below */ }
-    // If the cross-cert policy is present and Secure Boot is on, Windows will refuse test signing / the policy stays: BIOS step first.
-    if (blockPol && bootOn) {
-        MessageBoxW(nullptr, L"Secure Boot is still ON in the BIOS.\n\nTurn Secure Boot OFF (or clear the Secure Boot keys) in the BIOS setup, then run Spufme again.", L"Spufme \u2014 Secure Boot", MB_OK | MB_ICONWARNING);
-        return true;
-    }
-    std::wstring msg = L"Spufme needs these Windows protections OFF before it can load its kernel layer:\n\n";
-    if (hvci || vbs) msg += L"  \u2022 Memory integrity / Core isolation (HVCI, VBS, Credential Guard)\n";
-    if (blk) msg += L"  \u2022 Microsoft Vulnerable Driver Blocklist\n";
-    if (blockPol) msg += L"  \u2022 Microsoft Cross-Certificate Code Integrity policy (test signing enabled + blocking policy renamed; backup kept as .cip.bak)\n";
+    std::wstring bak = std::wstring(kBlockPolicy) + L".bak";
+    bool polOk = GetFileAttributesW(kBlockPolicy) != INVALID_FILE_ATTRIBUTES;
+    bool polBak = GetFileAttributesW(bak.c_str()) != INVALID_FILE_ATTRIBUTES;
+    std::wstring so; bool tsOn = RegGetStr(L"SYSTEM\\CurrentControlSet\\Control", L"SystemStartOptions", so) && so.find(L"TESTSIGNING") != std::wstring::npos;
+    bool policyRestore = (!polOk && polBak) || tsOn;
+    if (!hvci && !vbs && !blk && !policyRestore) return false;
+    std::wstring msg = L"Spufme needs these Windows settings changed before it can run its kernel layer:\n\n";
+    if (hvci || vbs) msg += L"  \u2022 Memory integrity / Core isolation (HVCI, VBS, Credential Guard) \u2014 turn OFF\n";
+    if (blk) msg += L"  \u2022 Microsoft Vulnerable Driver Blocklist \u2014 turn OFF\n";
+    if (policyRestore) msg += L"  \u2022 Restore the earlier test-signing / code-integrity policy override (back to Windows default)\n";
     if (sac) msg += L"  \u2022 Smart App Control (must be turned off manually in Windows Security)\n";
-    msg += L"\nDisable the settings above now?\n\nYes  =  apply them and restart Windows automatically\nNo   =  leave everything as it is and continue to Spufme";
+    msg += L"\nApply these changes now?\n\nYes  =  apply them and restart Windows automatically\nNo   =  leave everything as it is and continue to Spufme";
     if (MessageBoxW(nullptr, msg.c_str(), L"Spufme \u2014 prepare Windows", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1) != IDYES) return false;
     std::wstring log = L"prepare: ";
     if (hvci) { bool ok = AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", L"Enabled", 0); log += ok ? L"hvci=off " : L"hvci=FAILED "; }
@@ -368,19 +372,14 @@ static bool AutoPrepareProtections() {
         log += a ? L"vbs=off " : L"vbs=FAILED ";
     }
     if (blk) { bool ok = AutoSetDword(L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", 0); log += ok ? L"blocklist=off " : L"blocklist=FAILED "; }
-    if (blockPol) {
-        std::wstring bak = std::wstring(kBlockPolicy) + L".bak";
-        DeleteFileW(bak.c_str());
-        EnablePrivilege(SE_TAKE_OWNERSHIP_NAME); EnablePrivilege(SE_RESTORE_NAME); EnablePrivilege(SE_BACKUP_NAME);
-        RunHidden(L"takeown.exe /f \"" + std::wstring(kBlockPolicy) + L"\" /a", 20000);
-        RunHidden(L"icacls.exe \"" + std::wstring(kBlockPolicy) + L"\" /grant \"*S-1-5-32-544:F\"", 20000);
-        if (!MoveFileExW(kBlockPolicy, bak.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            RunHidden(L"cmd.exe /c move /Y \"" + std::wstring(kBlockPolicy) + L"\" \"" + bak + L"\"", 15000);
+    if (policyRestore) {
+        if (!polOk && polBak) {
+            EnablePrivilege(SE_TAKE_OWNERSHIP_NAME); EnablePrivilege(SE_RESTORE_NAME); EnablePrivilege(SE_BACKUP_NAME);
+            if (!MoveFileExW(bak.c_str(), kBlockPolicy, MOVEFILE_REPLACE_EXISTING)) RunHidden(L"cmd.exe /c move /Y \"" + bak + L"\" \"" + std::wstring(kBlockPolicy) + L"\"", 15000);
+            bool restored = GetFileAttributesW(kBlockPolicy) != INVALID_FILE_ATTRIBUTES;
+            log += restored ? L"policy=restored " : L"policy=restore-FAILED ";
         }
-        bool renamed = GetFileAttributesW(kBlockPolicy) == INVALID_FILE_ATTRIBUTES;
-        log += renamed ? L"policy=renamed " : L"policy=FAILED ";
-        if (renamed && !tsOn) { bool t = RunHidden(L"bcdedit.exe /set testsigning on", 15000); log += t ? L"testsign=on " : L"testsign=FAILED "; }
-        else if (renamed) log += L"testsign=already-on ";
+        if (tsOn) { bool t = RunHidden(L"bcdedit.exe /set testsigning off", 15000); log += t ? L"testsign=off " : L"testsign=FAILED "; }
     }
     log += L"\r\n"; WriteThroughFile(DesktopLogPath(), W2U(log), false);
     if (sac) {
@@ -410,11 +409,11 @@ static void UpdateButtons() {
     if (g_btnApply) InvalidateRect(g_btnApply, nullptr, TRUE);
 }
 static void RefreshPreflight() {
-    PreflightState p; p.admin = IsAdminToken(); p.hvci = HvciOn(); p.vbs = VbsOn(); p.blocklist = BlocklistOn(); p.sac = SacOn(); p.sb = SecureBootOn(); p.game = GameRunning();
-    bool changed = p.admin != g_pf.admin || p.hvci != g_pf.hvci || p.vbs != g_pf.vbs || p.blocklist != g_pf.blocklist || p.sac != g_pf.sac || p.sb != g_pf.sb || p.game != g_pf.game;
+    PreflightState p; p.admin = IsAdminToken(); p.hvci = HvciOn(); p.vbs = VbsOn(); p.blocklist = BlocklistOn(); p.sac = SacOn(); p.pol = PolicyOverridePresent(); p.game = GameRunning();
+    bool changed = p.admin != g_pf.admin || p.hvci != g_pf.hvci || p.vbs != g_pf.vbs || p.blocklist != g_pf.blocklist || p.sac != g_pf.sac || p.pol != g_pf.pol || p.game != g_pf.game;
     g_pf = p;
-    int st[5] = { p.admin ? 0 : 1, (p.hvci || p.vbs) ? 1 : 0, (p.blocklist || p.sac) ? 1 : 0, p.sb ? 1 : 0, p.game ? 1 : 0 };
-    const wchar_t* labels[5] = { L"Admin", L"HVCI / Core Isolation", L"Blocklist / SAC", L"Secure Boot", L"Game / AC closed" };
+    int st[5] = { p.admin ? 0 : 1, (p.hvci || p.vbs) ? 1 : 0, (p.blocklist || p.sac) ? 1 : 0, p.pol ? 1 : 0, p.game ? 1 : 0 };
+    const wchar_t* labels[5] = { L"Admin", L"HVCI / Core Isolation", L"Blocklist / SAC", L"System Policy", L"Game / AC closed" };
     for (int i = 0; i < 5; i++) {
         g_pillSt[i] = st[i];
         SetCtlText(g_pill[i], std::wstring(labels[i]) + (st[i] == 0 ? L" \u2713" : L" \u2717"));
@@ -422,7 +421,7 @@ static void RefreshPreflight() {
     }
     if (changed) {
         UpdateButtons();
-        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.pol || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         if (!g_runStarted && !g_busy) SetSummary(IdleSummary());
     }
@@ -682,7 +681,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_APP_BANNER: {
         g_bannerKernel = wParam != 0;
-        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.pol || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         return 0;
     }
@@ -698,7 +697,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_busy = false;
         if (kind == 1) g_bannerKernel = ku;
         UpdateButtons();
-        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.sb || g_bannerKernel;
+        bool want = g_pf.hvci || g_pf.vbs || g_pf.blocklist || g_pf.sac || g_pf.pol || g_bannerKernel;
         if (want != g_bannerShown) Layout();
         RefreshPreflight();
         return 0;
@@ -748,7 +747,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     if (argv) LocalFree(argv);
     if (gpuInfo) return RunGpuInfoCli();
     if (physTest) return RunPhysTestCli();
-    if (hookTest) return RunHookTestCli();
+    if (hookTest) {
+        std::string s = "HOOKTEST disabled (physical-only kernel layer)\r\n";
+        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
+        if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+        return 0;
+    }
     if (kCheck) return RunKCheckCli();
     if (boot) return RunHeadless();
     if (restoreOnce) return RunRestoreOnce();

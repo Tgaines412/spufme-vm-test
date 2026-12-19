@@ -83,55 +83,21 @@ static int RunGpuInfoCli() {
     return 0;
 }
 
-// ---------------- physical memory scan + alias write (Phase 2, data-only GPU patch) ----------------
+// ---------------- physical memory scan + write (Phase 2, data-only GPU patch) ----------------
 struct PhysHit { uint64_t phys = 0; std::vector<uint8_t> orig; };
-static bool PhysWriteAlias(HANDLE dev, uint64_t phys, const uint8_t* data, uint32_t len) {
-    uint64_t page = phys & ~0xFFFULL; uint32_t off = (uint32_t)(phys & 0xFFF);
-    if (off + len > 0x1000) return false;
-    DWORD me = 0; uint64_t va = MapPhys(dev, page, 0x1000, me); if (!va) return false;
-    memcpy((void*)(uintptr_t)(va + off), data, len);
-    UnmapPhys(dev, va); return true;
+static bool PhysWriteAlias(KernelLayer& kl, uint64_t phys, const uint8_t* data, uint32_t len) {
+    return kl.PhysWriteVerify(phys, data, len);
 }
-static bool ScanPhysForPattern(HANDLE dev, const std::vector<uint8_t>& pat, std::vector<PhysHit>& hits, std::wstring& why, size_t maxHits = 24) {
+static bool ScanPhysForPattern(KernelLayer& kl, const std::vector<uint8_t>& pat, std::vector<PhysHit>& hits, std::wstring& why, size_t maxHits = 24) {
     hits.clear(); why.clear();
     if (pat.size() != 24) { why = L"bad pattern"; return false; }
-    unsigned long long kb = 0;
-    if (!GetPhysicallyInstalledSystemMemory(&kb) || kb < 262144ULL) kb = 8ULL * 1024 * 1024;
-    uint64_t ramBytes = kb * 1024ULL;
-    if (ramBytes > (32ULL << 30)) ramBytes = 32ULL << 30;
-    const uint32_t CH = 0x100000;
-    std::vector<uint8_t> buf(CH);
-    uint64_t pat0 = 0, pat1 = 0, pat2 = 0;
-    memcpy(&pat0, pat.data(), 8); memcpy(&pat1, pat.data() + 8, 8); memcpy(&pat2, pat.data() + 16, 8);
-    for (uint64_t p = 0x100000; p + CH <= ramBytes; p += CH) {
-        DWORD me = 0; uint64_t va = MapPhys(dev, p, CH, me);
-        if (!va) continue;
-        SIZE_T got = 0;
-        BOOL ok = ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)va, buf.data(), CH, &got) && got == CH;
-        if (!ok) {
-            for (uint32_t off = 0; off < CH; off += 0x1000) {
-                SIZE_T g2 = 0;
-                if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(va + off), buf.data() + off, 0x1000, &g2) || g2 != 0x1000)
-                    memset(buf.data() + off, 0, 0x1000);
-            }
-        }
-        UnmapPhys(dev, va);
-        for (uint32_t off = 0; off + 24 <= CH; off += 8) {
-            uint64_t q0 = 0; memcpy(&q0, buf.data() + off, 8); if (q0 != pat0) continue;
-            uint64_t q1 = 0; memcpy(&q1, buf.data() + off + 8, 8); if (q1 != pat1) continue;
-            uint64_t q2 = 0; memcpy(&q2, buf.data() + off + 16, 8); if (q2 != pat2) continue;
-            uint64_t hp = p + off;
-            if (((hp & 0xFFF) + 24) > 0x1000) continue;
-            PhysHit h; h.phys = hp; h.orig.assign(buf.begin() + off, buf.begin() + off + 24);
-            hits.push_back(h);
-            if (hits.size() > maxHits) { why = L"too many pattern matches (" + std::to_wstring(hits.size()) + L"+); refusing to patch"; hits.clear(); return false; }
-        }
-    }
-    if (hits.empty()) { why = L"pattern not found in physical memory"; return false; }
-    return true;
+    std::vector<uint64_t> addrs;
+    if (!kl.ScanPhys(pat, addrs, maxHits, why)) return false;
+    for (uint64_t a : addrs) { PhysHit h; h.phys = a; h.orig = pat; hits.push_back(h); }
+    return !hits.empty();
 }
 // Returns true when every detected hardware GPU was successfully patched and verified.
-static bool DoGpuApply(HANDLE dev, std::vector<GpuTgt>& out, int& okN, int& failN, int& naN, std::wstring& detail, std::wstring& whyOut) {
+static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int& failN, int& naN, std::wstring& detail, std::wstring& whyOut) {
     out.clear(); detail.clear(); whyOut.clear();
     std::vector<GpuAdapter> gs; EnumGpuAdapters(gs);
     std::vector<GpuAdapter> tg; for (auto& g : gs) if (!g.software) tg.push_back(g);
@@ -150,15 +116,15 @@ static bool DoGpuApply(HANDLE dev, std::vector<GpuTgt>& out, int& okN, int& fail
         uint32_t na[6] = { n.bus, n.vendor, n.device, n.subVendor, n.subSystem, n.revision };
         memcpy(pat.data(), oa, 24); memcpy(npat.data(), na, 24);
         std::vector<PhysHit> hits; std::wstring why;
-        if (!ScanPhysForPattern(dev, pat, hits, why)) { failN++; whyOut += L" " + g.name + L": " + why; continue; }
-        bool wok = true; for (auto& h : hits) if (!PhysWriteAlias(dev, h.phys, npat.data(), 24)) { wok = false; break; }
-        if (!wok) { for (auto& h : hits) PhysWriteAlias(dev, h.phys, h.orig.data(), 24); failN++; whyOut += L" " + g.name + L": physical write failed"; continue; }
+        if (!ScanPhysForPattern(kl, pat, hits, why)) { failN++; whyOut += L" " + g.name + L": " + why; continue; }
+        bool wok = true; for (auto& h : hits) if (!PhysWriteAlias(kl, h.phys, npat.data(), 24)) { wok = false; break; }
+        if (!wok) { for (auto& h : hits) PhysWriteAlias(kl, h.phys, h.orig.data(), 24); failN++; whyOut += L" " + g.name + L": physical write failed"; continue; }
         GpuTuple v{}; uint8_t vg[16]; bool vgOk = false; LUID luid; memcpy(&luid, g.luid, 8);
         bool vok = GpuKmtForLuid(luid, v, vg, vgOk) && v.bus == n.bus && v.vendor == n.vendor && v.device == n.device &&
                    v.subVendor == n.subVendor && v.subSystem == n.subSystem && (v.revision & 0xFF) == (n.revision & 0xFF);
         bool dxgiChg = false;
         { std::vector<GpuAdapter> now; EnumGpuAdapters(now); for (auto& a : now) if (a.index == g.index) { uint32_t expSub = ((n.subSystem & 0xFFFF) << 16) | (n.subVendor & 0xFFFF); dxgiChg = (a.subsys == expSub && (a.revision & 0xFFFF) == (n.revision & 0xFFFF)); } }
-        if (!vok) { for (auto& h : hits) PhysWriteAlias(dev, h.phys, h.orig.data(), 24); failN++; whyOut += L" " + g.name + L": readback mismatch (restored)"; continue; }
+        if (!vok) { for (auto& h : hits) PhysWriteAlias(kl, h.phys, h.orig.data(), 24); failN++; whyOut += L" " + g.name + L": readback mismatch (restored)"; continue; }
         okN++;
         GpuTgt t; t.name = g.name; t.bus = o.bus; t.vendor = o.vendor; t.device = o.device; t.subVendor = o.subVendor; t.subSystem = o.subSystem; t.revision = o.revision;
         t.nSubVendor = n.subVendor; t.nSubSystem = n.subSystem; t.nRevision = n.revision; t.hits = (uint32_t)hits.size(); t.dxgiChanged = dxgiChg;
@@ -201,12 +167,12 @@ static int RunPhysTestCli() {
     npat[0] ^= 0x5A; npat[8] ^= 0xA5; npat[16] ^= 0x3C;
     memcpy(buf + 0x800, pat.data(), 24);
     std::vector<PhysHit> hits; std::wstring why;
-    bool ok = ScanPhysForPattern(kl.dev, pat, hits, why);
+    bool ok = ScanPhysForPattern(kl, pat, hits, why);
     bool changed = false, restored = false;
     if (ok) {
-        for (auto& h : hits) PhysWriteAlias(kl.dev, h.phys, npat.data(), 24);
+        for (auto& h : hits) PhysWriteAlias(kl, h.phys, npat.data(), 24);
         changed = memcmp(buf + 0x800, npat.data(), 24) == 0;
-        for (auto& h : hits) PhysWriteAlias(kl.dev, h.phys, h.orig.data(), 24);
+        for (auto& h : hits) PhysWriteAlias(kl, h.phys, h.orig.data(), 24);
         restored = memcmp(buf + 0x800, pat.data(), 24) == 0;
     }
     res = L"PHYSTEST scan_ok=" + std::to_wstring(ok ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" changed=" + std::to_wstring(changed ? 1 : 0) + L" restored=" + std::to_wstring(restored ? 1 : 0) + L" why=" + why;
