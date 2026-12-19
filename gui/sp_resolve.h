@@ -60,7 +60,7 @@ struct PdbFile {
     bool Open(const std::wstring& path) {
         if (!FileReadAll(path, d) || d.size() < 1024) return false;
         if (memcmp(d.data(), "Microsoft C/C++ MSF 7.00", 24) != 0) return false;
-        bs = HyRd32(d.data(), 32); uint32_t numDirBytes = HyRd32(d.data(), 40); uint32_t blockMapAddr = HyRd32(d.data(), 52);
+        bs = HyRd32(d.data(), 32); uint32_t numDirBytes = HyRd32(d.data(), 44); uint32_t blockMapAddr = HyRd32(d.data(), 52);
         if (bs < 512 || bs > 65536 || (bs & (bs - 1)) || !numDirBytes) return false;
         uint32_t dirBlocks = (numDirBytes + bs - 1) / bs;
         if ((uint64_t)blockMapAddr * bs + (uint64_t)dirBlocks * 4 > d.size()) return false;
