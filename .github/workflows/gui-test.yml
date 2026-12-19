@@ -167,6 +167,12 @@ jobs:
             while ((Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 700; $sum = [W]::Get($top, 2030); if ($sum -match 'All layers PASS' -or $sum -match 'layers failed' -or $sum -match 'No profile') { break } }
             DumpUi $top "AFTER_VERIFY"
             Shot $top "artifacts\shot_verify.png"
+            Say "---- manual restart diagnostics ----"
+            foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'Hyper-V Network|Azure Network|Mellanox' })) {
+              try { $o = Restart-NetAdapter -Name $na.Name -Confirm:$false -ErrorAction Stop 2>&1 | Out-String; Say "MANUAL-RESTART $($na.Name) ok out=$($o.Trim())" } catch { Say "MANUAL-RESTART $($na.Name) ERR $($_.Exception.Message)" }
+              Start-Sleep -Seconds 5
+            }
+            Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-MANUAL $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status)" }
             [W]::Click($top, 1004); Start-Sleep -Seconds 7
             Say ("boot_btn_after_install=" + [W]::Get($top, 1004))
             schtasks.exe /Query /TN SpufmeBoot /FO LIST 2>&1 | Out-Host
