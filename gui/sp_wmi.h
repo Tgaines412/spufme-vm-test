@@ -78,11 +78,17 @@ struct WmiSession {
     }
 };
 
-// Extract the SMBIOS table from a RawSMBIOSData blob (8-byte header: len at +4).
+// Extract the SMBIOS table from MSSmBios_RawSMBiosTables.SMBiosData (bare table, no header)
+// or from a RawSMBIOSData blob (8-byte header: length at +4).
 static bool RawSmbTable(const std::vector<uint8_t>& raw, std::vector<uint8_t>& table) {
-    if (raw.size() < 8) return false;
-    uint32_t len = 0; memcpy(&len, raw.data() + 4, 4);
-    if (len < 0x30 || 8 + (size_t)len > raw.size()) return false;
-    table.assign(raw.begin() + 8, raw.begin() + 8 + len);
-    return true;
+    if (raw.size() < 0x30) return false;
+    if (WalkSmbios(raw).type1 >= 0) { table = raw; return true; }
+    if (raw.size() >= 8) {
+        uint32_t len = 0; memcpy(&len, raw.data() + 4, 4);
+        if (len >= 0x30 && 8 + (size_t)len <= raw.size()) {
+            std::vector<uint8_t> t(raw.begin() + 8, raw.begin() + 8 + len);
+            if (WalkSmbios(t).type1 >= 0) { table = t; return true; }
+        }
+    }
+    return false;
 }

@@ -104,6 +104,9 @@ jobs:
           DumpUi $top "INITIAL"
           $applyEn = [W]::IsWindowEnabled([W]::Find($top, 1001))
           Say "apply_enabled=$applyEn"
+          Say "==== INDEPENDENT CHECKS BEFORE APPLY ===="
+          Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-BEFORE $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status) | $($_.InterfaceGuid)" }
+          Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-BEFORE $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)" } }
           Shot $top "artifacts\shot_initial.png"
           if ($applyEn) {
             [W]::Click($top, 1001)
@@ -131,8 +134,9 @@ jobs:
             Say ("REG HwProfileGuid=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001' -ErrorAction SilentlyContinue).HwProfileGuid)
             Say ("REG TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start)
             Say ("DISK=" + ((Get-CimInstance Win32_DiskDrive | ForEach-Object { "$($_.Index):$($_.SerialNumber)" }) -join ' | '))
-            Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { Say "NIC $($_.Name) $($_.MacAddress) $($_.Status)" }
-            Say "profile_exists=" + (Test-Path 'C:\ProgramData\Spufme\profile.bin')
+            Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-AFTER $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status) | $($_.InterfaceGuid)" }
+            Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-AFTER $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)" } }
+            Say "profile_exists=$(Test-Path 'C:\ProgramData\Spufme\profile.bin')"
             [W]::Click($top, 1002)
             Start-Sleep -Seconds 3
             $deadline = (Get-Date).AddSeconds(120)
@@ -161,10 +165,11 @@ jobs:
             Say ("REG TPM.Start=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start)
             Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { Say "NIC-AFTER-REVERT $($_.Name) $($_.MacAddress) $($_.Status)" }
           }
-          $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'etdrv|ETIO' })
-          Say ("EVENTS_WITH_DRIVER_NAME=" + $ev.Count)
+          $ev = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -cmatch '\b(etdrv|ETIO)\b' })
+          Say "EVENTS_WITH_DRIVER_NAME=$($ev.Count)"
+          $ev | Select-Object -First 4 | ForEach-Object { Say ("EVT " + $_.ProviderName + " " + $_.Id + " " + (($_.Message -replace '\s+', ' ').Substring(0, [Math]::Min(300, ($_.Message -replace '\s+', ' ').Length)))) }
           [W]::Click($top, 1005); Start-Sleep -Seconds 2
-          $p.Refresh(); Say "exited_after_close=" + $p.HasExited
+          $p.Refresh(); Say "exited_after_close=$($p.HasExited)"
           if (-not $p.HasExited) { try { $p.Kill() } catch {} }
           Leftovers "after_exit"
           $script:rep | Out-File -Encoding utf8 artifacts\report.txt

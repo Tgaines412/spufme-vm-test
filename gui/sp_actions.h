@@ -296,7 +296,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         } else {
             setL(L_UUID, ST_FAIL, L"verification failed");
             ui->OnDetail(L"SMBIOS UUID    : " + U2W(origVals.uuid) + L" \u2192 " + U2W(tg.uuidStr) + L"  (phys=" + std::to_wstring(physUuidOk ? 1 : 0) + L" mss=" + std::to_wstring(mssUuidOk ? 1 : 0) +
-                L" reg=" + std::to_wstring((regSmbOk && regUuidOk) ? 1 : 0) + L" rsmb=" + (rsmbEq ? L"ok" : L"diff") + L" wmi=" + (wmiEq ? L"ok" : L"diff") + L")");
+                L" reg=" + std::to_wstring((regSmbOk && regUuidOk) ? 1 : 0) + L" rsmb=" + (rsmbEq ? L"ok" : L"diff") + L" wmi=" + (wmiEq ? L"ok" : L"diff") + L" wmiraw=" + (wmiRawEq ? L"ok" : L"diff") + L")");
         }
     }
     // SMBIOS Serials row
@@ -317,7 +317,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         } else {
             setL(L_SERS, ST_FAIL, L"verification failed");
             ui->OnDetail(d + L"  (phys=" + std::to_wstring(physSerOk ? 1 : 0) + L" mss=" + std::to_wstring(mssSerOk ? 1 : 0) + L" reg=" + std::to_wstring((regSmbOk && regSerOk) ? 1 : 0) +
-                L" rsmb=" + (rsmbEq ? L"ok" : L"diff") + L" wmi=" + ((wmiBios && wmiBb) ? L"ok" : L"diff") + L")");
+                L" rsmb=" + (rsmbEq ? L"ok" : L"diff") + L" wmi=" + ((wmiBios && wmiBb) ? L"ok" : L"diff") + L" wmiraw=" + (wmiRawEq ? L"ok" : L"diff") + L")");
         }
     }
 
@@ -339,28 +339,29 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 keys.push_back(prof.nics[i].key);
             }
             RestartAdaptersForKeys(keys, 1200);
-            auto live = EnumLiveNics();
-            bool liveAny = false, liveMatch = false;
-            for (int attempt = 0; attempt < 25 && !liveMatch; attempt++) {
+            std::vector<LiveNic> live = EnumLiveNics();
+            bool liveAny = false, liveMatch = false, liveAll = false;
+            for (int attempt = 0; attempt < 40; attempt++) {
+                liveAny = false; liveMatch = false; bool bad = false;
                 for (auto& a : live) {
                     for (auto& n : prof.nics) {
                         if (!n.guid.empty() && _wcsicmp(n.guid.c_str(), a.guid.c_str()) == 0) {
                             liveAny = true;
-                            if (_wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatch = true;
+                            if (_wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatch = true; else bad = true;
                         }
                     }
                 }
-                if (liveMatch) break;
+                if (liveAny && !bad) { liveAll = true; break; }
                 Sleep(400); live = EnumLiveNics();
             }
-            bool pass = regOk && liveMatch;
+            bool pass = regOk && liveAll;
             std::wstring d = L"MAC Address    : ";
             for (size_t i = 0; i < prof.nics.size(); i++) {
                 if (i) d += L" | ";
                 std::wstring origMac = L"(unknown)";
                 for (auto& b : liveBefore) if (!prof.nics[i].guid.empty() && _wcsicmp(b.guid.c_str(), prof.nics[i].guid.c_str()) == 0) origMac = NormMac(b.mac);
                 std::wstring liveMac = L"(not live)";
-                for (auto& a : live) if (!prof.nics[i].guid.empty() && _wcsicmp(a.guid.c_str(), prof.nics[i].guid.c_str()) == 0) liveMac = NormMac(a.mac);
+                for (auto& a : live) if (!prof.nics[i].guid.empty() && _wcsicmp(a.guid.c_str(), prof.nics[i].guid.c_str()) == 0) liveMac = NormMac(a.mac) + (a.name.empty() ? L"" : L" [" + a.name + L"]");
                 d += prof.nics[i].desc + L": " + origMac + L" \u2192 " + prof.nics[i].spoofMac + L" (live " + liveMac + L")";
             }
             if (pass) { setL(L_MAC, ST_PASS, prof.nics[0].spoofMac); ui->OnDetail(d + L"  (registry + live verified)"); }
