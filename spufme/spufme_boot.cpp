@@ -293,8 +293,9 @@ int wmain(int argc, wchar_t** argv) {
         bool c2 = CopyFileW(drvPath.c_str(), dstDrv.c_str(), FALSE);
         bool c3 = (profPath == dstProf) ? true : CopyFileW(profPath.c_str(), dstProf.c_str(), FALSE);
         Add("INSTALL copy exe=%d driver=%d profile=%d", c1 ? 1 : 0, c2 ? 1 : 0, c3 ? 1 : 0);
-        std::wstring cmdline = L"@echo off\r\n\"" + dstExe + L"\" boot-run --profile=\"" + dstProf + L"\" --driver=\"" + dstDrv + L"\" " + (restartNics ? L"--restart-nics" : L"") + L" > \"" + std::wstring(kDataDir) + L"\\boot.log\" 2>&1\r\n";
-        FILE* f = _wfopen(dstCmd.c_str(), L"wb"); if (f) { fwrite(cmdline.c_str(), 1, cmdline.size() * 2, f); fclose(f); }
+        std::wstring cmdlineW = L"@echo off\r\n\"" + dstExe + L"\" boot-run --profile=\"" + dstProf + L"\" --driver=\"" + dstDrv + L"\" " + (restartNics ? L"--restart-nics " : L"") + L"> \"" + std::wstring(kDataDir) + L"\\boot.log\" 2>&1\r\n";
+        std::string cmdline = S(cmdlineW); // boot.cmd must be ANSI/OEM text - cmd.exe cannot parse UTF-16 batch files
+        FILE* f = _wfopen(dstCmd.c_str(), L"wb"); if (f) { fwrite(cmdline.data(), 1, cmdline.size(), f); fclose(f); }
         std::wstring create = L"schtasks.exe /Create /TN SpufmeBoot /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"cmd.exe /c " + dstCmd + L"\" /F";
         bool sc = RunHidden(create, 30000);
         bool query = RunHidden(L"schtasks.exe /Query /TN SpufmeBoot", 20000);
