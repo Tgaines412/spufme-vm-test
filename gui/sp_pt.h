@@ -5,7 +5,7 @@
 
 struct PtScsiHdr {
     USHORT Length; UCHAR ScsiStatus, PathId, TargetId, Lun, CdbLength, SenseInfoLength, DataIn;
-    ULONG DataTransferLength, TimeOutValue, ReservedAsUlong; ULONG_PTR DataBufferOffset; ULONG SenseInfoOffset; UCHAR Cdb[16];
+    ULONG DataTransferLength, TimeOutValue; ULONG_PTR DataBufferOffset; ULONG SenseInfoOffset; UCHAR Cdb[16];
 };
 static DWORD g_ptLastErr = 0; static int g_ptScsiStatus = -1; static DWORD g_ptRet = 0; static DWORD g_ptHdrSize = 0; static int g_ptOpened = 0;
 // Sends a SCSI INQUIRY (non-direct IOCTL_SCSI_PASS_THROUGH) to the given physical drive. Returns bytes read.
@@ -18,13 +18,13 @@ static bool PtScsiInquiry(int drive, bool evpd, uint8_t page, uint8_t* out, int 
     if (h == INVALID_HANDLE_VALUE) { g_ptLastErr = GetLastError(); return false; }
     g_ptOpened = 1;
     struct Buf { PtScsiHdr h; uint8_t sense[32]; uint8_t data[512]; } b{};
-    int want = outCap > 512 ? 512 : outCap;
+    int want = outCap > 252 ? 252 : outCap;
     b.h.Length = sizeof(PtScsiHdr); b.h.CdbLength = 6; b.h.SenseInfoLength = 32; b.h.DataIn = 1;
     b.h.DataTransferLength = want; b.h.TimeOutValue = 10;
     b.h.DataBufferOffset = (ULONG_PTR)((uint8_t*)&b.data - (uint8_t*)&b);
     b.h.SenseInfoOffset = (ULONG)((uint8_t*)&b.sense - (uint8_t*)&b);
     b.h.Cdb[0] = 0x12; if (customCdb) { for (int i = 0; i < cdbLen && i < 16; i++) b.h.Cdb[i] = customCdb[i]; }
-    else { b.h.Cdb[1] = evpd ? 1 : 0; b.h.Cdb[2] = page; b.h.Cdb[4] = (UCHAR)want; }
+    else { b.h.Cdb[1] = evpd ? 1 : 0; b.h.Cdb[2] = page; b.h.Cdb[4] = (UCHAR)(want & 0xFF); }
     DWORD ret = 0;
     BOOL ok = DeviceIoControl(h, 0x0004D004, &b, sizeof(b), &b, sizeof(b), &ret, nullptr);
     g_ptLastErr = ok ? 0 : GetLastError(); g_ptScsiStatus = b.h.ScsiStatus; g_ptRet = ret;
@@ -35,41 +35,66 @@ static bool PtScsiInquiry(int drive, bool evpd, uint8_t page, uint8_t* out, int 
     memcpy(out, b.data, n); got = n; return true;
 }
 
-// Diagnostic: hook storport!RaUnitScsiPassThroughIoctl with a counter-only blob, issue SCSI INQUIRY, verify call count, unhook.
+// Diagnostic: installs the SCSI/ATA/NVMe hooks with the shared blob, verifies INQUIRY VPD 0x80 is rewritten, then unhooks.
 static int RunHookTestCli() {
     std::wstring o;
     auto emit = [&]() { std::string s = W2U(o + L"\r\n"); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0; if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr); };
+    auto pageText = [](const uint8_t* d, int n) { std::wstring s; for (int i = 4; i < 4 + n && i < 28; i++) { wchar_t c = (wchar_t)d[i]; s += (c >= 32 && c < 127) ? c : L'.'; } return s; };
     uint8_t inq0[512] = {}; int got0 = 0;
     bool inqOk0 = PtScsiInquiry(0, true, 0x80, inq0, 512, got0);
-    uint8_t inqStd[512] = {}; int gotStd0 = 0; bool stdOk0 = PtScsiInquiry(0, false, 0, inqStd, 512, gotStd0);
-    o += L"HOOKTEST inquiry_vpd80_before=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L" err=" + std::to_wstring(g_ptLastErr) + L" scsi=" + std::to_wstring(g_ptScsiStatus) + L" ret=" + std::to_wstring(g_ptRet) + L" open=" + std::to_wstring(g_ptOpened) + L" hdrsz=" + std::to_wstring(g_ptHdrSize) + L"\n";
+    uint8_t std0[512] = {}; int gotStd0 = 0; bool stdOk0 = PtScsiInquiry(0, false, 0, std0, 512, gotStd0);
+    o += L"HOOKTEST before inquiry_vpd80=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" page='" + pageText(inq0, got0 > 4 ? got0 - 4 : 0) + L"' std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L" err=" + std::to_wstring(g_ptLastErr) + L" scsi=" + std::to_wstring(g_ptScsiStatus) + L"\n";
+
     KernelCompat kc = CheckKernelCompat(); KernelLayer kl; bool up = kc.ok && kl.Load();
     if (!up) { o += L"HOOKTEST load_failed"; emit(); return 1; }
     bool resolved = kl.ResolveBase(kc.prof);
     std::vector<ModInfo> mods = resolved ? WalkModules(kl.dev, kl.ntBase, kc.prof->rvaPsLoadedModuleList) : std::vector<ModInfo>{};
-    ModInfo sp; for (auto& m : mods) if (_wcsicmp(m.name.c_str(), L"storport.sys") == 0) sp = m;
-    o += L"HOOKTEST kernel=" + std::to_wstring(resolved ? 1 : 0) + L" storport_base=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)sp.base); return std::wstring(b); }() + L" size=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", sp.size); return std::wstring(b); }() + L" rva=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpScsiPt); return std::wstring(b); }() + L"\n";
-    if (!resolved || !sp.base || !kc.prof->rvaSpScsiPt) { kl.Unload(); o += L"HOOKTEST skipped no_rva"; emit(); return 0; }
-    uint64_t ctxVa = 0; bool allocOk = KAllocContig(kl.dev, 0x1000, ctxVa);
-    HookInst hi; std::wstring why;
-    HookCtxBlob ctx{}; ctx.magic = kHookCtxMagic; ctx.kind = HK_SCSI; ctx.slotCount = 1; ctx.mode = 0;
-    for (int i = 0; i < 20; i++) ctx.slots[0].serial[i] = (char)('A' + (i * 7) % 26);
-    bool ctxOk = allocOk && KWrite(kl.dev, ctxVa, &ctx, sizeof(ctx));
-    bool instOk = ctxOk && InstallPostHook(kl.dev, L"storport.sys", sp.base, sp.size, kc.prof->rvaSpScsiPt, HK_SCSI, ctxVa, hi, why);
-    o += L"HOOKTEST alloc=" + std::to_wstring(allocOk ? 1 : 0) + L" ctx=" + std::to_wstring(ctxOk ? 1 : 0) + L" install=" + std::to_wstring(instOk ? 1 : 0) + L" why=" + why;
-    if (instOk) {
-        o += L" cave=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)hi.caveVa); return std::wstring(b); }() + L" stolen=" + std::to_wstring(hi.stolen) + L"\n";
+    ModInfo sp, cp; for (auto& m : mods) { if (_wcsicmp(m.name.c_str(), L"storport.sys") == 0) sp = m; if (_wcsicmp(m.name.c_str(), L"classpnp.sys") == 0) cp = m; }
+    o += L"HOOKTEST kernel=" + std::to_wstring(resolved ? 1 : 0) + L" storport=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)sp.base); return std::wstring(b); }() + L" classpnp=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)cp.base); return std::wstring(b); }() + L" rvas={ata=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpAtaPt); return std::wstring(b); }() + L",cl=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpScsiMarshalCl); return std::wstring(b); }() + L",ex=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpScsiMarshal); return std::wstring(b); }() + L"}\n";
+    if (!resolved || !sp.base || !kc.prof->rvaSpScsiMarshalCl) { kl.Unload(); o += L"HOOKTEST skipped (no kernel/rva)"; emit(); return 0; }
+
+    uint64_t ctxBase = 0; bool allocOk = KAllocContig(kl.dev, 0x4000, ctxBase);
+    std::vector<uint8_t> cbuf(0x4000, 0); HookCtxBlob proto{}; proto.magic = kHookCtxMagic; proto.slotCount = 1;
+    static const char* kSerial = "SPFHMZ0123456789ABCD"; static const char* kFw = "FW1.22A"; static const char* kModel = "SPUFME VIRTUAL NVME CONTROLLER 1.0";
+    memcpy(proto.slots[0].serial, kSerial, 20); memcpy(proto.slots[0].fw, kFw, 8); memcpy(proto.slots[0].model, kModel, 40);
+    struct Plan { const wchar_t* mod; uint64_t rva; int kind; uint32_t ctxOff; bool pre; const char* name; };
+    Plan plans[] = {
+        { L"storport.sys", kc.prof->rvaSpScsiMarshalCl, HK_SCSI, 0x0000, false, "scsi_cl" },
+        { L"storport.sys", kc.prof->rvaSpScsiMarshal, HK_SCSI_EX, 0x0400, false, "scsi_ex" },
+        { L"storport.sys", kc.prof->rvaSpAtaPt, HK_ATA, 0x0800, false, "ata" },
+        { L"storport.sys", kc.prof->rvaSpNvmeUnitComp, HK_NVME, 0x0C00, true, "nvme_unit" },
+        { L"storport.sys", kc.prof->rvaSpNvmeAdpComp, HK_NVME, 0x1000, true, "nvme_adp" },
+    };
+    for (auto& pl : plans) { HookCtxBlob c = proto; c.kind = (uint32_t)pl.kind; memcpy(cbuf.data() + pl.ctxOff, &c, sizeof(c)); }
+    bool ctxOk = allocOk && KWrite(kl.dev, ctxBase, cbuf.data(), (uint32_t)cbuf.size());
+    std::wstring why; bool areaOk = ctxOk && HookAreaInit(kl.dev, mods, why);
+    o += L"HOOKTEST alloc=" + std::to_wstring(allocOk ? 1 : 0) + L" ctx=" + std::to_wstring(ctxOk ? 1 : 0) + L" area=" + std::to_wstring(areaOk ? 1 : 0) + L" cave_mod=" + g_hookArea.module + L" cave_va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)g_hookArea.va); return std::wstring(b); }() + L" cave_total=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", g_hookArea.total); return std::wstring(b); }() + L" blob=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", (unsigned)sizeof(kHookBlob)); return std::wstring(b); }() + L" why=" + why + L"\n";
+    HookInst hooks[5]; bool inst[5] = { false, false, false, false, false };
+    if (areaOk) {
+        for (int i = 0; i < 5; i++) {
+            auto& pl = plans[i]; uint64_t base = (_wcsicmp(pl.mod, L"storport.sys") == 0) ? sp.base : cp.base;
+            if (!pl.rva) { why = L"rva 0"; continue; }
+            std::wstring w;
+            inst[i] = pl.pre ? InstallPreHook(kl.dev, pl.mod, base, 0, pl.rva, pl.kind, ctxBase + pl.ctxOff, hooks[i], w)
+                             : InstallPostHook(kl.dev, pl.mod, base, 0, pl.rva, pl.kind, ctxBase + pl.ctxOff, hooks[i], w);
+            o += L"  hook " + std::wstring(U2W(pl.name)) + L": " + std::to_wstring(inst[i] ? 1 : 0) + L" why=" + w + L"\n";
+        }
         uint8_t inq1[512] = {}; int got1 = 0; bool inqOk1 = PtScsiInquiry(0, true, 0x80, inq1, 512, got1);
         uint8_t std1[512] = {}; int gotStd1 = 0; bool stdOk1 = PtScsiInquiry(0, false, 0, std1, 512, gotStd1);
-        HookCtxBlob rb{}; KRead(kl.dev, ctxVa, &rb, sizeof(rb));
-        bool origCalled = stdOk1 && gotStd1 == gotStd0 && memcmp(std1, inqStd, gotStd0) == 0;
-        o += L"HOOKTEST after_hook inquiry=" + std::to_wstring(inqOk1 ? 1 : 0) + L" len=" + std::to_wstring(got1) + L" calls=" + std::to_wstring(rb.calls) + L" patched=" + std::to_wstring(rb.patched) + L" orig_equivalent=" + std::to_wstring(origCalled ? 1 : 0) + L"\n";
-        if (inqOk1 && got1 >= 4) { std::wstring s; for (int i = 4; i < got1 && i < 28; i++) { wchar_t c = (wchar_t)inq1[i]; s += (c >= 32 && c < 127) ? c : L'.'; } o += L"HOOKTEST vpd80_after='" + s + L"'\n"; }
-        bool remOk = RemovePostHook(kl.dev, hi);
+        bool spoofed = inqOk1 && got1 >= 24 && memcmp(inq1 + 4, kSerial, 20) == 0;
+        bool stdSame = stdOk1 && gotStd1 == gotStd0 && memcmp(std1, std0, gotStd0) == 0;
+        HookCtxBlob c1{}; KRead(kl.dev, ctxBase + 0x0000, &c1, sizeof(c1));
+        HookCtxBlob cex{}; KRead(kl.dev, ctxBase + 0x0400, &cex, sizeof(cex));
+        o += L"HOOKTEST after inquiry=" + std::to_wstring(inqOk1 ? 1 : 0) + L" len=" + std::to_wstring(got1) + L" spoofed=" + std::to_wstring(spoofed ? 1 : 0) + L" page='" + pageText(inq1, got1 > 4 ? got1 - 4 : 0) + L"' std_unchanged=" + std::to_wstring(stdSame ? 1 : 0) + L" cl_calls=" + std::to_wstring(c1.calls) + L" cl_patched=" + std::to_wstring(c1.patched) + L" ex_calls=" + std::to_wstring(cex.calls) + L"\n";
+        bool allRem = true; for (int i = 0; i < 5; i++) if (inst[i]) allRem = RemovePostHook(kl.dev, hooks[i]) && allRem;
+        bool areaRestored = HookAreaRestore(kl.dev);
         uint8_t inq2[512] = {}; int got2 = 0; bool inqOk2 = PtScsiInquiry(0, true, 0x80, inq2, 512, got2);
-        HookCtxBlob rb2{}; KRead(kl.dev, ctxVa, &rb2, sizeof(rb2));
-        o += L"HOOKTEST removed=" + std::to_wstring(remOk ? 1 : 0) + L" calls_after_unhook=" + std::to_wstring(rb2.calls) + L" inquiry_after_unhook=" + std::to_wstring(inqOk2 ? 1 : 0) + L" len=" + std::to_wstring(got2) + L"\n";
-    } else o += L"\n";
-    if (ctxOk) KFreeContig(kl.dev, ctxVa);
+        bool back = inqOk2 && got2 == got0 && memcmp(inq2, inq0, got0) == 0;
+        o += L"HOOKTEST removed=" + std::to_wstring(allRem ? 1 : 0) + L" area_restored=" + std::to_wstring(areaRestored ? 1 : 0) + L" inquiry_restored=" + std::to_wstring(back ? 1 : 0) + L"\n";
+        o += L"HOOKTEST RESULT " + std::wstring(spoofed && stdSame && back && allRem && areaRestored ? L"PASS" : L"FAIL") + L"\n";
+    } else {
+        o += L"HOOKTEST RESULT FAIL (area init)\n";
+    }
+    if (ctxOk) KFreeContig(kl.dev, ctxBase);
     kl.Unload(); emit(); return 0;
 }

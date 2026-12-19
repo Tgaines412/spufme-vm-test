@@ -16,19 +16,19 @@ struct KernelProfile {
     uint32_t mssObj0, mssObj1;
     uint32_t fdoLowerPdo, unitSerialLen, unitSerialBuf, unitTag;
     // storage pass-through hooks (storport / classpnp), 0 = not available for this build
-    uint64_t rvaSpAtaPt, rvaSpAtaMarshal, rvaSpScsiPt, rvaSpScsiMarshal, rvaSpNvmeUnitComp, rvaSpNvmeAdpComp;
+    uint64_t rvaSpAtaPt, rvaSpAtaMarshal, rvaSpScsiPt, rvaSpScsiMarshal, rvaSpScsiMarshalCl, rvaSpNvmeUnitComp, rvaSpNvmeAdpComp;
 };
 static const KernelProfile kKernelProfiles[] = {
     // Windows 11 24H2 / Server 2025, ntoskrnl 10.0.26100.34029 (tested profile)
     { L"10.0.26100.34029", L"10.0.26100.1", L"10.0.26100.34029", L"10.0.26100.33822",
       0x6B8C40ULL, 0xBB3200ULL, 0xFD70E8ULL, 0xFD7038ULL, 0xFD7064ULL, 0xEF5230ULL,
       0x8480u, 0x84C0u, 0x200u, 0x78u, 0x80u, 0x554E4954u,
-      0x4D658ULL, 0x33A34ULL, 0x1BDBBCULL, 0x32B88ULL, 0x116A30ULL, 0xDA9B0ULL },
+      0x4D658ULL, 0x33A34ULL, 0x1BDBBCULL, 0x32B88ULL, 0x32A40ULL, 0x116A30ULL, 0xDA9B0ULL },
     // Windows 10 22H2 (19045.6456), ntoskrnl 10.0.19041.6456
     { L"10.0.19041.6456", L"10.0.19041.1", L"10.0.19041.6456", L"10.0.19041.5438",
       0x411000ULL, 0xA161C0ULL, 0xD2D100ULL, 0xD2D044ULL, 0xD2D068ULL, 0xC2A420ULL,
       0x7400u, 0x7440u, 0x200u, 0x70u, 0x78u, 1u,      // Win10 storport unit ext: ObjectType dword = 1 (observed)
-      0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL },
+      0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL },
 };
 struct KernelCompat { bool ok = false; bool diskOk = false; const KernelProfile* prof = nullptr; std::wstring ntVer, storportVer, mssVer, classpnpVer; };
 static std::wstring FileVersionOf(const std::wstring& path) {
@@ -73,9 +73,9 @@ static KernelCompat CheckKernelCompat() {
                 sNt = k.ntVer; sMss = k.mssVer; sSp = k.storportVer; sCp = k.classpnpVer;
                 tmp.ntVer = sNt.c_str(); tmp.mssVer = sMss.c_str(); tmp.spVer = sSp.c_str(); tmp.cpVer = sCp.c_str();
                 dyn = tmp; dynKey = k.ntVer;
-                Trace(L"resolve hooks: ata=0x%llX ataMarshal=0x%llX scsi=0x%llX scsiMarshal=0x%llX nvmeUnit=0x%llX nvmeAdp=0x%llX",
+                Trace(L"resolve hooks: ata=0x%llX ataMarshal=0x%llX scsi=0x%llX scsiMarshal=0x%llX scsiMarshalCl=0x%llX nvmeUnit=0x%llX nvmeAdp=0x%llX",
                 (unsigned long long)dyn.rvaSpAtaPt, (unsigned long long)dyn.rvaSpAtaMarshal, (unsigned long long)dyn.rvaSpScsiPt,
-                (unsigned long long)dyn.rvaSpScsiMarshal, (unsigned long long)dyn.rvaSpNvmeUnitComp, (unsigned long long)dyn.rvaSpNvmeAdpComp);
+                (unsigned long long)dyn.rvaSpScsiMarshal, (unsigned long long)dyn.rvaSpScsiMarshalCl, (unsigned long long)dyn.rvaSpNvmeUnitComp, (unsigned long long)dyn.rvaSpNvmeAdpComp);
             Trace(L"resolve offsets: ki=0x%llX shadow=0x%llX phys=0x%llX len=0x%llX ver=0x%llX mod=0x%llX mss=0x%X/0x%X fdo=0x%X serLen=0x%X serBuf=0x%X",
                     (unsigned long long)dyn.rvaKiSystemCall64, (unsigned long long)dyn.rvaKiSystemCall64Shadow, (unsigned long long)dyn.rvaWmipPhys,
                     (unsigned long long)dyn.rvaWmipLen, (unsigned long long)dyn.rvaWmipVer, (unsigned long long)dyn.rvaPsLoadedModuleList,
