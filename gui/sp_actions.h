@@ -277,9 +277,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 Trace(L"disk probe %d", di);
                 wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", di);
                 HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-                if (h == INVALID_HANDLE_VALUE) continue;
+                if (h == INVALID_HANDLE_VALUE) { DIAG(L"disk " + std::to_wstring(di) + L" open failed err=" + std::to_wstring(GetLastError())); continue; }
                 std::string serial = TrimSp(DiskSerialProp(h)); CloseHandle(h);
-                if (serial.empty()) continue;
+                if (serial.empty()) { DIAG(L"disk " + std::to_wstring(di) + L" serial empty"); continue; }
                 disksSeen++;
                 std::string spoof = RandomizeLike(serial);
                 for (int t = 0; t < 8 && spoof == serial; t++) spoof = RandomizeLike(serial);
@@ -486,20 +486,33 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 if (!ok || !rb || _wcsicmp(NormMac(got).c_str(), NormMac(prof.nics[i].spoofMac).c_str()) != 0) regOk = false;
                 keys.push_back(prof.nics[i].key);
             }
-            RestartAdaptersForKeys(keys, 1200);
-            std::vector<LiveNic> live;
-            bool liveMatch = false;
-            for (int round = 0; round < 2 && !liveMatch; round++) {
-                if (round > 0) RestartAdaptersForKeys(keys, 1200);
-                for (int attempt = 0; attempt < (round == 0 ? 20 : 30); attempt++) {
-                    live = EnumLiveNics();
-                    for (auto& a : live) for (auto& n : prof.nics)
-                        if (!n.guid.empty() && _wcsicmp(n.guid.c_str(), a.guid.c_str()) == 0 && _wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatch = true;
-                    if (liveMatch) break;
-                    Sleep(400);
+            auto liveAllMatch = [&](std::vector<std::wstring>* missing) {
+                bool all = true; if (missing) missing->clear();
+                std::vector<LiveNic> lv = EnumLiveNics();
+                for (auto& n : prof.nics) {
+                    bool m = false;
+                    for (auto& a : lv) if (!n.guid.empty() && _wcsicmp(n.guid.c_str(), a.guid.c_str()) == 0 && _wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) { m = true; break; }
+                    if (!m) { all = false; if (missing) missing->push_back(n.key); }
                 }
+                return all;
+            };
+            DIAG(L"mac registry set regOk=" + std::to_wstring(regOk ? 1 : 0) + L" nics=" + std::to_wstring(prof.nics.size()));
+            bool liveMatch = liveAllMatch(nullptr);
+            for (int round = 0; round < 2 && !liveMatch; round++) {
+                std::vector<std::wstring> missing;
+                liveAllMatch(&missing);
+                if (missing.empty()) break;
+                DIAG(L"mac restart round " + std::to_wstring(round) + L" missing=" + std::to_wstring(missing.size()));
+                RestartAdaptersForKeys(missing, round == 0 ? 800 : 600, 12000);
+                int attempts = round == 0 ? 12 : 14;
+                for (int attempt = 0; attempt < attempts && !liveMatch; attempt++) {
+                    Sleep(300);
+                    liveMatch = liveAllMatch(nullptr);
+                }
+                DIAG(L"mac round " + std::to_wstring(round) + L" liveMatch=" + std::to_wstring(liveMatch ? 1 : 0));
             }
-            live = EnumLiveNics();
+            DIAG(L"mac done liveMatch=" + std::to_wstring(liveMatch ? 1 : 0));
+            std::vector<LiveNic> live = EnumLiveNics();
             bool pass = regOk && liveMatch;
             std::wstring d = L"MAC Address    : ";
             for (size_t i = 0; i < prof.nics.size(); i++) {

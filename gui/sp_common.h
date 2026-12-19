@@ -487,11 +487,11 @@ static std::vector<LiveNic> EnumLiveNics() {
     }
     return out;
 }
-static bool RestartAdapterByName(const std::wstring& name) {
+static bool RestartAdapterByName(const std::wstring& name, DWORD timeoutMs = 12000) {
     std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Restart-NetAdapter -Name '" + name + L"' -Confirm:$false -ErrorAction SilentlyContinue\"";
-    return RunHidden(ps, 60000);
+    return RunHidden(ps, timeoutMs);
 }
-static void RestartAdaptersForKeys(const std::vector<std::wstring>& keys, int settleMs) {
+static void RestartAdaptersForKeys(const std::vector<std::wstring>& keys, int settleMs, DWORD timeoutMs = 12000) {
     if (keys.empty()) return;
     auto keysNow = EnumNicKeys(false);
     auto live = EnumLiveNics();
@@ -514,7 +514,7 @@ static void RestartAdaptersForKeys(const std::vector<std::wstring>& keys, int se
         }
     }
     std::stable_sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.prio < y.prio; });
-    for (auto& c : cands) { RestartAdapterByName(c.name); Sleep(1500); }
+    for (auto& c : cands) { RestartAdapterByName(c.name, timeoutMs); Sleep(800); }
     if (settleMs > 0) Sleep(settleMs);
 }
 
