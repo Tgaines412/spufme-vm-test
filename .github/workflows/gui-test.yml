@@ -46,8 +46,8 @@ jobs:
             [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
             [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
             [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
-            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, StringBuilder l);
-            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr res);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, StringBuilder l, uint flags, uint timeout, out IntPtr res);
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
             [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
@@ -55,11 +55,14 @@ jobs:
             [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
             public static string Text(IntPtr h) {
-              int n = (int)SendMessage(h, 0x000E, IntPtr.Zero, IntPtr.Zero);
+              IntPtr r;
+              IntPtr ok = SendMessageTimeout(h, 0x000E, IntPtr.Zero, IntPtr.Zero, 2, 2500, out r);
+              if (ok == IntPtr.Zero) return "";
+              int n = (int)r;
               if (n <= 0) return "";
               var sb = new StringBuilder(n + 2);
-              SendMessage(h, 0x000D, (IntPtr)(n + 1), sb);
-              return sb.ToString();
+              ok = SendMessageTimeout(h, 0x000D, (IntPtr)(n + 1), sb, 2, 2500, out r);
+              return ok == IntPtr.Zero ? "" : sb.ToString();
             }
             public static List<string> Dump(IntPtr top) {
               var res = new List<string>();
@@ -151,17 +154,22 @@ jobs:
           ExtraChecks "before"
           Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-BEFORE $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status) | $($_.InterfaceGuid)" }
           Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-BEFORE $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)" } }
+          Say "pre-shot-initial"
           Shot $top "artifacts\shot_initial.png"
+          Say "post-shot-initial applyEn=$applyEn"
           if ($applyEn) {
             [W]::Click($top, 1001)
+            Say "apply-clicked"
             Start-Sleep -Seconds 2
             Shot $top "artifacts\shot_applying.png"
+            Say "post-shot-applying"
             $deadline = (Get-Date).AddSeconds(240)
             while ((Get-Date) -lt $deadline) {
               Start-Sleep -Milliseconds 700
               $sum = [W]::Get($top, 2030)
               if ($sum -match 'All layers PASS' -or $sum -match 'layers failed' -or $sum -match 'Apply failed') { break }
             }
+            Say "apply-wait-done sum=$([W]::Get($top, 2030))"
           }
           DumpUi $top "AFTER_APPLY"
           Shot $top "artifacts\shot_apply.png"
