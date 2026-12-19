@@ -279,6 +279,7 @@ static bool ResolveDynamicProfile(KernelCompat& kc, const std::wstring& cacheDir
       if (PdbFindSym(psp, sp.secs, "PortPassThroughMarshalResultsFromSrb", s)) kp.rvaSpScsiMarshalCl = s;
       if (PdbFindSym(psp, sp.secs, "NvmeNamespaceStorageProtocolCommandIoctlCompletion", s)) kp.rvaSpNvmeUnitComp = s;
       if (PdbFindSym(psp, sp.secs, "NvmeAdapterStorageProtocolCommandIoctlCompletion", s)) kp.rvaSpNvmeAdpComp = s;
+      if (PdbFindSym(pcp, cp.secs, "ClasspDeviceSendIoctlPassThrough", s)) kp.rvaCpScsiPt = s;
     }
     out = kp;
     log = L"resolved";

@@ -8,7 +8,7 @@ struct HookCtxBlob {
     u32 slotCount; u32 mode; struct PtSlotBlob slots[8];
     u32 lastLen; u32 lastCmd; u32 lastOff; u32 lastStatus;
 };
-enum { HK_ATA = 0, HK_SCSI = 1, HK_NVME = 2, HK_SCSI_EX = 3 };
+enum { HK_ATA = 0, HK_SCSI = 1, HK_NVME = 2, HK_SCSI_EX = 3, HK_SCSI_CP = 4 };
 
 static u8* rd_ptr(u8* p) { return (u8*)(*(u64*)p); }
 static u32 rd_u32(u8* p) { u32 v; for (int i = 0; i < 4; i++) ((u8*)&v)[i] = p[i]; return v; }
@@ -63,6 +63,12 @@ __attribute__((ms_abi)) u64 HookBlob(struct HookCtxBlob* c, u64 a1, u64 a2, u64 
         // post-hook on PortPassThroughExMarshalResultsFromSrbEx (SCSI_PASS_THROUGH_EX): a1 = IRP
         u8* irp = (u8*)a1; if (!irp) return ret; u8* sb = rd_ptr(irp + 0x18); if (!sb) return ret;
         u8* cdb = sb + 0x38; u32 len = rd_u32(sb + 0x24); u64 off = rd_u32(sb + 0x30); u8* data = sb + off;
+        u8 op = cdb[0]; c->lastLen = len; c->lastCmd = op;
+        if (op == 0x12) { if (patch_inquiry(data, len, sl, cdb[1] & 1, cdb[2])) c->patched++; }
+    } else if (c->kind == HK_SCSI_CP) {
+        // post-hook on classpnp ClasspDeviceSendIoctlPassThrough (classic SCSI_PASS_THROUGH 0x4D004): a2 = IRP
+        u8* irp = (u8*)a2; if (!irp) return ret; u8* sb = rd_ptr(irp + 0x18); if (!sb) return ret;
+        u8* cdb = sb + 0x24; u32 len = rd_u32(sb + 0x0C); u64 off = *(u64*)(sb + 0x18); u8* data = sb + off;
         u8 op = cdb[0]; c->lastLen = len; c->lastCmd = op;
         if (op == 0x12) { if (patch_inquiry(data, len, sl, cdb[1] & 1, cdb[2])) c->patched++; }
     } else if (c->kind == HK_ATA) {

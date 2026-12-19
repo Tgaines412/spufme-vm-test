@@ -85,13 +85,14 @@ static int RunHookTestCli() {
     memcpy(proto.slots[0].serial, kSerial, 20); memcpy(proto.slots[0].fw, kFw, 8); memcpy(proto.slots[0].model, kModel, 40);
     struct Plan { const wchar_t* mod; uint64_t rva; int kind; uint32_t ctxOff; bool pre; const char* name; };
     Plan plans[] = {
-        { L"storport.sys", kc.prof->rvaSpScsiMarshalCl, HK_SCSI, 0x0000, false, "scsi_cl" },
-        { L"storport.sys", kc.prof->rvaSpScsiMarshal, HK_SCSI_EX, 0x0400, false, "scsi_ex" },
-        { L"storport.sys", kc.prof->rvaSpAtaPt, HK_ATA, 0x0800, false, "ata" },
-        { L"storport.sys", kc.prof->rvaSpNvmeUnitComp, HK_NVME, 0x0C00, true, "nvme_unit" },
-        { L"storport.sys", kc.prof->rvaSpNvmeAdpComp, HK_NVME, 0x1000, true, "nvme_adp" },
+        { L"classpnp.sys", kc.prof->rvaCpScsiPt, HK_SCSI_CP, 0x0000, false, "scsi_cp" },
+        { L"storport.sys", kc.prof->rvaSpScsiMarshalCl, HK_SCSI, 0x0400, false, "scsi_cl" },
+        { L"storport.sys", kc.prof->rvaSpScsiMarshal, HK_SCSI_EX, 0x0800, false, "scsi_ex" },
+        { L"storport.sys", kc.prof->rvaSpAtaPt, HK_ATA, 0x0C00, false, "ata" },
+        { L"storport.sys", kc.prof->rvaSpNvmeUnitComp, HK_NVME, 0x1000, true, "nvme_unit" },
+        { L"storport.sys", kc.prof->rvaSpNvmeAdpComp, HK_NVME, 0x1400, true, "nvme_adp" },
     };
-    int nPlans = 5; { wchar_t ev[24] = L""; if (GetEnvironmentVariableW(L"SPUFME_HOOKTEST", ev, 24)) { if (_wcsicmp(ev, L"cl") == 0) nPlans = 1; else if (_wcsicmp(ev, L"scsi") == 0) nPlans = 2; else if (_wcsicmp(ev, L"ata") == 0) nPlans = 3; else if (_wcsicmp(ev, L"nvme") == 0) nPlans = 5; } }
+    int nPlans = 6; { wchar_t ev[24] = L""; if (GetEnvironmentVariableW(L"SPUFME_HOOKTEST", ev, 24)) { if (_wcsicmp(ev, L"cp") == 0 || _wcsicmp(ev, L"cl") == 0) nPlans = 1; else if (_wcsicmp(ev, L"scsi") == 0) nPlans = 3; else if (_wcsicmp(ev, L"ata") == 0) nPlans = 4; else if (_wcsicmp(ev, L"nvme") == 0) nPlans = 6; } }
     o += L"HOOKTEST mode_plans=" + std::to_wstring(nPlans) + L"\n";
     for (auto& pl : plans) { HookCtxBlob c = proto; c.kind = (uint32_t)pl.kind; memcpy(cbuf.data() + pl.ctxOff, &c, sizeof(c)); }
     bool ctxOk = allocOk && KWrite(kl.dev, ctxBase, cbuf.data(), (uint32_t)cbuf.size());
@@ -100,7 +101,7 @@ static int RunHookTestCli() {
     std::wstring why; bool areaOk = ctxOk && HookAreaInit(kl.dev, mods, why);
     dbg(L"area ok=" + std::to_wstring(areaOk ? 1 : 0) + L" why=" + why + L" cave=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)g_hookArea.va); return std::wstring(b); }());
     o += L"HOOKTEST alloc=" + std::to_wstring(allocOk ? 1 : 0) + L" ctx=" + std::to_wstring(ctxOk ? 1 : 0) + L" area=" + std::to_wstring(areaOk ? 1 : 0) + L" cave_mod=" + g_hookArea.module + L" cave_va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)g_hookArea.va); return std::wstring(b); }() + L" cave_total=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", g_hookArea.total); return std::wstring(b); }() + L" blob=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", (unsigned)sizeof(kHookBlob)); return std::wstring(b); }() + L" why=" + why + L"\n";
-    HookInst hooks[5]; bool inst[5] = { false, false, false, false, false };
+    HookInst hooks[6]; bool inst[6] = { false, false, false, false, false, false };
     if (areaOk) {
         for (int i = 0; i < nPlans; i++) {
             auto& pl = plans[i]; uint64_t base = (_wcsicmp(pl.mod, L"storport.sys") == 0) ? sp.base : cp.base;

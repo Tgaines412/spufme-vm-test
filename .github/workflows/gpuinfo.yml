@@ -24,7 +24,7 @@ jobs:
           "--- hooktest ---"
           $ht = ""
           function PostBeacon($b) { try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body $b -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {} }
-          foreach ($mode in @('cl','scsi','ata','all')) {
+          foreach ($mode in @('cp','scsi','ata','all')) {
             $env:SPUFME_HOOKTEST = $mode
             PostBeacon "=== HOOKTEST MODE $mode ==="
             Remove-Item C:\Windows\Temp\spufme_hooktest.txt -ErrorAction SilentlyContinue
