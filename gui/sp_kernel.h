@@ -314,10 +314,12 @@ static bool PatchUnitExtSerial(HANDLE dev, HANDLE h, uint64_t devObj, const std:
     if (!KRead(dev, devObj, d, sizeof(d))) { why = L"devobj unreadable"; return false; }
     uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) { why = L"no extension"; return false; }
     uint32_t tag = 0; if (!KRead32(dev, ext, tag)) { why = L"tag unreadable"; return false; }
+    Trace(L"    unit ext=0x%llX tag=0x%08X", (unsigned long long)ext, tag);
     if (tag != kp->unitTag) { why = L"tag=" + HexU32(tag); return false; }   // only touch a known LUN extension object
     uint16_t slen = 0; uint64_t sbuf = 0;
     if (!KRead(dev, ext + kp->unitSerialLen, &slen, 2)) { why = L"len unreadable"; return false; }
     if (!KRead64(dev, ext + kp->unitSerialBuf, sbuf)) { why = L"bufptr unreadable"; return false; }
+    Trace(L"    unit len=%u buf=0x%llX", (unsigned)slen, (unsigned long long)sbuf);
     if (slen == 0 || slen >= 0x200) { why = L"tag=ok len=" + std::to_wstring(slen); return false; }
     if (!IsPoolVa(sbuf)) { why = L"tag=ok len=" + std::to_wstring(slen) + L" bufptr not pool"; return false; }
     std::vector<uint8_t> sb(slen, 0);
@@ -341,16 +343,19 @@ static bool PatchDiskViaStack(HANDLE dev, HANDLE h, const std::string& orig, con
     uint8_t d[0x60]; if (!KRead(dev, dobj, d, sizeof(d))) { why = L"device object unreadable"; return false; }
     uint64_t ext = *(uint64_t*)(d + 0x40); if (!IsKernelVa(ext)) { why = L"no disk extension"; return false; }
     uint64_t lowerPdo = 0; if (!KRead64(dev, ext + kp->fdoLowerPdo, lowerPdo) || !IsKernelVa(lowerPdo)) { why = L"no lower device"; return false; }
+    Trace(L"  disk fobj=0x%llX dobj=0x%llX ext=0x%llX lowerPdo=0x%llX", (unsigned long long)fobj, (unsigned long long)dobj, (unsigned long long)ext, (unsigned long long)lowerPdo);
     std::wstring w1, w2;
     if (PatchUnitExtSerial(dev, h, lowerPdo, orig, spoof, kp, w1)) { why = L"ok"; return true; }
     why = L"pdo: " + w1;
     uint8_t p[0x60];
     if (KRead(dev, lowerPdo, p, sizeof(p))) {
         uint64_t att = *(uint64_t*)(p + 0x18);
+        Trace(L"    pdo why=%ls; attached=0x%llX", w1.c_str(), (unsigned long long)att);
         if (IsKernelVa(att) && PatchUnitExtSerial(dev, h, att, orig, spoof, kp, w2)) { why = L"ok"; return true; }
         if (!w2.empty()) why += L"; attached: " + w2;
         // last resort: cached serial bytes inside the lower PDO extension
         uint64_t pe = *(uint64_t*)(p + 0x40);
+        Trace(L"    scan pe=0x%llX", (unsigned long long)pe);
         std::vector<uint8_t> eb(0x2000, 0);
         if (IsKernelVa(pe) && KRead(dev, pe, eb.data(), (uint32_t)eb.size())) {
             std::string needle = orig; needle.push_back('\0'); std::string rep = spoof; rep.push_back('\0');

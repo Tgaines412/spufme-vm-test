@@ -142,6 +142,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_PENDING, L"pending");
     ui->OnSummary(L"Applying spoof\u2026");
     ui->OnLog(L"starting spoof");
+    TraceReset(); Trace(L"apply start");
 
     Prof prof; bool created = false;
     LStatus st[L_COUNT]; std::wstring pv[L_COUNT];
@@ -168,7 +169,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     // ---------- kernel phase ----------
     KernelCompat kc = CheckKernelCompat();
     KernelLayer kl;
+    Trace(L"compat ok=%d diskOk=%d nt=%ls", kc.ok ? 1 : 0, kc.diskOk ? 1 : 0, kc.ntVer.c_str());
     bool kernelUp = kc.ok && kl.Load();
+    Trace(L"kernel load ok=%d code=%u", kernelUp ? 1 : 0, kl.lastCode);
     if (!kernelUp) {
         res.kernelUnavailable = true; res.code = kc.ok ? kl.lastCode : 0xE100;
         ui->OnBanner(true);
@@ -190,7 +193,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     } else {
         ui->OnLog(L"kernel layer loaded");
         kaslrAttempted = true;
+        Trace(L"kaslr begin");
         kaslrOk = kl.ResolveBase(kc.prof); kbase = kl.ntBase;
+        Trace(L"kaslr ok=%d base=0x%llX", kaslrOk ? 1 : 0, (unsigned long long)kbase);
         if (kaslrOk) {
             ui->OnLog(L"kernel read/write ready");
             setL(L_KASLR, ST_PASS, HexW(kbase));
@@ -206,6 +211,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 phys && tlen > 0x30 && tlen <= 0x10000) {
                 uint32_t mapLen = (uint32_t)(((phys & 0xFFF) + tlen + 0xFFF) & ~0xFFFULL); if (mapLen < 0x1000) mapLen = 0x1000;
                 DWORD me = 0; uint64_t va = MapPhys(kl.dev, phys, mapLen, me);
+                Trace(L"phys map va=0x%llX phys=0x%llX len=%u err=%lu", (unsigned long long)va, (unsigned long long)phys, tlen, (unsigned long)me);
                 if (va) {
                     std::vector<uint8_t> tbl(tlen); memcpy(tbl.data(), (const void*)(uintptr_t)va, tlen);
                     std::vector<uint8_t> patched = tbl; SmbApplyRes ar = ApplySmbTargets(patched, tg.smb);
@@ -216,6 +222,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     physAddr = phys; physLen = tlen;
                     physUuidOk = wrOk && ar.uuid; physSerOk = wrOk && ar.t1 && ar.t1sku && ar.t2 && ar.t4;
                     physTableOk = wrOk;
+                    Trace(L"phys write ok=%d", wrOk ? 1 : 0);
                     if (wrOk) {
                         setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" B)");
                         ui->OnDetail(L"Physical Map   : SMBIOS table @ " + HexW(phys) + L" (" + std::to_wstring(tlen) + L" bytes, re-read match)");
@@ -231,11 +238,15 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             auto mods = WalkModules(kl.dev, kbase, kc.prof->rvaPsLoadedModuleList);
             uint64_t mss = 0;
             for (auto& m : mods) { std::string nm = W2U(m.name); for (auto& c : nm) c = (char)tolower((unsigned char)c); if (nm == "mssmbios.sys") { mss = m.base; break; } }
+            Trace(L"mss mods=%u mss=0x%llX", (unsigned)mods.size(), (unsigned long long)mss);
             if (mss) {
                 for (uint32_t off : { kc.prof->mssObj0, kc.prof->mssObj1 }) {
+                    Trace(L"mss obj 0x%X read", off);
                     uint8_t ob[0x40]; if (!KRead(kl.dev, mss + off, ob, sizeof(ob))) continue;
                     uint32_t osz = *(uint32_t*)(ob + 0x2c); uint64_t buf = *(uint64_t*)(ob + 0x38);
-                    uint32_t rd = osz > 0x4000 ? 0x4000 : osz; if (!IsKernelVa(buf) || rd < 0x30) continue;
+                    uint32_t rd = osz > 0x4000 ? 0x4000 : osz;
+                    Trace(L"mss obj 0x%X buf=0x%llX rd=%u", off, (unsigned long long)buf, rd);
+                    if (!IsKernelVa(buf) || rd < 0x30) continue;
                     std::vector<uint8_t> vb(rd); if (!KRead(kl.dev, buf, vb.data(), rd)) continue;
                     // buffer may hold a bare SMBIOS table or RawSMBIOSData (8-byte header, length at +4)
                     size_t tOff = (size_t)-1; uint32_t tLen = 0;
@@ -247,6 +258,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                             if (WalkSmbios(t2).type1 >= 0) { tOff = 8; tLen = hdrLen; }
                         }
                     }
+                    Trace(L"mss obj 0x%X tOff=%d tLen=%u", off, (int)tOff, tLen);
                     if (tOff == (size_t)-1) continue;
                     std::vector<uint8_t> tb(vb.begin() + tOff, vb.begin() + tOff + tLen);
                     SmbApplyRes ar2 = ApplySmbTargets(tb, tg.smb);
@@ -271,7 +283,9 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 disksSeen++;
                 std::string spoof = RandomizeLike(serial);
                 std::wstring why;
+                Trace(L"disk %d patch begin (serial len=%u)", di, (unsigned)serial.size());
                 bool ok = PatchDiskViaStack(kl.dev, h, serial, spoof, kc.prof, why);
+                Trace(L"disk %d patch done ok=%d why=%ls", di, ok ? 1 : 0, why.c_str());
                 CloseHandle(h);
                 if (ok) {
                     std::string after = TrimSp(DiskSerialAt(di));
@@ -309,17 +323,23 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 ui->OnDetail(d);
             }
         }
+        Trace(L"unload begin");
         kl.Unload();
+        Trace(L"unload end");
         ui->OnLog(L"kernel layer unloaded");
     }
 
     // ---------- registry SMBIOS mirror ----------
     bool regUuidOk = false, regSerOk = false;
+    Trace(L"reg smbios begin");
     bool regSmbOk = PatchRegistrySmbios(tg.smb, regUuidOk, regSerOk);
+    Trace(L"reg smbios done ok=%d", regSmbOk ? 1 : 0);
 
     // ---------- refresh system management cache, re-read via WMI / RSMB ----------
+    Trace(L"wmi refresh begin");
     WmiSnap w;
     RefreshWmiSnap(w, &tg.uuidStr, &tg.smb.t1ser, &tg.smb.t2ser);
+    Trace(L"wmi refresh end wmiUuid=%s", w.uuid.c_str());
     ui->OnLog(L"system management cache refreshed");
     std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
     std::string expUuidU = UpperA(tg.uuidStr);
@@ -362,6 +382,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     }
 
     // ---------- MAC address ----------
+    Trace(L"mac begin");
     {
         std::vector<std::wstring> keys;
         auto liveBefore = EnumLiveNics();
@@ -408,6 +429,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         }
     }
 
+    Trace(L"mac end; registry begin");
     // ---------- registry identifiers ----------
     {
         DWORD e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0;
@@ -434,6 +456,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         }
     }
 
+    Trace(L"registry end; tpm begin");
     // ---------- TPM presence ----------
     {
         if (prof.origTpmPresent) {
@@ -462,6 +485,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     res.failed = fail; res.pass = pass; res.na = na;
     ui->OnSummary(fail == 0 ? L"All layers PASS" : (std::to_wstring(fail) + L" layers failed \u2014 see details"));
     ui->OnLog(L"spoof complete: " + std::to_wstring(pass) + L" passed, " + std::to_wstring(fail) + L" failed, " + std::to_wstring(na) + L" not applicable");
+    Trace(L"apply end pass=%d fail=%d na=%d", pass, fail, na);
     if (res.kernelUnavailable) ui->OnLog(L"spoof applied partially \u2014 kernel layer unavailable");
     return res;
 }

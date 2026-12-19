@@ -63,6 +63,19 @@ static std::wstring JoinW(const std::vector<std::wstring>& v, const std::wstring
     std::wstring o; for (size_t i = 0; i < v.size(); i++) { if (i) o += sep; o += v[i]; } return o;
 }
 
+// ---------------- crash trace (neutral progress markers, survives a bugcheck) ----------------
+static void TraceReset() {
+    CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
+    FILE* f = _wfopen(L"C:\\ProgramData\\Spufme\\trace.log", L"wb"); if (f) fclose(f);
+}
+static void Trace(const wchar_t* fmt, ...) {
+    wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
+    std::string u = W2U(std::wstring(buf) + L"\r\n");
+    FILE* f = _wfopen(L"C:\\ProgramData\\Spufme\\trace.log", L"ab");
+    if (!f) { CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr); f = _wfopen(L"C:\\ProgramData\\Spufme\\trace.log", L"ab"); }
+    if (f) { fwrite(u.data(), 1, u.size(), f); fclose(f); }
+}
+
 // ---------------- RNG ----------------
 static bool RandFill(void* p, size_t n) {
     if (BCryptGenRandom(nullptr, (PUCHAR)p, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) return true;
