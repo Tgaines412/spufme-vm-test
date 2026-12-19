@@ -707,6 +707,100 @@ static void MatchPtrsToHits(HANDLE dev, const char* label, const std::vector<uin
 //   _NVME_CONTROLLER: +0x18 NamespaceCount, +0x250 IdentifyControllerData, +0x278 NamespaceList (_STOR_LOCKED_LIST,
 //   its List at +0x280); each _NVME_NAMESPACE_EXTENSION: +0x10 NvmeController, +0x38 NamespaceId,
 //   +0xB0 IdentifyNamespaceData (NGUID at +0x68, EUI64 at +0x78 — read by StorBuildNVMeSerialNumber).
+
+// Handle an object whose first dword is the storport NVMe tag 0x4E564144 (NVMe adapter) or 0x4E564E4D (namespace).
+static void HandleNvmeController(HANDLE dev, HANDLE h, uint64_t ctrl, const std::string& serial, const std::string& spoof, bool& patched);
+
+static void HandleNvmeNamespaceObj(HANDLE dev, HANDLE h, uint64_t nsExt, const char* label, const std::string& serial, const std::string& spoof, bool& patched) {
+    uint8_t nb[0x2C0] = {};
+    if (!KRead(dev, nsExt, nb, sizeof(nb))) return;
+    uint64_t ins = *(const uint64_t*)(nb + 0xB0);
+    Log("NVME_NS %s nsExt=0x%llX NvmeController(+0x10)=0x%llX NamespaceId=%u IdentifyNamespaceData(+0xB0)=0x%llX", label,
+        (unsigned long long)nsExt, (unsigned long long)*(const uint64_t*)(nb + 0x10), *(const uint32_t*)(nb + 0x38), (unsigned long long)ins);
+    if (!IsKernelVa(ins)) return;
+    std::vector<uint8_t> idb(0x1000, 0);
+    if (!KRead(dev, ins, idb.data(), (uint32_t)idb.size())) return;
+    Log("NVME_NS IdentifyNamespaceData head64=[%s]", Hex(idb.data(), 64).c_str());
+    Log("NVME_NS NGUID@+0x68=[%s] EUI64@+0x78=[%s]", Hex(idb.data() + 0x68, 16).c_str(), Hex(idb.data() + 0x78, 8).c_str());
+    uint8_t ng[16], ngS[16];
+    if (!ParseNguidSerial(serial, ng) || !ParseNguidSerial(spoof, ngS)) return;
+    if (memcmp(idb.data() + 0x68, ng, 16) == 0) {
+        bool w = KWrite(dev, ins + 0x68, ngS, 16);
+        std::string after; bool qok = SerialQuery(h, after);
+        bool good = qok && after == spoof;
+        Log("NVME_NS PATCH NGUID ins+0x68=0x%llX write=%d requery='%s' => %s", (unsigned long long)(ins + 0x68), w ? 1 : 0, after.c_str(), good ? "PASS" : "FAIL");
+        if (good) patched = true; else KWrite(dev, ins + 0x68, ng, 16);
+    } else {
+        Log("NVME_NS NGUID@+0x68 mismatch: want %02x%02x%02x%02x got %02x%02x%02x%02x", ng[0], ng[1], ng[2], ng[3], idb[0x68], idb[0x69], idb[0x6a], idb[0x6b]);
+    }
+}
+
+static void HandleNvmeController(HANDLE dev, HANDLE h, uint64_t ctrl, const std::string& serial, const std::string& spoof, bool& patched) {
+    std::vector<uint8_t> cb(0x700, 0);
+    if (!KRead(dev, ctrl, cb.data(), (uint32_t)cb.size())) { Log("NVME_CTRL: KRead 0x%llX failed", (unsigned long long)ctrl); return; }
+    uint64_t idc = *(const uint64_t*)(cb.data() + 0x250);
+    Log("NVME_CTRL 0x%llX NamespaceCount=%u IdentifyControllerData(+0x250)=0x%llX NamespaceList.Flink(+0x280)=0x%llX",
+        (unsigned long long)ctrl, *(const uint16_t*)(cb.data() + 0x18), (unsigned long long)idc, (unsigned long long)*(const uint64_t*)(cb.data() + 0x280));
+    if (IsKernelVa(idc)) {
+        uint8_t ic[0x80] = {};
+        if (KRead(dev, idc, ic, sizeof(ic))) {
+            char sn[21] = {}, mn[41] = {};
+            memcpy(sn, ic + 4, 20); memcpy(mn, ic + 0x18, 40);
+            Log("NVME_CTRL IdentifyController VID=%04X SSVID=%04X SN@+4='%s' MN@+0x18='%s'", *(const uint16_t*)ic, *(const uint16_t*)(ic + 2), sn, mn);
+        }
+    }
+    uint64_t head = ctrl + 0x280, fl = *(const uint64_t*)(cb.data() + 0x280);
+    for (int k = 0; k < 16 && IsKernelVa(fl) && fl != head && !patched; k++) {
+        uint64_t next = 0;
+        for (uint64_t entryOff : { 0x18ULL, 0x28ULL }) {
+            uint64_t nsExt = fl - entryOff;
+            uint8_t nb[0x2C0] = {};
+            if (!IsKernelVa(nsExt) || !KRead(dev, nsExt, nb, sizeof(nb))) continue;
+            if (*(const uint64_t*)(nb + 0x10) != ctrl) continue;
+            HandleNvmeNamespaceObj(dev, h, nsExt, "ns-list", serial, spoof, patched);
+            break;
+        }
+        if (!KRead64(dev, fl, next) || !next) break;
+        fl = next;
+    }
+}
+
+static void HandleNvmeTagged(HANDLE dev, HANDLE h, uint64_t obj, uint32_t tag, const char* label, const std::string& serial, const std::string& spoof, bool& patched) {
+    if (tag == 0x4E564144) { // NVMe adapter object
+        uint8_t ab[0x590] = {};
+        if (!KRead(dev, obj, ab, sizeof(ab))) return;
+        uint64_t devAt = *(const uint64_t*)(ab + 0x08), ctrl = *(const uint64_t*)(ab + 0x470);
+        Log("NVME_TAG %s NVMeAdapter obj=0x%llX DeviceObject=0x%llX AdapterGuid=%08x-%04x-%04x NVMeController(+0x470)=0x%llX", label,
+            (unsigned long long)obj, (unsigned long long)devAt, *(const uint32_t*)(ab + 0x408), *(const uint16_t*)(ab + 0x40c), *(const uint16_t*)(ab + 0x40e), (unsigned long long)ctrl);
+        if (IsKernelVa(ctrl)) HandleNvmeController(dev, h, ctrl, serial, spoof, patched);
+    } else if (tag == 0x4E564E4D) { // NVMe namespace object
+        Log("NVME_TAG %s NvmeNamespace obj=0x%llX", label, (unsigned long long)obj);
+        HandleNvmeNamespaceObj(dev, h, obj, "tag-ns", serial, spoof, patched);
+    }
+}
+
+// Harvest kernel-VA pointers from a structure dump and look for tagged NVMe objects (read-only probing).
+static void ScanPtrsForNvme(HANDLE dev, HANDLE h, const std::vector<uint8_t>& buf, size_t len, const char* label,
+                            const std::string& serial, const std::string& spoof, bool& patched) {
+    if (len > buf.size()) len = buf.size();
+    int checked = 0, tags = 0;
+    for (size_t q = 0; q + 8 <= len && checked < 600 && !patched; q += 8) {
+        uint64_t v = *(const uint64_t*)(buf.data() + q);
+        if (v < 0xFFFF800000000000ULL || v >= 0xFFFFF00000000000ULL || (v & 7)) continue;
+        if (KGetPa(dev, v) == 0) continue;
+        checked++;
+        uint8_t t[0x40] = {};
+        if (!KRead(dev, v, t, sizeof(t))) continue;
+        uint32_t tag = *(const uint32_t*)t;
+        if (tag == 0x4E564144 || tag == 0x4E564E4D) {
+            tags++;
+            Log("NVME_PTR %s +0x%llX -> 0x%llX tag=0x%08X", label, (unsigned long long)q, (unsigned long long)v, tag);
+            HandleNvmeTagged(dev, h, v, tag, label, serial, spoof, patched);
+        }
+    }
+    Log("NVME_PTR %s: checked=%d tagged=%d patched=%d", label, checked, tags, patched ? 1 : 0);
+}
+
 static bool ProbeNvmeAdapterChain(HANDLE dev, HANDLE h, const char* label, int di, uint64_t devObj, uint64_t ext,
                                   const std::vector<uint8_t>& aeb, const std::string& serial, const std::string& spoof) {
     if (aeb.size() < 0x1880 + 0x590) return false;
@@ -1001,6 +1095,7 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
                 }
             }
         }
+        if (!patched) ScanPtrsForNvme(dev, h, eb, 0xE40, "unitext", serial, spoof, patched);
         // Walk every DEVICE_OBJECT of the lower driver (DRIVER_OBJECT.DeviceObject -> NextDevice) and search
         // each DeviceExtension for the serial (ASCII) or raw NGUID bytes (all byte orders). The miniport's
         // adapter device often holds the Identify Controller copy (SN + NGUID) that the query path rebuilds from.
@@ -1026,9 +1121,10 @@ static void ExploreLowerStack(HANDLE dev, int i, HANDLE h, uint64_t lowerPdo, co
                 uint16_t t2 = *(uint16_t*)(d2 + 0), sz2 = *(uint16_t*)(d2 + 2); uint32_t dt2 = *(uint32_t*)(d2 + 0x48);
                 Log("DRVDEV %s[%d] devobj=0x%llX type=%u size=0x%X devType=0x%X ext=0x%llX", label, di, (unsigned long long)cur, t2, sz2, dt2, (unsigned long long)ext2);
                 if (dt2 == 4 && IsKernelVa(ext2) && !patched) {
-                    std::vector<uint8_t> aeb(0x1880 + 0x590 + 0x10, 0);
+                    std::vector<uint8_t> aeb(0x4880, 0);
                     if (KRead(dev, ext2, aeb.data(), (uint32_t)aeb.size())) {
                         if (ProbeNvmeAdapterChain(dev, h, label, di, cur, ext2, aeb, serial, spoof)) patched = true;
+                        if (!patched) ScanPtrsForNvme(dev, h, aeb, aeb.size(), "adaptext", serial, spoof, patched);
                     }
                 }
                 if (IsKernelVa(ext2)) {
