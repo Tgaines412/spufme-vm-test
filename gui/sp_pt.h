@@ -65,13 +65,15 @@ static int RunHookTestCli() {
         { L"storport.sys", kc.prof->rvaSpNvmeUnitComp, HK_NVME, 0x0C00, true, "nvme_unit" },
         { L"storport.sys", kc.prof->rvaSpNvmeAdpComp, HK_NVME, 0x1000, true, "nvme_adp" },
     };
+    int nPlans = 5; { wchar_t ev[24] = L""; if (GetEnvironmentVariableW(L"SPUFME_HOOKTEST", ev, 24)) { if (_wcsicmp(ev, L"cl") == 0) nPlans = 1; else if (_wcsicmp(ev, L"scsi") == 0) nPlans = 2; else if (_wcsicmp(ev, L"ata") == 0) nPlans = 3; else if (_wcsicmp(ev, L"nvme") == 0) nPlans = 5; } }
+    o += L"HOOKTEST mode_plans=" + std::to_wstring(nPlans) + L"\n";
     for (auto& pl : plans) { HookCtxBlob c = proto; c.kind = (uint32_t)pl.kind; memcpy(cbuf.data() + pl.ctxOff, &c, sizeof(c)); }
     bool ctxOk = allocOk && KWrite(kl.dev, ctxBase, cbuf.data(), (uint32_t)cbuf.size());
     std::wstring why; bool areaOk = ctxOk && HookAreaInit(kl.dev, mods, why);
     o += L"HOOKTEST alloc=" + std::to_wstring(allocOk ? 1 : 0) + L" ctx=" + std::to_wstring(ctxOk ? 1 : 0) + L" area=" + std::to_wstring(areaOk ? 1 : 0) + L" cave_mod=" + g_hookArea.module + L" cave_va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)g_hookArea.va); return std::wstring(b); }() + L" cave_total=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", g_hookArea.total); return std::wstring(b); }() + L" blob=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", (unsigned)sizeof(kHookBlob)); return std::wstring(b); }() + L" why=" + why + L"\n";
     HookInst hooks[5]; bool inst[5] = { false, false, false, false, false };
     if (areaOk) {
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < nPlans; i++) {
             auto& pl = plans[i]; uint64_t base = (_wcsicmp(pl.mod, L"storport.sys") == 0) ? sp.base : cp.base;
             if (!pl.rva) { why = L"rva 0"; continue; }
             std::wstring w;
@@ -86,7 +88,7 @@ static int RunHookTestCli() {
         HookCtxBlob c1{}; KRead(kl.dev, ctxBase + 0x0000, &c1, sizeof(c1));
         HookCtxBlob cex{}; KRead(kl.dev, ctxBase + 0x0400, &cex, sizeof(cex));
         o += L"HOOKTEST after inquiry=" + std::to_wstring(inqOk1 ? 1 : 0) + L" len=" + std::to_wstring(got1) + L" spoofed=" + std::to_wstring(spoofed ? 1 : 0) + L" page='" + pageText(inq1, got1 > 4 ? got1 - 4 : 0) + L"' std_unchanged=" + std::to_wstring(stdSame ? 1 : 0) + L" cl_calls=" + std::to_wstring(c1.calls) + L" cl_patched=" + std::to_wstring(c1.patched) + L" ex_calls=" + std::to_wstring(cex.calls) + L"\n";
-        bool allRem = true; for (int i = 0; i < 5; i++) if (inst[i]) allRem = RemovePostHook(kl.dev, hooks[i]) && allRem;
+        bool allRem = true; for (int i = 0; i < nPlans; i++) if (inst[i]) allRem = RemovePostHook(kl.dev, hooks[i]) && allRem;
         bool areaRestored = HookAreaRestore(kl.dev);
         uint8_t inq2[512] = {}; int got2 = 0; bool inqOk2 = PtScsiInquiry(0, true, 0x80, inq2, 512, got2);
         bool back = inqOk2 && got2 == got0 && memcmp(inq2, inq0, got0) == 0;

@@ -19,8 +19,15 @@ jobs:
           $pt = & .\gui\spufme.exe --phystest 2>&1 | Out-String
           $pt
           "--- hooktest ---"
-          $ht = & .\gui\spufme.exe --hooktest 2>&1 | Out-String
-          $ht
+          $ht = ""
+          foreach ($mode in @('cl','scsi','ata','all')) {
+            $env:SPUFME_HOOKTEST = $mode
+            $r = & .\gui\spufme.exe --hooktest 2>&1 | Out-String
+            $blk = "=== HOOKTEST MODE $mode ===`r`n" + $r
+            $blk
+            try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body $blk -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
+            $ht = $ht + "`r`n" + $blk
+          }
           $out = $out + "`r`n" + $pt + "`r`n" + $ht
           $out | Out-File -Encoding utf8 artifacts_gpuinfo.txt
           try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-gpuinfo") -Method Post -Body $out -TimeoutSec 20 -ErrorAction Stop | Out-Null } catch {}
