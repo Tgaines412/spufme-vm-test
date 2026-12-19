@@ -99,6 +99,20 @@ jobs:
             $drv = @(Get-ChildItem "$env:TEMP","$env:WINDIR\Temp","$env:WINDIR\System32\drivers","C:\ProgramData\Spufme" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'etdrv|\.sys$' -and $_.Name -ne 'boot.cmd' } | ForEach-Object { $_.FullName })
             Say "SYSLIKE_FILES[$tag]=" + ($drv -join ',')
           }
+          $seed = @"
+@echo off
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_Test&Prod_Stick&Rev_1.00\SN1234567890&0" /v FriendlyName /t REG_SZ /d "Test USB Stick" /f > nul
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_Test&Prod_Flash&Rev_2.00\AB12CD34EF56&0" /v FriendlyName /t REG_SZ /d "Test Flash" /f > nul
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_1234&PID_5678\SN1234567890" /v FriendlyName /t REG_SZ /d "Test USB Device" /f > nul
+echo seeded > C:\Windows\Temp\seedusb.done
+"@
+          Set-Content -Path "$env:WINDIR\Temp\seedusb.cmd" -Value $seed -Encoding ASCII
+          Remove-Item "$env:WINDIR\Temp\seedusb.done" -ErrorAction SilentlyContinue
+          schtasks.exe /Create /TN SeedUsb /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c $env:WINDIR\Temp\seedusb.cmd" /F | Out-Null
+          schtasks.exe /Run /TN SeedUsb | Out-Null
+          for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 500; if (Test-Path "$env:WINDIR\Temp\seedusb.done") { break } }
+          schtasks.exe /Delete /TN SeedUsb /F | Out-Null
+          Say ("usb_seed_done=" + (Test-Path "$env:WINDIR\Temp\seedusb.done"))
           $env:SPUFME_RESOLVE = '1'
           Say "SPUFME_RESOLVE=$env:SPUFME_RESOLVE (exercise runtime PDB resolver)"
           $p = Start-Process -FilePath "$wt\spufme.exe" -PassThru
@@ -149,6 +163,9 @@ jobs:
             }
             try { Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop | ForEach-Object { Say "RAM[$tag]=$($_.DeviceLocator) | $($_.SerialNumber) | $($_.PartNumber) | $($_.Manufacturer)" } } catch { Say "RAM[$tag]=err $($_.Exception.Message)" }
             try { Say ("CHASSIS[$tag]=" + (Get-CimInstance Win32_SystemEnclosure -ErrorAction Stop).SerialNumber) } catch { Say "CHASSIS[$tag]=err $($_.Exception.Message)" }
+            try { $md = Get-Item 'HKLM:\SYSTEM\MountedDevices'; Say ("MOUNT[$tag]=" + (($md.GetValueNames() | Where-Object { $_ -like '\??\Volume{*' }) -join ' ; ')) } catch { Say "MOUNT[$tag]=err $($_.Exception.Message)" }
+            try { $u = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR' -ErrorAction SilentlyContinue | ForEach-Object { $m = $_.PSChildName; Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { "$m\$($_.PSChildName)" } }); Say ("USBSTOR[$tag]=" + ($u -join ' ; ')) } catch { Say "USBSTOR[$tag]=err $($_.Exception.Message)" }
+            try { $u = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -notmatch '&MI_' } | ForEach-Object { $m = $_.PSChildName; Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object { "$m\$($_.PSChildName)" } }); Say ("USB[$tag]=" + ($u -join ' ; ')) } catch { Say "USB[$tag]=err $($_.Exception.Message)" }
           }
           Say "==== INDEPENDENT CHECKS BEFORE APPLY ===="
           ExtraChecks "before"

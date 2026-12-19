@@ -1,14 +1,15 @@
 // sp_actions.h — Apply / Verify / Revert / boot task actions (UI-agnostic via UiSink).
 #pragma once
 #include "sp_common.h"
+#include "sp_ids.h"
 #include "sp_kernel.h"
 #include "sp_wmi.h"
 
-enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MAC, L_REG, L_EXTRA, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
+enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MOUNT, L_MAC, L_REG, L_EXTRA, L_USB, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
 enum LStatus { ST_PENDING = 0, ST_PASS, ST_FAIL, ST_NA };
 static const wchar_t* kLayerNames[L_COUNT] = {
-    L"SMBIOS UUID", L"SMBIOS Serials", L"Disk Serial", L"Volume Serial", L"MAC Address",
-    L"Registry ID", L"Display / Monitor ID", L"TPM Presence", L"Kernel Base (KASLR)", L"Physical Map"
+    L"SMBIOS UUID", L"SMBIOS Serials", L"Disk Serial", L"Volume Serial", L"Mounted Volume ID", L"MAC Address",
+    L"Registry ID", L"Display / Monitor ID", L"USB Serial", L"TPM Presence", L"Kernel Base (KASLR)", L"Physical Map"
 };
 static bool BootTaskInstalled();
 static bool InstallResetTask();
@@ -558,6 +559,25 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         }
     }
 
+    Trace(L"mounted begin");
+    // ---------- MountedDevices volume labels (names only; mapping data never altered) ----------
+    {
+        Phase1Res mr = DoMountedApply(prof);
+        Trace(L"mounted done ok=%d fail=%d any=%d", mr.ok, mr.fail, mr.any ? 1 : 0);
+        if (!mr.any) { setL(L_MOUNT, ST_NA, L"no mounted volume IDs found"); ui->OnDetail(L"Mounted Volume ID : no mounted volume IDs found on this system"); }
+        else if (mr.fail == 0) { setL(L_MOUNT, ST_PASS, std::to_wstring(mr.ok) + L" volume label(s)"); ui->OnDetail(L"Mounted Volume ID : " + mr.detail + L"  (registry names verified; mapping data unchanged; clears on restart)"); ui->OnLog(L"mounted volume labels updated"); }
+        else { setL(L_MOUNT, ST_FAIL, std::to_wstring(mr.fail) + L" of " + std::to_wstring(mr.ok + mr.fail) + L" failed"); ui->OnDetail(L"Mounted Volume ID : " + mr.detail + (mr.why.empty() ? L"" : L"  (" + mr.why + L")")); }
+    }
+    Trace(L"usb begin");
+    // ---------- USBSTOR / USB serial instance names ----------
+    {
+        Phase1Res ur = DoUsbApply(prof);
+        Trace(L"usb done ok=%d fail=%d any=%d", ur.ok, ur.fail, ur.any ? 1 : 0);
+        if (!ur.any) { setL(L_USB, ST_NA, L"no USB serial instance found"); ui->OnDetail(L"USB Serial     : no removable USB storage / serial instance found on this system"); }
+        else if (ur.fail == 0) { setL(L_USB, ST_PASS, std::to_wstring(ur.ok) + L" USB serial(s)"); ui->OnDetail(L"USB Serial     : " + ur.detail + L"  (registry readback verified; clears on restart)"); ui->OnLog(L"USB serial names updated"); }
+        else { setL(L_USB, ST_FAIL, std::to_wstring(ur.fail) + L" of " + std::to_wstring(ur.ok + ur.fail) + L" failed"); ui->OnDetail(L"USB Serial     : " + ur.detail + (ur.why.empty() ? L"" : L"  (" + ur.why + L")")); }
+    }
+
     Trace(L"registry end; tpm begin");
     // ---------- TPM presence ----------
     {
@@ -797,6 +817,16 @@ static int DoVerify(UiSink* ui) {
             bool ok = applied && all; st[L_EXTRA] = ok ? ST_PASS : ST_FAIL; prv[L_EXTRA] = ok ? L"EDID serial spoofed" : L"not spoofed"; det[L_EXTRA] = d;
         }
     }
+    // Mounted Volume ID
+    {
+        if (prof.mnts.empty()) { st[L_MOUNT] = ST_NA; prv[L_MOUNT] = L"no recorded volume IDs"; det[L_MOUNT] = L"Mounted Volume ID : no recorded volume IDs"; }
+        else { std::wstring d; bool ok = VerifyMounted(prof, d); bool pass = applied && ok; st[L_MOUNT] = pass ? ST_PASS : ST_FAIL; prv[L_MOUNT] = pass ? L"volume labels spoofed" : L"not spoofed"; det[L_MOUNT] = d; }
+    }
+    // USB Serial
+    {
+        if (prof.usbRenames.empty()) { st[L_USB] = ST_NA; prv[L_USB] = L"no recorded USB serials"; det[L_USB] = L"USB Serial     : no recorded USB serial instances"; }
+        else { std::wstring d; bool ok = VerifyUsb(prof, d); bool pass = applied && ok; st[L_USB] = pass ? ST_PASS : ST_FAIL; prv[L_USB] = pass ? L"USB serial(s) spoofed" : L"not spoofed"; det[L_USB] = d; }
+    }
     // KASLR
     if (kaslrOk) { st[L_KASLR] = ST_PASS; prv[L_KASLR] = HexW(kbase); det[L_KASLR] = L"Kernel Base    : " + HexW(kbase) + L" (KASLR resolved, image verified)"; }
     else { st[L_KASLR] = ST_FAIL; prv[L_KASLR] = kup ? L"unresolved" : (kc.ok ? (L"kernel layer unavailable (code " + std::to_wstring(kl.lastCode) + L")") : L"unsupported build"); det[L_KASLR] = kc.ok ? L"Kernel Base    : unavailable" : (L"Kernel Base    : unavailable (Windows build " + kc.ntVer + L" is not supported)"); }
@@ -894,6 +924,21 @@ static int DoRevert(UiSink* ui) {
         bool ok = SetBinWithFix(eo.keyRel.c_str(), L"EDID", eo.orig); std::vector<uint8_t> got; bool rb = RegGetBin(eo.keyRel.c_str(), L"EDID", got);
         bool good = ok && rb && got == eo.orig; good ? pass++ : fail++;
         ui->OnDetail(L"Restore Monitor EDID[" + std::to_wstring(i) + L"]: " + std::to_wstring(eo.orig.size()) + L" bytes  (" + (good ? L"restored" : L"failed") + L")");
+    }
+    // --- Phase 1: mounted volume labels + USB serial names ---
+    {
+        int mok = 0, mfail = 0; std::wstring mdet;
+        DoMountedRevert(prof, mok, mfail, mdet);
+        pass += mok; fail += mfail;
+        if (mok + mfail == 0) ui->OnDetail(L"Restore Mounted Volume ID: nothing to restore");
+        else { size_t p = 0; while (p <= mdet.size()) { size_t e = mdet.find(L'\n', p); if (e == std::wstring::npos) e = mdet.size(); if (e > p) ui->OnDetail(mdet.substr(p, e - p)); if (e == mdet.size()) break; p = e + 1; } }
+    }
+    {
+        int uok = 0, ufail = 0; std::wstring udet;
+        DoUsbRevert(prof, uok, ufail, udet);
+        pass += uok; fail += ufail;
+        if (uok + ufail == 0) ui->OnDetail(L"Restore USB Serial: nothing to restore");
+        else { size_t p = 0; while (p <= udet.size()) { size_t e = udet.find(L'\n', p); if (e == std::wstring::npos) e = udet.size(); if (e > p) ui->OnDetail(udet.substr(p, e - p)); if (e == udet.size()) break; p = e + 1; } }
     }
     RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 15000);
     ui->OnLog(L"persistent values restored: " + std::to_wstring(pass) + L"/" + std::to_wstring(pass + fail));

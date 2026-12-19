@@ -95,7 +95,7 @@ static std::wstring LogStamp() {
 }
 static void TraceReset() {
     CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
-    std::string head = W2U(L"spufme log  build 1.20  " + LogStamp() + L"\r\n");
+    std::string head = W2U(L"spufme log  build 1.21  " + LogStamp() + L"\r\n");
     WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", head, true);
     WriteThroughFile(DesktopLogPath(), head, true);
 }
@@ -544,6 +544,8 @@ static const wchar_t* kProfPath = L"C:\\ProgramData\\Spufme\\profile.bin";
 
 struct DiskTgt { uint32_t index = 0; std::wstring orig, spoof; };
 struct VolTgt { std::wstring drive; uint32_t orig = 0, spoof = 0; };
+struct RenameTgt { std::wstring parent, orig, cur; };
+struct MntTgt { std::wstring orig, cur; std::vector<uint8_t> data; };
 struct Prof {
     uint32_t version = 2;
     std::wstring origMachineGuid, origProductId, origHwProfileGuid, origMachineId, origAdapterUuid;
@@ -570,6 +572,8 @@ struct Prof {
     bool lastDp4Present = false; std::vector<uint8_t> lastDigitalProductId4;
     std::wstring lastComputerName;
     std::vector<VolTgt> lastVols;
+    std::vector<RenameTgt> usbRenames;
+    std::vector<MntTgt> mnts;
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -612,6 +616,10 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     PutWStr(b, pr.lastComputerName);
     PutU32(b, (uint32_t)pr.lastVols.size());
     for (auto& v : pr.lastVols) { PutWStr(b, v.drive); PutU32(b, v.orig); PutU32(b, v.spoof); }
+    PutU32(b, (uint32_t)pr.usbRenames.size());
+    for (auto& u : pr.usbRenames) { PutWStr(b, u.parent); PutWStr(b, u.orig); PutWStr(b, u.cur); }
+    PutU32(b, (uint32_t)pr.mnts.size());
+    for (auto& m : pr.mnts) { PutWStr(b, m.orig); PutWStr(b, m.cur); PutBytes(b, m.data); }
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -647,6 +655,10 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
     pr.lastComputerName = r.WStr();
     uint32_t nv = r.U32(); pr.lastVols.clear();
     for (uint32_t i = 0; i < nv && r.ok; i++) { VolTgt v; v.drive = r.WStr(); v.orig = r.U32(); v.spoof = r.U32(); pr.lastVols.push_back(v); }
+    uint32_t nu = r.U32(); pr.usbRenames.clear();
+    for (uint32_t i = 0; i < nu && r.ok; i++) { RenameTgt u; u.parent = r.WStr(); u.orig = r.WStr(); u.cur = r.WStr(); pr.usbRenames.push_back(u); }
+    uint32_t nm = r.U32(); pr.mnts.clear();
+    for (uint32_t i = 0; i < nm && r.ok; i++) { MntTgt m; m.orig = r.WStr(); m.cur = r.WStr(); m.data = r.Bytes(); pr.mnts.push_back(m); }
     return r.ok;
 }
 static bool DpapiCrypt(bool protect, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
