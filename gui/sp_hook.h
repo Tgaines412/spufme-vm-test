@@ -100,6 +100,8 @@ static bool HookRelocateStolen(std::vector<uint8_t>& code, int len, int delta) {
     }
     return true;
 }
+static bool g_hookDbg = false;
+static void HDbg(const std::wstring& t) { if (g_hookDbg) { WriteThroughFile(L"C:\\Windows\\Temp\\spufme_hooktest.txt", W2U(L"  [hook] " + t + L"\r\n"), false); Sleep(600); } }
 static void HookPut64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void HookEmit(std::vector<uint8_t>& b, std::initializer_list<uint8_t> v) { for (uint8_t x : v) b.push_back(x); }
 
@@ -149,9 +151,12 @@ static bool HookAreaInit(HANDLE dev, const std::vector<ModInfo>& mods, std::wstr
     uint64_t pa = 0; if (!KVirtToPhys(dev, bestVa, pa)) { why = L"cave PA unresolved"; return false; }
     g_hookArea.orig.resize(bestLen);
     if (!KRead(dev, bestVa, g_hookArea.orig.data(), bestLen)) { why = L"cave unreadable"; return false; }
+    HDbg(L"area init mod=" + bestMod + L" va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)bestVa); return std::wstring(b); }() + L" pa=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)pa); return std::wstring(b); }() + L" total=" + std::to_wstring(bestLen) + L" blob=" + std::to_wstring(needBlob));
     std::vector<uint8_t> img(needBlob, 0xCC);
     memcpy(img.data() + kHookBlobEntryOff, kHookBlob, blobLen);
+    HDbg(L"writing blob...");
     if (!KPhysWriteVerify(dev, pa, img.data(), needBlob)) { why = L"blob write failed"; return false; }
+    HDbg(L"blob written ok");
     g_hookArea.ok = true; g_hookArea.module = bestMod; g_hookArea.va = bestVa; g_hookArea.total = bestLen; g_hookArea.used = needBlob;
     g_hookArea.off = bestOff; g_hookArea.pa = pa;
     g_hookBlobVa = bestVa + kHookBlobEntryOff;
@@ -192,11 +197,14 @@ static bool HookPatchEntry(HANDLE dev, HookInst& hi, uint64_t stubVa, std::wstri
 static bool HookWriteCave(HANDLE dev, HookInst& hi, const std::vector<uint8_t>& img, uint32_t allocLen, uint64_t& caveVaOut, std::wstring& why) {
     uint64_t va = 0, pa = 0, off = 0;
     if (!HookAreaAlloc(allocLen, va, pa, off)) { why = L"code cave full"; return false; }
+    HDbg(L"alloc cave va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)va); return std::wstring(b); }() + L" pa=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)pa); return std::wstring(b); }());
     hi.caveVa = va; hi.cavePa = pa; hi.caveOff = (uint32_t)off; hi.caveLen = allocLen;
     hi.origCave.assign(allocLen, 0);
     if (!KRead(dev, va, hi.origCave.data(), allocLen)) { why = L"cave unreadable"; return false; }
     std::vector<uint8_t> full(allocLen, 0xCC); memcpy(full.data(), img.data(), img.size() > allocLen ? allocLen : img.size());
+    HDbg(L"phys writing...");
     if (!KPhysWriteVerify(dev, hi.cavePa, full.data(), allocLen)) { why = L"cave write failed"; return false; }
+    HDbg(L"phys write ok");
     caveVaOut = va; return true;
 }
 
@@ -212,10 +220,12 @@ static bool InstallPostHook(HANDLE dev, const std::wstring& module, uint64_t mod
     int stolen = HookStealLen(entry, 24);
     if (stolen < 12) { why = L"prologue not eligible for detour"; return false; }
     const uint32_t STUB_LEN = 0x80, trampLen = ((uint32_t)stolen + 12 + 15) & ~15u, allocLen = STUB_LEN + trampLen;
+    HDbg(L"post " + module + L" rva=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%X", (unsigned)targetRva); return std::wstring(b); }() + L" stolen=" + std::to_wstring(stolen) + L" allocLen=" + std::to_wstring(allocLen));
     // reserve space first so the stub can embed the exact trampoline address
     uint64_t va = 0, pa = 0, off = 0;
     if (!HookAreaAlloc(allocLen, va, pa, off)) { why = L"code cave full"; return false; }
     g_hookArea.used -= allocLen;   // HookWriteCave re-allocates the same block
+    HDbg(L"reserved cave va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)va); return std::wstring(b); }());
     std::vector<uint8_t> stub;
     HookEmit(stub, { 0x51, 0x52, 0x41, 0x50, 0x41, 0x51 });
     HookEmit(stub, { 0x48, 0x83, 0xEC, 0x28 });
@@ -246,10 +256,14 @@ static bool InstallPostHook(HANDLE dev, const std::wstring& module, uint64_t mod
     memcpy(img.data(), stub.data(), stub.size());
     memcpy(img.data() + STUB_LEN, tramp.data(), tramp.size());
     uint64_t caveVa = 0;
+    HDbg(L"writing cave...");
     if (!HookWriteCave(dev, hi, img, allocLen, caveVa, why)) return false;
+    HDbg(L"cave written; resolving target PA...");
     if (!KVirtToPhys(dev, targetVa, hi.targetPa)) { why = L"target PA unresolved"; return false; }
+    HDbg(L"target pa=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)hi.targetPa); return std::wstring(b); }() + L"; patching entry...");
     hi.origEntry.assign(entry, entry + stolen);
     if (!HookPatchEntry(dev, hi, caveVa, why)) return false;
+    HDbg(L"entry patched");
     hi.targetVa = targetVa; hi.stolen = (uint32_t)stolen; hi.ok = true; why = L"ok"; return true;
 }
 

@@ -76,6 +76,7 @@ static int RunHookTestCli() {
     o += L"HOOKTEST kernel=" + std::to_wstring(resolved ? 1 : 0) + L" storport=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)sp.base); return std::wstring(b); }() + L" classpnp=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)cp.base); return std::wstring(b); }() + L" rvas={ata=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpAtaPt); return std::wstring(b); }() + L",cl=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpScsiMarshalCl); return std::wstring(b); }() + L",ex=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpScsiMarshal); return std::wstring(b); }() + L"}\n";
     if (!resolved || !sp.base || !kc.prof->rvaSpScsiMarshalCl) { kl.Unload(); o += L"HOOKTEST skipped (no kernel/rva)"; emit(); return 0; }
 
+    g_hookDbg = true;
     dbg(L"allocating ctx...");
     uint64_t ctxBase = 0; bool allocOk = KAllocContig(kl.dev, 0x2000, ctxBase);
     dbg(L"alloc=" + std::to_wstring(allocOk ? 1 : 0) + L" va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)ctxBase); return std::wstring(b); }());
