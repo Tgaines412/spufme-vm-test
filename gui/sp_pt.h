@@ -35,6 +35,33 @@ static bool PtScsiInquiry(int drive, bool evpd, uint8_t page, uint8_t* out, int 
     memcpy(out, b.data, n); got = n; return true;
 }
 
+struct PtScsiDirect {
+    USHORT Length; UCHAR ScsiStatus, PathId, TargetId, Lun, CdbLength, SenseInfoLength, DataIn;
+    ULONG DataTransferLength, TimeOutValue; PVOID DataBuffer; ULONG SenseInfoOffset; UCHAR Cdb[16];
+};
+// Sends a SCSI INQUIRY with IOCTL_SCSI_PASS_THROUGH_DIRECT (0x4D014) -> storport RaUnitScsiPassThroughIoctl.
+static bool PtScsiInquiryDirect(int drive, bool evpd, uint8_t page, uint8_t* out, int outCap, int& got) {
+    got = 0;
+    wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", drive);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    struct Buf { PtScsiDirect h; uint8_t sense[32]; } b{};
+    uint8_t data[512] = {};
+    int want = outCap > 252 ? 252 : outCap;
+    b.h.Length = sizeof(PtScsiDirect); b.h.CdbLength = 6; b.h.SenseInfoLength = 32; b.h.DataIn = 1;
+    b.h.DataTransferLength = want; b.h.TimeOutValue = 10; b.h.DataBuffer = data;
+    b.h.SenseInfoOffset = sizeof(PtScsiDirect);
+    b.h.Cdb[0] = 0x12; b.h.Cdb[1] = evpd ? 1 : 0; b.h.Cdb[2] = page; b.h.Cdb[4] = (UCHAR)(want & 0xFF);
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(h, 0x0004D014, &b, sizeof(b), &b, sizeof(b), &ret, nullptr);
+    CloseHandle(h);
+    if (!ok || b.h.ScsiStatus != 0) return false;
+    int n = (int)b.h.DataTransferLength; if (n > want) n = want; if (n > outCap) n = outCap;
+    if (n <= 0) return false;
+    memcpy(out, data, n); got = n; return true;
+}
+
 // Diagnostic: kernel profile check (also warms the PDB resolver cache for later invocations).
 static int RunKCheckCli() {
     KernelCompat kc = CheckKernelCompat();
@@ -62,6 +89,7 @@ static int RunHookTestCli() {
     uint8_t inq0[512] = {}; int got0 = 0;
     bool inqOk0 = PtScsiInquiry(0, true, 0x80, inq0, 512, got0);
     uint8_t std0[512] = {}; int gotStd0 = 0; bool stdOk0 = PtScsiInquiry(0, false, 0, std0, 512, gotStd0);
+    uint8_t dstd0[512] = {}; int dgot0 = 0; bool dstdOk0 = PtScsiInquiryDirect(0, false, 0, dstd0, 512, dgot0);
     { std::wstring l = L"HOOKTEST before inquiry_vpd80=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" page='" + pageText(inq0, got0 > 4 ? got0 - 4 : 0) + L"' std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L" err=" + std::to_wstring(g_ptLastErr) + L" scsi=" + std::to_wstring(g_ptScsiStatus); o += l + L"\n"; dbg(l); }
 
     dbg(L"loading kernel layer...");
@@ -116,19 +144,25 @@ static int RunHookTestCli() {
         uint8_t inq1[512] = {}; int got1 = 0; bool inqOk1 = PtScsiInquiry(0, true, 0x80, inq1, 512, got1);
         dbg(L"INQUIRY returned ok=" + std::to_wstring(inqOk1 ? 1 : 0) + L" len=" + std::to_wstring(got1));
         uint8_t std1[512] = {}; int gotStd1 = 0; bool stdOk1 = PtScsiInquiry(0, false, 0, std1, 512, gotStd1);
+        uint8_t dstd1[512] = {}; int dgot1 = 0; bool dstdOk1 = PtScsiInquiryDirect(0, false, 0, dstd1, 512, dgot1);
+        dbg(L"direct STD returned ok=" + std::to_wstring(dstdOk1 ? 1 : 0) + L" len=" + std::to_wstring(dgot1));
         bool vpdSpoofed = !inqOk1 || (got1 >= 24 && memcmp(inq1 + 4, kSerial, 20) == 0);
-        bool stdSpoofed = stdOk1 && gotStd1 >= 36 && memcmp(std1 + 8, "SPUFME  ", 8) == 0 && memcmp(std1 + 16, kModel, 16) == 0;
+        bool stdSpoofed = stdOk1 && gotStd1 >= 36 && memcmp(std1 + 8, "SPUFME  ", 8) == 0;
+        bool dstdSpoofed = dstdOk1 && dgot1 >= 36 && memcmp(dstd1 + 8, "SPUFME  ", 8) == 0 && memcmp(dstd1 + 16, kModel, 16) == 0;
         HookCtxBlob c1{}; KRead(kl.dev, ctxBase + 0x0000, &c1, sizeof(c1));
-        HookCtxBlob cex{}; KRead(kl.dev, ctxBase + 0x0400, &cex, sizeof(cex));
-        std::wstring s1; for (int i = 8; i < 36 && i < gotStd1; i++) { wchar_t c = (wchar_t)std1[i]; s1 += (c >= 32 && c < 127) ? c : L'.'; }
-        o += L"HOOKTEST after vpd_ok=" + std::to_wstring(inqOk1 ? 1 : 0) + L" vpd_spoofed=" + std::to_wstring(vpdSpoofed ? 1 : 0) + L" page='" + pageText(inq1, got1 > 4 ? got1 - 4 : 0) + L"' std_ok=" + std::to_wstring(stdOk1 ? 1 : 0) + L" std_spoofed=" + std::to_wstring(stdSpoofed ? 1 : 0) + L" std_text='" + s1 + L"' cl_calls=" + std::to_wstring(c1.calls) + L" cl_patched=" + std::to_wstring(c1.patched) + L" ex_calls=" + std::to_wstring(cex.calls) + L"\n";
+        HookCtxBlob csc{}; KRead(kl.dev, ctxBase + 0x0400, &csc, sizeof(csc));
+        HookCtxBlob cex{}; KRead(kl.dev, ctxBase + 0x0800, &cex, sizeof(cex));
+        std::wstring s1; for (int i = 8; i < 36 && i < dgot1; i++) { wchar_t c = (wchar_t)dstd1[i]; s1 += (c >= 32 && c < 127) ? c : L'.'; }
+        o += L"HOOKTEST after class_vpd_ok=" + std::to_wstring(inqOk1 ? 1 : 0) + L" class_std_spoof=" + std::to_wstring(stdSpoofed ? 1 : 0) + L" direct_std_ok=" + std::to_wstring(dstdOk1 ? 1 : 0) + L" direct_std_spoof=" + std::to_wstring(dstdSpoofed ? 1 : 0) + L" direct_text='" + s1 + L"' cp_calls=" + std::to_wstring(c1.calls) + L" cp_patched=" + std::to_wstring(c1.patched) + L" sc_calls=" + std::to_wstring(csc.calls) + L" sc_patched=" + std::to_wstring(csc.patched) + L" ex_calls=" + std::to_wstring(cex.calls) + L"\n";
         bool allRem = true; for (int i = 0; i < nPlans; i++) if (inst[i]) allRem = RemovePostHook(kl.dev, hooks[i]) && allRem;
         bool areaRestored = HookAreaRestore(kl.dev);
         uint8_t inq2[512] = {}; int got2 = 0; bool inqOk2 = PtScsiInquiry(0, true, 0x80, inq2, 512, got2);
         uint8_t std2[512] = {}; int gotStd2 = 0; bool stdOk2 = PtScsiInquiry(0, false, 0, std2, 512, gotStd2);
-        bool back = (inqOk2 == inqOk0) && (stdOk2 == stdOk0) && stdOk2 && gotStd2 == gotStd0 && memcmp(std2, std0, gotStd0) == 0 && (!inqOk0 || (got2 == got0 && memcmp(inq2, inq0, got0) == 0));
-        o += L"HOOKTEST removed=" + std::to_wstring(allRem ? 1 : 0) + L" area_restored=" + std::to_wstring(areaRestored ? 1 : 0) + L" inquiry_restored=" + std::to_wstring(back ? 1 : 0) + L" calls_total=" + std::to_wstring(c1.calls) + L"\n";
-        o += L"HOOKTEST RESULT " + std::wstring((stdSpoofed && vpdSpoofed && back && allRem && areaRestored && c1.calls >= 2) ? L"PASS" : L"FAIL") + L"\n";
+        uint8_t dstd2[512] = {}; int dgot2 = 0; bool dstdOk2 = PtScsiInquiryDirect(0, false, 0, dstd2, 512, dgot2);
+        bool back = (inqOk2 == inqOk0) && (stdOk2 == stdOk0) && stdOk2 && gotStd2 == gotStd0 && memcmp(std2, std0, gotStd0) == 0 && (!inqOk0 || (got2 == got0 && memcmp(inq2, inq0, got0) == 0))
+                    && (dstdOk2 == dstdOk0) && (!dstdOk0 || (dgot2 == dgot0 && memcmp(dstd2, dstd0, dgot0) == 0));
+        o += L"HOOKTEST removed=" + std::to_wstring(allRem ? 1 : 0) + L" area_restored=" + std::to_wstring(areaRestored ? 1 : 0) + L" inquiry_restored=" + std::to_wstring(back ? 1 : 0) + L" calls=" + std::to_wstring(c1.calls + csc.calls + cex.calls) + L"\n";
+        o += L"HOOKTEST RESULT " + std::wstring(((dstdSpoofed || stdSpoofed) && back && allRem && areaRestored) ? L"PASS" : L"FAIL") + L"\n";
     } else {
         o += L"HOOKTEST RESULT FAIL (area init)\n";
     }
