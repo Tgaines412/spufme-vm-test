@@ -47,16 +47,22 @@ static int RunHookTestCli() {
     uint8_t std0[512] = {}; int gotStd0 = 0; bool stdOk0 = PtScsiInquiry(0, false, 0, std0, 512, gotStd0);
     { std::wstring l = L"HOOKTEST before inquiry_vpd80=" + std::to_wstring(inqOk0 ? 1 : 0) + L" len=" + std::to_wstring(got0) + L" page='" + pageText(inq0, got0 > 4 ? got0 - 4 : 0) + L"' std=" + std::to_wstring(stdOk0 ? 1 : 0) + L" stdlen=" + std::to_wstring(gotStd0) + L" err=" + std::to_wstring(g_ptLastErr) + L" scsi=" + std::to_wstring(g_ptScsiStatus); o += l + L"\n"; dbg(l); }
 
+    dbg(L"loading kernel layer...");
     KernelCompat kc = CheckKernelCompat(); KernelLayer kl; bool up = kc.ok && kl.Load();
-    if (!up) { o += L"HOOKTEST load_failed"; emit(); return 1; }
+    if (!up) { dbg(L"load_failed ok=" + std::to_wstring(kc.ok ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode)); o += L"HOOKTEST load_failed"; emit(); return 1; }
+    dbg(L"loaded; resolving base...");
     bool resolved = kl.ResolveBase(kc.prof);
+    dbg(L"base resolved=" + std::to_wstring(resolved ? 1 : 0) + L"; walking modules...");
     std::vector<ModInfo> mods = resolved ? WalkModules(kl.dev, kl.ntBase, kc.prof->rvaPsLoadedModuleList) : std::vector<ModInfo>{};
+    dbg(L"modules=" + std::to_wstring(mods.size()));
     ModInfo sp, cp; for (auto& m : mods) { if (_wcsicmp(m.name.c_str(), L"storport.sys") == 0) sp = m; if (_wcsicmp(m.name.c_str(), L"classpnp.sys") == 0) cp = m; }
     o += L"HOOKTEST kernel=" + std::to_wstring(resolved ? 1 : 0) + L" storport=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)sp.base); return std::wstring(b); }() + L" classpnp=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)cp.base); return std::wstring(b); }() + L" rvas={ata=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpAtaPt); return std::wstring(b); }() + L",cl=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpScsiMarshalCl); return std::wstring(b); }() + L",ex=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)kc.prof->rvaSpScsiMarshal); return std::wstring(b); }() + L"}\n";
     if (!resolved || !sp.base || !kc.prof->rvaSpScsiMarshalCl) { kl.Unload(); o += L"HOOKTEST skipped (no kernel/rva)"; emit(); return 0; }
 
-    uint64_t ctxBase = 0; bool allocOk = KAllocContig(kl.dev, 0x4000, ctxBase);
-    std::vector<uint8_t> cbuf(0x4000, 0); HookCtxBlob proto{}; proto.magic = kHookCtxMagic; proto.slotCount = 1;
+    dbg(L"allocating ctx...");
+    uint64_t ctxBase = 0; bool allocOk = KAllocContig(kl.dev, 0x2000, ctxBase);
+    dbg(L"alloc=" + std::to_wstring(allocOk ? 1 : 0) + L" va=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)ctxBase); return std::wstring(b); }());
+    std::vector<uint8_t> cbuf(0x2000, 0); HookCtxBlob proto{}; proto.magic = kHookCtxMagic; proto.slotCount = 1;
     static const char* kSerial = "SPFHMZ0123456789ABCD"; static const char* kFw = "FW1.22A"; static const char* kModel = "SPUFME VIRTUAL NVME CONTROLLER 1.0";
     memcpy(proto.slots[0].serial, kSerial, 20); memcpy(proto.slots[0].fw, kFw, 8); memcpy(proto.slots[0].model, kModel, 40);
     struct Plan { const wchar_t* mod; uint64_t rva; int kind; uint32_t ctxOff; bool pre; const char* name; };
@@ -71,6 +77,7 @@ static int RunHookTestCli() {
     o += L"HOOKTEST mode_plans=" + std::to_wstring(nPlans) + L"\n";
     for (auto& pl : plans) { HookCtxBlob c = proto; c.kind = (uint32_t)pl.kind; memcpy(cbuf.data() + pl.ctxOff, &c, sizeof(c)); }
     bool ctxOk = allocOk && KWrite(kl.dev, ctxBase, cbuf.data(), (uint32_t)cbuf.size());
+    dbg(L"ctx written=" + std::to_wstring(ctxOk ? 1 : 0));
     dbg(L"kernel resolved; alloc/ctx done; area init...");
     std::wstring why; bool areaOk = ctxOk && HookAreaInit(kl.dev, mods, why);
     dbg(L"area ok=" + std::to_wstring(areaOk ? 1 : 0) + L" why=" + why + L" cave=0x" + [&]() { wchar_t b[32]; swprintf(b, 32, L"%llX", (unsigned long long)g_hookArea.va); return std::wstring(b); }());
