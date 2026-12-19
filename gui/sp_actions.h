@@ -4,6 +4,7 @@
 #include "sp_ids.h"
 #include "sp_kernel.h"
 #include "sp_gpu.h"
+#include "sp_pt.h"
 #include "sp_wmi.h"
 
 enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MOUNT, L_MAC, L_REG, L_EXTRA, L_GPU, L_USB, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };

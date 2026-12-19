@@ -670,9 +670,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool sysJob = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--sysjob") == 0;
     bool gpuInfo = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--gpuinfo") == 0;
     bool physTest = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--phystest") == 0;
+    bool hookTest = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--hooktest") == 0;
     if (argv) LocalFree(argv);
     if (gpuInfo) return RunGpuInfoCli();
     if (physTest) return RunPhysTestCli();
+    if (hookTest) return RunHookTestCli();
     if (boot) return RunHeadless();
     if (restoreOnce) return RunRestoreOnce();
     if (sysJob) return RunSysJobHelper();

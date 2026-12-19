@@ -15,16 +15,20 @@ struct KernelProfile {
     uint64_t rvaPsLoadedModuleList;
     uint32_t mssObj0, mssObj1;
     uint32_t fdoLowerPdo, unitSerialLen, unitSerialBuf, unitTag;
+    // storage pass-through hooks (storport / classpnp), 0 = not available for this build
+    uint64_t rvaSpAtaPt, rvaSpAtaMarshal, rvaSpScsiPt, rvaSpScsiMarshal, rvaSpNvmeUnitComp, rvaSpNvmeAdpComp;
 };
 static const KernelProfile kKernelProfiles[] = {
     // Windows 11 24H2 / Server 2025, ntoskrnl 10.0.26100.34029 (tested profile)
     { L"10.0.26100.34029", L"10.0.26100.1", L"10.0.26100.34029", L"10.0.26100.33822",
       0x6B8C40ULL, 0xBB3200ULL, 0xFD70E8ULL, 0xFD7038ULL, 0xFD7064ULL, 0xEF5230ULL,
-      0x8480u, 0x84C0u, 0x200u, 0x78u, 0x80u, 0x554E4954u },
+      0x8480u, 0x84C0u, 0x200u, 0x78u, 0x80u, 0x554E4954u,
+      0x4D658ULL, 0x33A34ULL, 0x1BDBBCULL, 0x32B88ULL, 0x116A30ULL, 0xDA9B0ULL },
     // Windows 10 22H2 (19045.6456), ntoskrnl 10.0.19041.6456
     { L"10.0.19041.6456", L"10.0.19041.1", L"10.0.19041.6456", L"10.0.19041.5438",
       0x411000ULL, 0xA161C0ULL, 0xD2D100ULL, 0xD2D044ULL, 0xD2D068ULL, 0xC2A420ULL,
-      0x7400u, 0x7440u, 0x200u, 0x70u, 0x78u, 1u },   // Win10 storport unit ext: ObjectType dword = 1 (observed)
+      0x7400u, 0x7440u, 0x200u, 0x70u, 0x78u, 1u,      // Win10 storport unit ext: ObjectType dword = 1 (observed)
+      0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL },
 };
 struct KernelCompat { bool ok = false; bool diskOk = false; const KernelProfile* prof = nullptr; std::wstring ntVer, storportVer, mssVer, classpnpVer; };
 static std::wstring FileVersionOf(const std::wstring& path) {
@@ -69,7 +73,10 @@ static KernelCompat CheckKernelCompat() {
                 sNt = k.ntVer; sMss = k.mssVer; sSp = k.storportVer; sCp = k.classpnpVer;
                 tmp.ntVer = sNt.c_str(); tmp.mssVer = sMss.c_str(); tmp.spVer = sSp.c_str(); tmp.cpVer = sCp.c_str();
                 dyn = tmp; dynKey = k.ntVer;
-                Trace(L"resolve offsets: ki=0x%llX shadow=0x%llX phys=0x%llX len=0x%llX ver=0x%llX mod=0x%llX mss=0x%X/0x%X fdo=0x%X serLen=0x%X serBuf=0x%X",
+                Trace(L"resolve hooks: ata=0x%llX ataMarshal=0x%llX scsi=0x%llX scsiMarshal=0x%llX nvmeUnit=0x%llX nvmeAdp=0x%llX",
+                (unsigned long long)dyn.rvaSpAtaPt, (unsigned long long)dyn.rvaSpAtaMarshal, (unsigned long long)dyn.rvaSpScsiPt,
+                (unsigned long long)dyn.rvaSpScsiMarshal, (unsigned long long)dyn.rvaSpNvmeUnitComp, (unsigned long long)dyn.rvaSpNvmeAdpComp);
+            Trace(L"resolve offsets: ki=0x%llX shadow=0x%llX phys=0x%llX len=0x%llX ver=0x%llX mod=0x%llX mss=0x%X/0x%X fdo=0x%X serLen=0x%X serBuf=0x%X",
                     (unsigned long long)dyn.rvaKiSystemCall64, (unsigned long long)dyn.rvaKiSystemCall64Shadow, (unsigned long long)dyn.rvaWmipPhys,
                     (unsigned long long)dyn.rvaWmipLen, (unsigned long long)dyn.rvaWmipVer, (unsigned long long)dyn.rvaPsLoadedModuleList,
                     dyn.mssObj0, dyn.mssObj1, dyn.fdoLowerPdo, dyn.unitSerialLen, dyn.unitSerialBuf);
@@ -117,6 +124,56 @@ static uint64_t MapPhys(HANDLE dev, uint64_t phys, uint32_t len, DWORD& errOut) 
 static bool UnmapPhys(HANDLE dev, uint64_t va) {
     uint8_t out[8]; DWORD ret = 0;
     return DeviceIoControl(dev, 0xC3502008, &va, 8, out, 8, &ret, nullptr) != 0;
+}
+static bool KGetPhysLow(HANDLE dev, uint64_t va, uint32_t& paLo) {
+    struct { uint64_t va; } in{ va }; uint32_t out = 0; DWORD ret = 0;
+    if (!DeviceIoControl(dev, 0xC350280C, &in, sizeof(in), &out, sizeof(out), &ret, nullptr)) return false;
+    if (out == 0) return false; paLo = out; return true;
+}
+// physical read/write through the MapPhys alias (handles page crossings)
+static bool KPhysRead(HANDLE dev, uint64_t pa, void* out, uint32_t len) {
+    uint8_t* o = (uint8_t*)out; uint32_t done = 0;
+    while (done < len) {
+        uint64_t cur = pa + done; uint64_t pg = cur & ~0xFFFULL; uint32_t off = (uint32_t)(cur & 0xFFF);
+        uint32_t take = 0x1000 - off; if (take > len - done) take = len - done;
+        DWORD me = 0; uint64_t mv = MapPhys(dev, pg, 0x1000, me); if (!mv) return false;
+        memcpy(o + done, (const void*)(uintptr_t)(mv + off), take);
+        UnmapPhys(dev, mv); done += take;
+    }
+    return true;
+}
+static bool KPhysWrite(HANDLE dev, uint64_t pa, const void* data, uint32_t len) {
+    const uint8_t* d = (const uint8_t*)data; uint32_t done = 0;
+    while (done < len) {
+        uint64_t cur = pa + done; uint64_t pg = cur & ~0xFFFULL; uint32_t off = (uint32_t)(cur & 0xFFF);
+        uint32_t take = 0x1000 - off; if (take > len - done) take = len - done;
+        DWORD me = 0; uint64_t mv = MapPhys(dev, pg, 0x1000, me); if (!mv) return false;
+        memcpy((void*)(uintptr_t)(mv + off), d + done, take);
+        UnmapPhys(dev, mv); done += take;
+    }
+    return true;
+}
+static bool KPhysWriteVerify(HANDLE dev, uint64_t pa, const void* data, uint32_t len) {
+    if (!KPhysWrite(dev, pa, data, len)) return false;
+    std::vector<uint8_t> back(len); if (!KPhysRead(dev, pa, back.data(), len)) return false;
+    return memcmp(back.data(), data, len) == 0;
+}
+// VA -> PA using the driver's MmGetPhysicalAddress low-32 result, validated against KRead bytes (tries 4GB wraps).
+static bool KVirtToPhys(HANDLE dev, uint64_t va, uint64_t& paOut) {
+    uint32_t lo = 0; if (!KGetPhysLow(dev, va, lo)) return false;
+    uint8_t want[16] = {}; if (!KRead(dev, va, want, sizeof(want))) return false;
+    unsigned long long kb = 0; uint64_t maxHi = 1;
+    if (!GetPhysicallyInstalledSystemMemory(&kb) || kb < 262144ULL) kb = 8ULL * 1024 * 1024;
+    maxHi = ((uint64_t)kb * 1024ULL + (4ULL << 30) - 1) >> 32; if (maxHi > 16) maxHi = 16;
+    uint64_t pageOff = va & 0xFFF;
+    for (uint64_t hi = 0; hi <= maxHi; hi++) {
+        uint64_t cand = (hi << 32) | lo; uint64_t pg = cand & ~0xFFFULL;
+        DWORD me = 0; uint64_t mv = MapPhys(dev, pg, 0x1000, me); if (!mv) continue;
+        bool eq = memcmp((const void*)(uintptr_t)(mv + pageOff), want, sizeof(want)) == 0;
+        UnmapPhys(dev, mv);
+        if (eq) { paOut = cand; return true; }
+    }
+    return false;
 }
 struct ModInfo { std::wstring name; uint64_t base = 0; uint32_t size = 0; };
 static std::vector<ModInfo> WalkModules(HANDLE dev, uint64_t kbase, uint64_t rvaList) {

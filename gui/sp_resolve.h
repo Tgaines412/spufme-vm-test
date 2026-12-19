@@ -270,6 +270,15 @@ static bool ResolveDynamicProfile(KernelCompat& kc, const std::wstring& cacheDir
       uint32_t serOff = 0, serType = 0;
       if (!TpiFindMember(tsp, ifl, "SerialNumber", 0, 0, serOff, serType)) { log = L"SerialNumber missing"; return false; }
       kp.unitSerialLen = idOff + serOff; kp.unitSerialBuf = idOff + serOff + 8; kp.unitTag = 0; }
+    // storage pass-through hook RVAs (optional; 0 when a symbol is absent)
+    { uint64_t s = 0;
+      if (PdbFindSym(psp, sp.secs, "RaUnitAtaPassThroughIoctl", s)) kp.rvaSpAtaPt = s;
+      if (PdbFindSym(psp, sp.secs, "RaUnitAtaPassThroughMarshalResults", s)) kp.rvaSpAtaMarshal = s;
+      if (PdbFindSym(psp, sp.secs, "RaUnitScsiPassThroughIoctl", s)) kp.rvaSpScsiPt = s;
+      if (PdbFindSym(psp, sp.secs, "PortPassThroughExMarshalResultsFromSrbEx", s)) kp.rvaSpScsiMarshal = s;
+      if (PdbFindSym(psp, sp.secs, "NvmeNamespaceStorageProtocolCommandIoctlCompletion", s)) kp.rvaSpNvmeUnitComp = s;
+      if (PdbFindSym(psp, sp.secs, "NvmeAdapterStorageProtocolCommandIoctlCompletion", s)) kp.rvaSpNvmeAdpComp = s;
+    }
     out = kp;
     log = L"resolved";
     return true;
