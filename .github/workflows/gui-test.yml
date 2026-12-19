@@ -226,6 +226,20 @@ jobs:
             }
             Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-MANUAL $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status)" }
             Say "==== AUTO-RESET TASK TEST (simulated restart) ===="
+            $reseed = @"
+            @echo off
+            reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_Test&Prod_Stick&Rev_1.00\SN1234567890&0" /v FriendlyName /t REG_SZ /d "Test USB Stick" /f > nul
+            reg add "HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_1234&PID_5678\SN1234567890" /v FriendlyName /t REG_SZ /d "Test USB Device" /f > nul
+            reg add "HKLM\SYSTEM\MountedDevices" /v "\??\Volume{11111111-2222-4333-8444-555555555555}" /t REG_BINARY /d 0102030405060708090a0b0c /f > nul
+            echo done > C:\Windows\Temp\reseed.done
+            "@
+            Set-Content -Path "$env:WINDIR\Temp\reseed.cmd" -Value $reseed -Encoding ASCII
+            Remove-Item "$env:WINDIR\Temp\reseed.done" -ErrorAction SilentlyContinue
+            schtasks.exe /Create /TN SeedUsb2 /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c $env:WINDIR\Temp\reseed.cmd" /F | Out-Null
+            schtasks.exe /Run /TN SeedUsb2 | Out-Null
+            for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 500; if (Test-Path "$env:WINDIR\Temp\reseed.done") { break } }
+            schtasks.exe /Delete /TN SeedUsb2 /F | Out-Null
+            Say "==== (original keys recreated while spoof ghosts exist: reset must keep originals and delete ghosts) ===="
             schtasks.exe /Run /TN SpufmeReset 2>&1 | Out-Host
             Start-Sleep -Seconds 35
             Say ("reset_task_still_present=" + [bool](schtasks.exe /Query /TN SpufmeReset 2>$null))

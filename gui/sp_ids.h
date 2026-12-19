@@ -205,7 +205,7 @@ static Phase1Res DoMountedApply(Prof& prof) {
     for (auto& e : list) {
         std::wstring nn;
         for (int t = 0; t < 16; t++) {
-            std::wstring cand = L"\\??\\Volume{" + RandomGUID(true, true) + L"}";
+            std::wstring cand = L"\\??\\Volume{" + RandomGUID(false, true) + L"}";
             bool taken = RegValueExists(kMountedPath, cand.c_str());
             for (auto& v : cur) if (v.name == cand) taken = true;
             if (!taken) { nn = cand; break; }
