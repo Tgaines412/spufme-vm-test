@@ -207,10 +207,12 @@ struct KernelLayer {
                 if (h) {
                     SERVICE_STATUS st{};
                     ControlService(h, SERVICE_CONTROL_STOP, &st);
-                    for (int i = 0; i < 80; i++) {
+                    bool stopped = false;
+                    for (int i = 0; i < 160; i++) {
                         SERVICE_STATUS_PROCESS ssp{}; DWORD need = 0;
                         if (!QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &need)) break;
-                        if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+                        if (ssp.dwCurrentState == SERVICE_STOPPED) { stopped = true; break; }
+                        if (i == 60) ControlService(h, SERVICE_CONTROL_STOP, &st);
                         Sleep(50);
                     }
                     DeleteService(h);

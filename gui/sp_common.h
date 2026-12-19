@@ -200,26 +200,34 @@ static LONG RegSetStrRet(const wchar_t* path, const wchar_t* name, const std::ws
     r = RegSetValueExW(hk, name, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
     RegCloseKey(hk); return r;
 }
-// Reset key owner/DACL to Administrators+SYSTEM full control, Users read (only used after a normal write was refused).
-static bool ForceKeyWritable(const wchar_t* path) {
-    EnablePrivilege(SE_TAKE_OWNERSHIP_NAME); EnablePrivilege(SE_RESTORE_NAME); EnablePrivilege(SE_BACKUP_NAME);
+// Take ownership (WRITE_OWNER) then reset the DACL (owner implicitly gets WRITE_DAC):
+// Administrators+SYSTEM full control, Users read. Only used after a normal write was refused.
+static DWORD ForceKeyWritable(const wchar_t* path) {
+    EnablePrivilege(SE_DEBUG_NAME); EnablePrivilege(SE_TAKE_OWNERSHIP_NAME); EnablePrivilege(SE_RESTORE_NAME); EnablePrivilege(SE_BACKUP_NAME);
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:PAI(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CI;KR;;;BU)", SDDL_REVISION_1, &sd, nullptr)) return 0xF001;
+    LONG r;
     HKEY hk = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, WRITE_OWNER | WRITE_DAC | READ_CONTROL, &hk) != ERROR_SUCCESS) {
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, WRITE_OWNER, &hk) != ERROR_SUCCESS) return false;
-    }
-    PSECURITY_DESCRIPTOR sd = nullptr; bool ok = false;
-    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:PAI(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CI;KR;;;BU)", SDDL_REVISION_1, &sd, nullptr)) {
-        LONG r = RegSetKeySecurity(hk, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        ok = r == ERROR_SUCCESS;
-        LocalFree(sd);
-    }
+    r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, WRITE_OWNER, &hk);
+    if (r != ERROR_SUCCESS) { LocalFree(sd); return (DWORD)r; }
+    r = RegSetKeySecurity(hk, OWNER_SECURITY_INFORMATION, sd);
     RegCloseKey(hk);
-    return ok;
+    if (r != ERROR_SUCCESS) { LocalFree(sd); return (DWORD)r; }
+    hk = nullptr;
+    r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, WRITE_DAC | READ_CONTROL, &hk);
+    if (r == ERROR_SUCCESS) {
+        r = RegSetKeySecurity(hk, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+        RegCloseKey(hk);
+    }
+    LocalFree(sd);
+    return (DWORD)r;
 }
-static bool SetStrWithFix(const wchar_t* path, const wchar_t* name, const std::wstring& val, DWORD* errOut = nullptr) {
+static bool SetStrWithFix(const wchar_t* path, const wchar_t* name, const std::wstring& val, DWORD* errOut = nullptr, DWORD* fixOut = nullptr) {
     LONG r = RegSetStrRet(path, name, val);
-    if (r != ERROR_SUCCESS) { ForceKeyWritable(path); r = RegSetStrRet(path, name, val); }
+    DWORD fix = 0;
+    if (r != ERROR_SUCCESS) { fix = ForceKeyWritable(path); r = RegSetStrRet(path, name, val); }
     if (errOut) *errOut = (DWORD)r;
+    if (fixOut) *fixOut = fix;
     if (r != ERROR_SUCCESS) return false;
     std::wstring got; return RegGetStr(path, name, got) && got == val;
 }

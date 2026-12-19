@@ -176,7 +176,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             std::wstring cs = std::to_wstring(kl.lastCode);
             ui->OnLog(L"kernel layer unavailable (code " + cs + L")");
             setL(L_KASLR, ST_FAIL, L"unavailable (code " + cs + L")");
-            ui->OnDetail(L"Kernel Base    : unavailable (code " + cs + L")");
+            std::wstring hint = (kl.lastCode == 183) ? L" — a previous kernel session is still active; restart Windows and try again" : L"";
+            ui->OnDetail(L"Kernel Base    : unavailable (code " + cs + L")" + hint);
         } else {
             ui->OnLog(L"kernel layer unavailable (unsupported Windows build " + kc.ntVer + L")");
             setL(L_KASLR, ST_FAIL, L"unsupported build");
@@ -409,12 +410,12 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
 
     // ---------- registry identifiers ----------
     {
-        DWORD e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0;
-        bool r1 = SetStrWithFix(kRegMg, L"MachineGuid", tg.machineGuid, &e1);
-        bool r2 = SetStrWithFix(kRegPi, L"ProductId", tg.productId, &e2);
-        bool r3 = SetStrWithFix(kRegHp, L"HwProfileGuid", tg.hwProfileGuid, &e3);
-        bool r4 = SetStrWithFix(kRegMi, L"MachineId", tg.machineId, &e4);
-        bool r5 = SetStrWithFix(kRegGpu, L"AdapterUUID", tg.adapterUuid, &e5);
+        DWORD e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0;
+        bool r1 = SetStrWithFix(kRegMg, L"MachineGuid", tg.machineGuid, &e1, &f1);
+        bool r2 = SetStrWithFix(kRegPi, L"ProductId", tg.productId, &e2, &f2);
+        bool r3 = SetStrWithFix(kRegHp, L"HwProfileGuid", tg.hwProfileGuid, &e3, &f3);
+        bool r4 = SetStrWithFix(kRegMi, L"MachineId", tg.machineId, &e4, &f4);
+        bool r5 = SetStrWithFix(kRegGpu, L"AdapterUUID", tg.adapterUuid, &e5, &f5);
         bool pass = r1 && r2 && r3 && r4 && r5;
         std::wstring d = L"Registry ID    : MachineGuid " + prof.origMachineGuid + L" \u2192 " + tg.machineGuid +
             L" | ProductId " + prof.origProductId + L" \u2192 " + tg.productId +
@@ -428,6 +429,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             setL(L_REG, ST_FAIL, L"verification failed");
             ui->OnDetail(d + L"  (verify=" + std::to_wstring(r1) + std::to_wstring(r2) + std::to_wstring(r3) + std::to_wstring(r4) + std::to_wstring(r5) +
                 L" err=" + std::to_wstring(e1) + L"/" + std::to_wstring(e2) + L"/" + std::to_wstring(e3) + L"/" + std::to_wstring(e4) + L"/" + std::to_wstring(e5) +
+                L" fix=" + std::to_wstring(f1) + L"/" + std::to_wstring(f2) + L"/" + std::to_wstring(f3) + L"/" + std::to_wstring(f4) + L"/" + std::to_wstring(f5) +
                 L" got=[" + g1 + L"][" + g2 + L"][" + g3 + L"][" + g4 + L"][" + g5 + L"])");
         }
     }
