@@ -26,36 +26,35 @@ static void ProbePost(const std::wstring& line) {
 static int RunSivProbeCli() {
     ProbePost(L"probe start");
     KernelCompat kc = CheckKernelCompat();
-    ProbePost(L"compat ok=" + std::to_wstring(kc.ok ? 1 : 0) + L" nt=" + kc.ntVer + L" mss=" + kc.mssVer);
+    ProbePost(L"compat ok=" + std::to_wstring(kc.ok ? 1 : 0) + L" nt=" + kc.ntVer);
     if (!kc.ok) { ProbePost(L"probe end: unsupported build"); return 1; }
     KernelLayer kl;
     bool up = kl.Load();
     ProbePost(L"load ok=" + std::to_wstring(up ? 1 : 0) + L" code=" + std::to_wstring(kl.lastCode));
     if (!up) { ProbePost(L"probe end: load failed"); return 1; }
 
-    auto seq = [&](const wchar_t* tag, uint64_t pa, uint32_t n, int iters) {
-        std::vector<uint8_t> b(n, 0);
-        int ok = 0, firstFail = -1; DWORD firstErr = 0, lastErr = 0; int okAfterFail = 0;
-        for (int i = 0; i < iters; i++) {
+    auto pgtest = [&](const wchar_t* tag, uint64_t base, int count, bool bulk) {
+        std::string bits; int ok = 0, fails = 0; DWORD lastErr = 0;
+        std::vector<uint8_t> b(0x1000, 0);
+        for (int i = 0; i < count; i++) {
+            uint64_t pa = base + (uint64_t)i * 0x1000;
             DWORD ret = 0; SetLastError(0);
-            BOOL r = DeviceIoControl(kl.dev, 0x13, &pa, 8, b.data(), n, &ret, nullptr);
-            if (r && ret == n) { ok++; if (firstFail >= 0) okAfterFail++; }
-            else { DWORD e = GetLastError(); if (firstFail < 0) { firstFail = i; firstErr = e; } lastErr = e; }
+            BOOL r = DeviceIoControl(kl.dev, bulk ? 0x13 : 0x10, &pa, 8, b.data(), 0x1000, &ret, nullptr);
+            if (r && ret == 0x1000) { bits.push_back('1'); ok++; }
+            else { bits.push_back('0'); fails++; lastErr = GetLastError(); }
         }
-        wchar_t s[260];
-        swprintf(s, 260, L"seq %ls pa=%llX n=%u iters=%d ok=%d firstFail=%d firstErr=%lu afterFailOk=%d lastErr=%lu head=%02X%02X%02X%02X",
-            tag, (unsigned long long)pa, n, iters, ok, firstFail, (unsigned long)firstErr, okAfterFail, (unsigned long)lastErr, b[0], b[1], b[2], b[3]);
-        ProbePost(s);
+        // print as reversed chunks of 8 for readability
+        std::string show; for (size_t i = 0; i < bits.size(); i++) { if (i && (i % 8) == 0) show.push_back(' '); show.push_back(bits[i]); }
+        ProbePost(std::wstring(L"pg ") + tag + L" base=0x" + [&]() { wchar_t w[32]; swprintf(w, 32, L"%llX", (unsigned long long)base); return std::wstring(w); }() + L" count=" + std::to_wstring(count) + L" ok=" + std::to_wstring(ok) + L" fails=" + std::to_wstring(fails) + L" err=" + std::to_wstring(lastErr) + L" bits=" + U2W(show));
     };
-    seq(L"4kA", 0x110000, 0x1000, 80);
-    seq(L"4kB", 0x100000, 0x1000, 80);
-    seq(L"64k", 0x110000, 0x10000, 80);
-    seq(L"4kC", 0x110000, 0x1000, 80);
-    ProbePost(L"restart");
-    bool rr = kl.RestartDriver();
-    ProbePost(L"restart ok=" + std::to_wstring(rr ? 1 : 0));
-    seq(L"4kD", 0x110000, 0x1000, 80);
-    seq(L"64k2", 0x110000, 0x10000, 80);
+    pgtest(L"A", 0x100000, 64, true);
+    pgtest(L"B", 0x100000, 64, false);
+    pgtest(L"C", 0x200000, 64, true);
+    pgtest(L"D", 0x400000, 64, true);
+    pgtest(L"E", 0x20000000, 64, true);
+    pgtest(L"F", 0x100000000ULL, 64, true);
+    pgtest(L"G", 0x100100000ULL, 64, true);
+    pgtest(L"H", 0x300000000ULL, 64, true);
     kl.Unload();
     ProbePost(L"probe end ok");
     return 0;
