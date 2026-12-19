@@ -23,6 +23,20 @@ static void ProbePost(const std::wstring& line) {
     WSACleanup();
 }
 
+static void ProbeIoctl(KernelLayer& kl, const wchar_t* tag, uint64_t pa, uint32_t n, bool bulk) {
+    std::vector<uint8_t> b(n ? n : 1, 0);
+    DWORD ret = 0; SetLastError(0);
+    uint64_t t0 = GetTickCount64();
+    BOOL ok = DeviceIoControl(kl.dev, bulk ? 0x13 : 0x10, &pa, 8, b.data(), n, &ret, nullptr);
+    DWORD e = ok ? 0 : GetLastError();
+    uint64_t ms = GetTickCount64() - t0;
+    wchar_t s[300];
+    swprintf(s, 300, L"%ls %ls pa=%llX n=%u ok=%d err=%lu ret=%lu ms=%llu head=%02X %02X %02X %02X %02X %02X %02X %02X",
+        tag, bulk ? L"bulk13" : L"buf10", (unsigned long long)pa, n, ok ? 1 : 0, (unsigned long)e, (unsigned long)ret, (unsigned long long)ms,
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    ProbePost(s);
+}
+
 static int RunSivProbeCli() {
     ProbePost(L"probe start");
     KernelCompat kc = CheckKernelCompat();
@@ -49,14 +63,23 @@ static int RunSivProbeCli() {
     }
     ProbePost(rs);
 
-    {
-        uint64_t t0 = GetTickCount64();
-        std::vector<uint8_t> b(0x10000);
-        kl.PhysRead(0xF0000, b.data(), 0x10000);
-        wchar_t s[200]; swprintf(s, 200, L"read F0000 ms=%llu head=%02X %02X %02X %02X h1=%08X h2=%08X", (unsigned long long)(GetTickCount64() - t0),
-            b[0], b[1], b[2], b[3], *(uint32_t*)(b.data() + 0x1000), *(uint32_t*)(b.data() + 0x8000));
-        ProbePost(s);
+    ProbeIoctl(kl, L"t1", 0x100000, 0x400, true);
+    ProbeIoctl(kl, L"t2", 0x100000, 0x400, false);
+    ProbeIoctl(kl, L"t3", 0x100000, 0x10000, true);
+    ProbeIoctl(kl, L"t4", 0x100000, 0x100000, true);
+    ProbeIoctl(kl, L"t5", 0x100000, 0x400000, true);
+    ProbeIoctl(kl, L"t6", 0xF0000, 0x10000, true);
+    ProbeIoctl(kl, L"t7", 0xF0000, 0x400, false);
+    for (size_t i = 0; i < kl.ranges.size() && i < 6; i++) {
+        auto& r = kl.ranges[i];
+        uint32_t n = (uint32_t)(r.size >= 0x400000 ? 0x400000 : (r.size >= 0x400 ? (r.size & ~0xFFFu) : 0));
+        if (n >= 0x400 && n <= 0x400000) {
+            wchar_t tag[32]; swprintf(tag, 32, L"r%u", (unsigned)i);
+            ProbeIoctl(kl, tag, r.base, n > 0x400000 ? 0x400000 : n, true);
+            if (r.size > 0x400000) { swprintf(tag, 32, L"r%uend", (unsigned)i); ProbeIoctl(kl, tag, r.base + r.size - 0x400000, 0x400000, true); }
+        }
     }
+
     uint64_t smbPhys = 0; uint32_t smbLen = 0; std::vector<uint8_t> tbl;
     {
         uint64_t t0 = GetTickCount64();
@@ -69,6 +92,7 @@ static int RunSivProbeCli() {
         if (buf) {
             std::vector<uint8_t> pat(24), npat(24); RandFill(pat.data(), 24); npat = pat; npat[0] ^= 0x5A; npat[8] ^= 0xA5; npat[16] ^= 0x3C;
             memcpy(buf + 0x800, pat.data(), 24);
+            ProbePost(L"scan24 begin");
             uint64_t t0 = GetTickCount64();
             std::vector<uint64_t> hits; std::wstring why;
             bool sc = kl.ScanPhys(pat, hits, 24, why);
@@ -88,11 +112,11 @@ static int RunSivProbeCli() {
     }
     uint32_t vOrig = 0, vSpoof = 0; std::wstring vWhy;
     {
+        ProbePost(L"volume test begin");
         uint64_t t0 = GetTickCount64();
         bool ok = kl.PatchVolumeSerial('C', vOrig, vSpoof, vWhy);
         wchar_t s[240]; swprintf(s, 240, L"volume C: ok=%d orig=%08X spoof=%08X why=%ls ms=%llu", ok ? 1 : 0, vOrig, vSpoof, vWhy.c_str(), (unsigned long long)(GetTickCount64() - t0));
         ProbePost(s);
-        if (ok) { kl.PatchVolumeSerial('C', vOrig, vSpoof, vWhy); }
     }
     {
         ProbePost(L"restart test begin");
@@ -102,13 +126,6 @@ static int RunSivProbeCli() {
         ProbePost(s);
         uint64_t l2 = kl.ReadMsr(0xC0000082);
         ProbePost(L"msr after restart=" + HexW(l2));
-    }
-    if (smbPhys) {
-        uint64_t t0 = GetTickCount64();
-        std::vector<uint8_t> rb2(smbLen);
-        kl.PhysRead(smbPhys, rb2.data(), smbLen);
-        wchar_t s[200]; swprintf(s, 200, L"reread smbios ms=%llu same=%d", (unsigned long long)(GetTickCount64() - t0), rb2 == tbl ? 1 : 0);
-        ProbePost(s);
     }
     kl.Unload();
     ProbePost(L"probe end ok");
