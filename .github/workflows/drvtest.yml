@@ -1,0 +1,37 @@
+name: drvtest
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'gui/spufme.exe'
+      - 'gui/sp_drvtest.h'
+      - '.github/workflows/drvtest.yml'
+jobs:
+  drvtest:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: stage
+        shell: pwsh
+        run: |
+          Copy-Item gui\spufme.exe "$env:WINDIR\Temp\spufme_drvtest.exe" -Force
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/mein-0/KnockGiga/HEAD/gdrv3.sys" -OutFile "$env:WINDIR\Temp\gdrv3_t.sys" -TimeoutSec 60
+          "hash=" + (Get-FileHash "$env:WINDIR\Temp\gdrv3_t.sys" -Algorithm SHA256).Hash
+          $s = Get-AuthenticodeSignature "$env:WINDIR\Temp\gdrv3_t.sys"
+          "sig=" + $s.Status + " signer=" + $s.SignerCertificate.Subject
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os_build=" + $os.BuildNumber
+      - name: drvtest
+        shell: pwsh
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          $p = Start-Process -FilePath "$env:WINDIR\Temp\spufme_drvtest.exe" -ArgumentList '--drvtest',"$env:WINDIR\Temp\gdrv3_t.sys",'GIOV3' -PassThru
+          if (-not $p.WaitForExit(120000)) { "drvtest_timeout"; try { $p.Kill() } catch {} } else { "drvtest_exit=$($p.ExitCode)" }
+      - name: cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^Tst[0-9A-F]{8}$' } | ForEach-Object { "LEFTOVER " + $_.PSChildName }
+          Remove-Item "$env:WINDIR\Temp\gdrv3_t.sys","$env:WINDIR\Temp\spufme_drvtest.exe" -Force -ErrorAction SilentlyContinue
