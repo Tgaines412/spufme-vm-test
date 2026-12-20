@@ -1,5 +1,6 @@
 name: flashud-probe
 # Manual diagnostic: download flashud.sys (Intel OFU 9.70, WHQL) from VPS, load as temp service,
+# create a temporary root-enumerated device node bound to the service (PnP calls AddDevice -> \Device\FlashUD),
 # open \\.\FLASHUD and probe the raw physical-read IOCTL 0x222b10. Read-only.
 on:
   workflow_dispatch:
@@ -30,12 +31,17 @@ jobs:
           public static class Fl {
             [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr OpenSCManager(string m, string d, uint a);
             [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateService(IntPtr scm, string n, string dn, uint acc, uint type, uint start, uint err, string bin, string g, IntPtr tag, string dep, string svc, string pwd);
-            [DllImport("advapi32.dll", SetLastError=true)] public static extern bool StartService(IntPtr s, int argc, IntPtr argv);
             [DllImport("advapi32.dll", SetLastError=true)] public static extern bool ControlService(IntPtr s, uint ctrl, ref SERVICE_STATUS st);
             [DllImport("advapi32.dll", SetLastError=true)] public static extern bool DeleteService(IntPtr s);
             [DllImport("advapi32.dll", SetLastError=true)] public static extern bool CloseServiceHandle(IntPtr s);
             [DllImport("advapi32.dll", SetLastError=true)] public static extern bool QueryServiceStatusEx(IntPtr s, int lvl, IntPtr buf, uint sz, out uint need);
             [StructLayout(LayoutKind.Sequential)] public struct SERVICE_STATUS { public uint a,b,c,d,e,f,g; }
+            [StructLayout(LayoutKind.Sequential)] public struct SP_DEVINFO_DATA { public uint cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }
+            [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid classGuid, IntPtr hwndParent);
+            [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiCreateDeviceInfoW(IntPtr set, string devName, ref Guid classGuid, string devDesc, IntPtr hwndParent, uint flags, ref SP_DEVINFO_DATA data);
+            [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr set, ref SP_DEVINFO_DATA data, uint prop, byte[] buf, uint size);
+            [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiCallClassInstaller(uint fn, IntPtr set, ref SP_DEVINFO_DATA data);
+            [DllImport("setupapi.dll", SetLastError=true)] public static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
             [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateFile(string n, uint acc, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
             [DllImport("kernel32.dll", SetLastError=true)] public static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inb, uint inl, byte[] outb, uint outl, out uint ret, IntPtr ov);
             [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
@@ -48,14 +54,31 @@ jobs:
           if ($scm -eq [IntPtr]::Zero) { Post "flashud_probe OpenSCManager failed err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"; exit 1 }
           $h = [Fl]::CreateService($scm, $svc, $svc, 0xF01FF, 1, 3, 1, "$env:WINDIR\Temp\flashud_t.sys", [NullString]::Value, [IntPtr]::Zero, [NullString]::Value, [NullString]::Value, [NullString]::Value)
           if ($h -eq [IntPtr]::Zero) { Post "flashud_probe CreateService failed err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"; exit 1 }
-          $ok = [Fl]::StartService($h, 0, [IntPtr]::Zero)
-          $se = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          Post "flashud_probe service created name=$svc"
+          # --- temporary root-enumerated device node with Service = $svc (DIF_REGISTERDEVICE calls AddDevice) ---
+          $guid = [Guid]"4d36e97d-e325-11ce-bfc1-08002be10318"
+          $set = [Fl]::SetupDiCreateDeviceInfoList([ref]$guid, [IntPtr]::Zero)
+          $msg = "set=$($set.ToInt64()) err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          Post "flashud_probe devnode $msg"
+          $di = New-Object Fl+SP_DEVINFO_DATA
+          $di.cbSize = [uint32][Runtime.InteropServices.Marshal]::SizeOf([type][Fl+SP_DEVINFO_DATA])
+          $okc = [Fl]::SetupDiCreateDeviceInfoW($set, "FlashUDTest", [ref]$guid, "FlashUDTest", [IntPtr]::Zero, 1, [ref]$di)
+          Post "flashud_probe devnode CreateDeviceInfo ok=$okc err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          $hwid = [Text.Encoding]::Unicode.GetBytes("ROOT\FlashUDTest`0`0")
+          $ok1 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 1, $hwid, [uint32]$hwid.Length)
+          $svcb = [Text.Encoding]::Unicode.GetBytes($svc + "`0")
+          $ok2 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 4, $svcb, [uint32]$svcb.Length)
+          Post "flashud_probe devnode SetProps hwid=$ok1($([Runtime.InteropServices.Marshal]::GetLastWin32Error())) svc=$ok2($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+          $okr = [Fl]::SetupDiCallClassInstaller(0x19, $set, [ref]$di)
+          Post "flashud_probe devnode Register ok=$okr err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          [void][Fl]::SetupDiDestroyDeviceInfoList($set)
+          Start-Sleep -Seconds 2
           $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal(64)
           $need = 0
           [void][Fl]::QueryServiceStatusEx($h, 0, $buf, 64, [ref]$need)
           $st = [Runtime.InteropServices.Marshal]::ReadInt32($buf, 4)
           $ex = [Runtime.InteropServices.Marshal]::ReadInt32($buf, 12)
-          Post "flashud_probe StartService ok=$ok err=$se state=$st winexit=$ex"
+          Post "flashud_probe service state=$st winexit=$ex"
           [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
           $dev = [Fl]::CreateFile("\\.\FLASHUD", [uint32]3221225472, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
           $oe = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
