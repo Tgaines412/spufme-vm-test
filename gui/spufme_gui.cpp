@@ -16,6 +16,7 @@
 #define ID_ACK 1008
 #define ID_NEWID 1009
 #define ID_CHECK 2050
+#define ID_STEALTH 2060
 #define ID_TITLE 2001
 #define ID_SUBTITLE 2002
 #define ID_PILL0 2010
@@ -94,7 +95,7 @@ static HBRUSH g_brBg, g_brRow, g_brRowFlash, g_brEdit, g_brBanner, g_brPanel, g_
 
 static HWND g_title, g_sub, g_pill[4], g_banner, g_check, g_summary, g_panel, g_btnAck;
 static HWND g_btnApply, g_btnVerify, g_btnRevert, g_btnNewId, g_btnBoot, g_btnExit, g_btnDetails, g_btnLog;
-static HWND g_editDetails, g_editLog;
+static HWND g_editDetails, g_editLog, g_chkStealth;
 static HWND g_rowBadge[L_COUNT], g_rowName[L_COUNT], g_rowPrev[L_COUNT];
 static RECT g_rcRow[L_COUNT];
 static int g_rowSt[L_COUNT];
@@ -115,6 +116,7 @@ static COLORREF g_summaryColor = C_MUTED;
 static std::wstring g_summaryText;
 static int g_pendTick = 0;
 static bool g_checkVis = false; static std::wstring g_checkText; static bool g_trayOn = false;
+static bool g_stealthRun = false;
 
 // ---------------- small helpers ----------------
 static COLORREF BadgeColor(int st) {
@@ -171,6 +173,7 @@ static void ApplyFonts() {
     SendMessageW(g_banner, WM_SETFONT, (WPARAM)g_fPill, TRUE);
     SendMessageW(g_panel, WM_SETFONT, (WPARAM)g_fPanel, TRUE);
     SendMessageW(g_check, WM_SETFONT, (WPARAM)g_fCheck, TRUE);
+    SendMessageW(g_chkStealth, WM_SETFONT, (WPARAM)g_fPanel, TRUE);
     SendMessageW(g_btnAck, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
     SendMessageW(g_summary, WM_SETFONT, (WPARAM)g_fSummary, TRUE);
     SendMessageW(g_btnApply, WM_SETFONT, (WPARAM)g_fBtnBig, TRUE);
@@ -199,7 +202,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.31", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.32", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[4] = { L"Admin \u2717", L"System Policy \u2717", L"Smart App Control \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -216,6 +219,7 @@ static void CreateControls(HWND hwnd) {
     g_btnExit = MkButton(hwnd, ID_EXIT, L"Exit");
     g_btnDetails = MkButton(hwnd, ID_DETAILS, L"Details \u25B2");
     g_btnLog = MkButton(hwnd, ID_LOG, L"Log \u25B2");
+    g_chkStealth = CreateWindowExW(0, L"BUTTON", L"Stealth after Apply: close Spufme + remove helper/files/tasks (profile kept for Revert)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_STEALTH, g_inst, nullptr);
     g_summary = MkStatic(hwnd, ID_SUMMARY, L"Starting\u2026", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     for (int i = 0; i < L_COUNT; i++) {
         g_rowBadge[i] = MkStatic(hwnd, ID_ROW_BASE + i * 3 + 0, L"pending", SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -284,6 +288,7 @@ static void Layout() {
     int lh = S(20);
     MoveWindow(g_btnDetails, pad, y, S(88), lh, TRUE);
     MoveWindow(g_btnLog, pad + S(92), y, S(66), lh, TRUE);
+    MoveWindow(g_chkStealth, pad + S(168), y, W - pad * 2 - S(168), lh, TRUE);
     y += lh + S(4);
     SetWindowTextW(g_btnDetails, g_detailsVis ? L"Details \u25B2" : L"Details \u25BC");
     SetWindowTextW(g_btnLog, g_logVis ? L"Log \u25B2" : L"Log \u25BC");
@@ -503,6 +508,7 @@ static void UpdateButtons() {
     EnableWindow(g_btnNewId, (!g_busy && g_pf.Pass() && g_ack) ? TRUE : FALSE);
     EnableWindow(g_btnBoot, !g_busy);
     EnableWindow(g_btnExit, !g_busy);
+    EnableWindow(g_chkStealth, !g_busy);
     if (g_btnApply) InvalidateRect(g_btnApply, nullptr, TRUE);
 }
 static void RefreshPreflight() {
@@ -684,6 +690,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (h == g_banner) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BANNER_BG); SetTextColor(dc, C_BANNER_FG); return (LRESULT)g_brBanner; }
         if (h == g_panel) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_PANEL); SetTextColor(dc, C_TEXT); return (LRESULT)g_brPanel; }
         if (h == g_check) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_CHECK_BG); SetTextColor(dc, C_CHECK_FG); return (LRESULT)g_brCheck; }
+        if (h == g_chkStealth) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BG); SetTextColor(dc, C_TEXT); return (LRESULT)g_brBg; }
         SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BG);
         if (h == g_title) { SetTextColor(dc, C_TEXT); return (LRESULT)g_brBg; }
         if (h == g_sub) { SetTextColor(dc, C_MUTED); return (LRESULT)g_brBg; }
@@ -742,7 +749,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (HIWORD(wParam) == BN_CLICKED) {
             int id = LOWORD(wParam);
             if (id == ID_ACK) { if (!g_busy) { g_ack = !g_ack; InvalidateRect(g_btnAck, nullptr, TRUE); UpdateButtons(); if (!g_runStarted) SetSummary(IdleSummary()); } }
-            else if (id == ID_APPLY) { if (!g_busy && g_pf.Pass() && g_ack) { HideChecklist(); g_runStarted = true; ResetRowsPending(); g_bannerKernel = false; SetSummary(L"Applying spoof\u2026"); StartWorker(ApplyThreadProc, nullptr); } }
+            else if (id == ID_APPLY) { if (!g_busy && g_pf.Pass() && g_ack) { HideChecklist(); g_stealthRun = (SendMessageW(g_chkStealth, BM_GETCHECK, 0, 0) == BST_CHECKED); g_runStarted = true; ResetRowsPending(); g_bannerKernel = false; SetSummary(L"Applying spoof\u2026"); StartWorker(ApplyThreadProc, nullptr); } }
             else if (id == ID_VERIFY) { if (!g_busy) { HideChecklist(); StartWorker(VerifyThreadProc, nullptr); } }
             else if (id == ID_REVERT) { if (!g_busy) { HideChecklist(); StartWorker(RevertThreadProc, nullptr); } }
             else if (id == ID_NEWID) {
@@ -763,6 +770,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_TIMER: {
         if (wParam == 2) { RemoveSpoofToast(); return 0; }
+        if (wParam == 3) { KillTimer(hwnd, 3); RunStealthTeardown(); PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
         if (wParam == 1) {
             if (g_firstTick) { g_firstTick = false; g_bootInstalled = BootTaskInstalled(); PostMessageW(hwnd, WM_APP_BOOTSTATE, g_bootInstalled ? 1 : 0, 0); }
             g_pendTick++;
@@ -825,8 +833,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_APP_DONE: {
-        DoneMsg* d = (DoneMsg*)lParam; int kind = 0; bool ku = false; DWORD code = 0;
-        if (d) { kind = d->kind; ku = d->kernelUnavailable; code = d->code; delete d; }
+        DoneMsg* d = (DoneMsg*)lParam; int kind = 0, failed = 0; bool ku = false; DWORD code = 0;
+        if (d) { kind = d->kind; failed = d->failed; ku = d->kernelUnavailable; code = d->code; delete d; }
         g_busy = false;
         if (kind == 1 || kind == 5) g_bannerKernel = ku;
         UpdateButtons();
@@ -834,6 +842,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (want != g_bannerShown) Layout();
         RefreshPreflight();
         if (kind == 1 && ku && code) PostMessageW(hwnd, WM_APP_OFFER_REPAIR, (WPARAM)code, 0);
+        if (kind == 1 && failed == 0 && !ku && g_stealthRun) {
+            g_stealthRun = false;
+            SetSummary(L"Stealth applied \u2014 closing Spufme\u2026");
+            SetTimer(hwnd, 3, 2200, nullptr);
+        }
         return 0;
     }
     case WM_APP_OFFER_REPAIR:
@@ -888,6 +901,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool auditCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--audit") == 0;
     bool cleanupCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--cleanup") == 0;
     bool precleanCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--preclean") == 0;
+    bool stealthCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--stealth") == 0;
     bool rotate = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--rotate") == 0;
     bool rotateApply = rotate && argc >= 3 && argv[2] && _wcsicmp(argv[2], L"--apply") == 0;
     bool tpmHide = argc >= 3 && argv[1] && _wcsicmp(argv[1], L"--tpm-hide") == 0;
@@ -923,6 +937,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         std::string s = W2U(o); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
         if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
         return 0;
+    }
+    if (stealthCli) {
+        HeadlessSink hs;
+        ApplyResult r = DoApply(&hs, false, false);
+        StealthResult sr = RunStealthTeardown();
+        hs.Out(L"STEALTH applied_failed=" + std::to_wstring(r.failed) + L" removed=" + std::to_wstring(sr.removed));
+        for (auto& l : sr.lines) hs.Out(L"STEALTH " + l);
+        hs.Out(std::wstring(L"STEALTH profile_kept=") + (GetFileAttributesW(kProfPath) != INVALID_FILE_ATTRIBUTES ? L"1" : L"0"));
+        return r.failed == 0 ? 0 : 2;
     }
     if (auditCli) return RunAuditCli();
     if (drvTest) return RunDrvTestCli(drvPath, drvDev);

@@ -592,10 +592,10 @@ static std::wstring RedactLogLine(const std::wstring& in) {
 }
 static void TraceReset() {
     CreateSecureDataDir();
-    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.31  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.32  " + LogStamp()) + "\r\n", true);
 }
 static void DeskLogReset() {
-    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.31  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.32  " + LogStamp()) + "\r\n", true);
 }
 static void Trace(const wchar_t* fmt, ...) {
     wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);

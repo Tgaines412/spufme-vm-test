@@ -111,3 +111,39 @@ static CleanupResult RunPostSpoofCleanup(bool deleteDesktopLog = false) {
     CleanItem(r, 2, L"Kernel unloaded-driver history", 0);
     return r;
 }
+
+// ---------------- v1.32 stealth teardown ----------------
+// Removes the Spufme files/tasks/logs that are not needed while a spoof is active, leaving only the DPAPI-encrypted
+// profile (needed for Revert / the next run / same identity). Auto-restore at restart is disabled while stealth is on.
+struct StealthResult { int removed = 0; std::vector<std::wstring> lines; };
+static int StealthDelTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int n = 0;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring p = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { n += StealthDelTree(p); RemoveDirectoryW(p.c_str()); }
+        else if (DeleteFileW(p.c_str())) n++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return n;
+}
+static StealthResult RunStealthTeardown() {
+    StealthResult r;
+    for (const wchar_t* tn : { kResetTaskName, kTaskName }) {
+        if (!RunHidden(L"schtasks.exe /Query /TN " + std::wstring(tn), 10000)) continue;
+        if (RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(tn) + L" /F", 15000)) { r.removed++; r.lines.push_back(std::wstring(L"removed task ") + tn); }
+    }
+    for (const wchar_t* f : { L"\\host.exe", L"\\reset.cmd", L"\\boot.cmd", L"\\trace.log" }) {
+        std::wstring p = std::wstring(kDataDir) + f;
+        if (DeleteFileW(p.c_str())) { r.removed++; r.lines.push_back(std::wstring(L"removed ") + (f + 1)); }
+    }
+    int cn = StealthDelTree(std::wstring(kDataDir) + L"\\cache");
+    if (cn > 0) { r.removed++; r.lines.push_back(L"removed cache files (" + std::to_wstring(cn) + L")"); }
+    for (const wchar_t* f : { L"\\sysjob.txt", L"\\sysjob.cmd", L"\\sysjob.log", L"\\sysjob.done", L"\\sysjob.result" })
+        DeleteFileW((std::wstring(kDataDir) + f).c_str());
+    if (DeleteFileW(DesktopLogPath().c_str())) { r.removed++; r.lines.push_back(L"removed Desktop log"); }
+    return r;
+}
