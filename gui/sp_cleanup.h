@@ -142,6 +142,7 @@ static StealthResult RunStealthTeardown() {
     }
     int cn = StealthDelTree(std::wstring(kDataDir) + L"\\cache");
     if (cn > 0) { r.removed++; r.lines.push_back(L"removed cache files (" + std::to_wstring(cn) + L")"); }
+    RemoveDirectoryW((std::wstring(kDataDir) + L"\\cache").c_str());   // remove the now-empty folder itself
     for (const wchar_t* f : { L"\\sysjob.txt", L"\\sysjob.cmd", L"\\sysjob.log", L"\\sysjob.done", L"\\sysjob.result" })
         DeleteFileW((std::wstring(kDataDir) + f).c_str());
     if (DeleteFileW(DesktopLogPath().c_str())) { r.removed++; r.lines.push_back(L"removed Desktop log"); }
