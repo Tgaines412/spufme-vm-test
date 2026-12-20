@@ -65,7 +65,7 @@ jobs:
             # MAP_PHYS_MEM 0x80102040: {u64 size, u64 phys, u64 section_handle, u64 section_base_va, u64 section_object_ptr}
             $inb = New-Object byte[] 40; $outb = New-Object byte[] 40; $ret = 0
             [BitConverter]::GetBytes([uint64]0x1000).CopyTo($inb, 0)
-            [BitConverter]::GetBytes([uint64]0xFC000800).CopyTo($inb, 8)
+            [BitConverter]::GetBytes([uint64]4227860480).CopyTo($inb, 8)
             $okm = [Kc]::DeviceIoControl($dev, [uint32]2148540480, $inb, 40, $outb, 40, [ref]$ret, [IntPtr]::Zero)
             $em = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $sz = [BitConverter]::ToUInt64($outb, 0); $pa = [BitConverter]::ToUInt64($outb, 8)
