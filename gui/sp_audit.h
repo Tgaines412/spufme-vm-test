@@ -953,6 +953,187 @@ static void AuditCheckWindowsIds(AuditLog& log) {
     }
 }
 
+
+// ======================= 10. EAC persistence traces & raw-hardware mirrors (v1.36) =======================
+static bool AuditKeyExistsHklm(const wchar_t* path) {
+    HKEY hk = nullptr; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false; RegCloseKey(hk); return true;
+}
+static bool AuditRegValueExistsHklm(const wchar_t* path, const wchar_t* name) {
+    HKEY hk = nullptr; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    LONG r = RegQueryValueExW(hk, name, nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(hk); return r == ERROR_SUCCESS;
+}
+static void AuditDevMapCollect(HKEY parent, const std::wstring& rel, int depth, std::vector<std::wstring>& out) {
+    if (depth > 6) return;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(parent, rel.empty() ? nullptr : rel.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) return;
+    wchar_t buf[512]; DWORD sz = sizeof(buf), type = 0;
+    LONG q = RegQueryValueExW(hk, L"Identifier", nullptr, &type, (LPBYTE)buf, &sz);
+    if (q == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && !rel.empty()) out.push_back(rel);
+    RegCloseKey(hk);
+    HKEY rk = nullptr;
+    if (RegOpenKeyExW(parent, rel.empty() ? nullptr : rel.c_str(), 0, KEY_READ, &rk) != ERROR_SUCCESS) return;
+    for (DWORD i = 0; i < 128; i++) {
+        wchar_t sub[256]; DWORD sl = 256;
+        if (RegEnumKeyExW(rk, i, sub, &sl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        AuditDevMapCollect(parent, rel.empty() ? std::wstring(sub) : rel + L"\\" + sub, depth + 1, out);
+    }
+    RegCloseKey(rk);
+}
+static void AuditCheckEacPersistence(AuditLog& log, const Prof& prof, bool haveProf) {
+    log.Sec(L"10. EAC persistence traces & raw-hardware identity mirrors");
+    // 10.1 product/crash telemetry key written by blob1 at DriverEntry
+    for (const wchar_t* k : { kRegEacWow, kRegEacWow64 }) {
+        if (AuditKeyExistsHklm(k)) log.Diff(std::wstring(L"EAC telemetry key present: HKLM\\") + k + L"  (ProductsInstalled/ErrRpt_*; Apply pre-clean removes it)");
+        else log.Ok(std::wstring(L"EAC telemetry key absent: HKLM\\") + k);
+    }
+    // 10.2 TPM quote key / attestation blob (re-created by EAC on every launch)
+    if (AuditKeyExistsHklm(kRegEacAttest)) {
+        std::vector<uint8_t> blob; bool hasAtt = RegGetBin(kRegEacAttest, L"AttestationKey", blob);
+        std::wstring st; bool hasSt = RegGetStr(kRegEacAttest, L"QuoteKeyStatus", st);
+        log.Diff(L"EAC AttestationKey " + std::wstring(hasAtt ? L"present" : L"absent") + L" / QuoteKeyStatus " + (hasSt ? st : std::wstring(L"n/a")) +
+                 L"  (re-created on launch; Apply pre-clean deletes it and evicts the handle)");
+    } else log.Ok(L"EAC service Attestation key absent");
+    if (AuditRegValueExistsHklm(kRegTpmQuote, L"EacQuoteKey")) log.Diff(L"TPM PlatformQuoteKeys\\EacQuoteKey present  (EAC quote key; Apply pre-clean deletes it)");
+    else log.Ok(L"TPM PlatformQuoteKeys\\EacQuoteKey absent");
+    // 10.3 HARDWARE\DeviceMap\Scsi\...\Identifier vs spoofed disk serial
+    {
+        std::vector<std::wstring> keys; AuditDevMapCollect(HKEY_LOCAL_MACHINE, kRegScsiMap, 0, keys);
+        if (keys.empty()) log.Na(L"DeviceMap\\Scsi has no Identifier values");
+        for (auto& k : keys) {
+            std::wstring v; if (!RegGetStr(k.c_str(), L"Identifier", v)) continue;
+            std::wstring line = L"DeviceMap\\Scsi Identifier '" + v + L"'";
+            if (haveProf && !prof.lastDisks.empty()) {
+                bool isOrig = false, isSpoof = false; std::wstring exp;
+                for (auto& d : prof.lastDisks) {
+                    if (NormSerial(W2U(v)) == NormSerial(W2U(d.spoof))) { isSpoof = true; exp = d.spoof; break; }
+                    if (NormSerial(W2U(v)) == NormSerial(W2U(d.orig))) { isOrig = true; exp = d.spoof; break; }
+                }
+                if (isSpoof) log.Ok(line + L"  (matches spoofed disk serial)");
+                else if (isOrig) log.Diff(line + L"  (still original; expected spoofed '" + exp + L"')");
+                else log.Info(line + L"  (does not match recorded disk serials)");
+            } else log.Info(line);
+        }
+    }
+    // 10.4 NIC class PermanentAddress vs runtime MAC target (EAC reads the NIC class key in ring 0)
+    {
+        int shown = 0;
+        for (auto& k : EnumNicKeys(true)) {
+            std::wstring path = std::wstring(kNicBase) + L"\\" + k.key, perm;
+            if (!RegGetStr(path.c_str(), L"PermanentAddress", perm)) continue;
+            std::wstring want; bool haveWant = false;
+            if (haveProf) for (size_t i = 0; i < prof.targets.macKey.size() && i < prof.targets.macVal.size(); i++)
+                if (!k.guid.empty() && _wcsicmp(U2W(prof.targets.macKey[i]).c_str(), k.guid.c_str()) == 0) { want = U2W(prof.targets.macVal[i]); haveWant = true; break; }
+            std::wstring line = L"NIC '" + k.desc + L"' registry PermanentAddress=" + perm;
+            shown++;
+            if (!haveWant) log.Info(line + L"  (no recorded MAC target)");
+            else if (NormMac(perm) == want) log.Ok(line + L"  (matches spoofed MAC)");
+            else log.Diff(line + L"  (expected spoofed " + want + L")");
+        }
+        if (!shown) log.Na(L"no NIC class PermanentAddress values found");
+    }
+    // 10.5 GPU display-class MatchingDeviceId vs real Enum\PCI tuple (raw PCIe ECAM is not spoofable)
+    {
+        auto pci = AuditEnumPciGpus();
+        int shown = 0;
+        for (auto& p : pci) {
+            if (!p.parsed || p.classPath.empty()) continue;
+            std::wstring md;
+            if (!RegGetStr(p.classPath.c_str(), L"HardwareInformation.MatchingDeviceId", md)) continue;
+            uint32_t ven = 0, dev = 0, sv = 0, ss = 0, rev = 0;
+            std::wstring line = AuditFmt(L"GPU class %ls MatchingDeviceId='%ls'", p.classPath.c_str() + p.classPath.rfind(L'\\') + 1, md.c_str());
+            shown++;
+            std::wstring mdU = md; for (auto& ch : mdU) ch = (wchar_t)towupper(ch);
+            if (!AuditParsePciKeyName(mdU, ven, dev, sv, ss, rev)) { log.Na(line + L"  (unparsed)"); continue; }
+            bool eq = ven == p.ven && dev == p.dev && sv == p.subVen && ss == p.subSys && (rev & 0xFF) == (p.rev & 0xFF);
+            std::wstring er = AuditFmt(L"VEN_%04X&DEV_%04X SUBSYS_%04X%04X&REV_%02X", p.ven, p.dev, p.subVen, p.subSys, p.rev & 0xFF);
+            if (eq) log.Ok(line + L"  (matches real PCI tuple " + er + L"; ECAM-consistent)");
+            else log.Diff(line + L"  (differs from real PCI tuple " + er + L" - leftover GPU spoof; Apply restores it)");
+        }
+        if (!shown) log.Na(L"no GPU HardwareInformation.MatchingDeviceId value found");
+    }
+}
+
+// ======================= 12. Measured boot log (TCG) vs spoofed SMBIOS (v1.36) =======================
+static void AuditCheckTcgLog(AuditLog& log, const Prof& prof, bool haveProf) {
+    log.Sec(L"12. Measured boot log (TCG / WBCL) vs spoofed SMBIOS");
+    typedef ULONG (WINAPI* pCtxCreate)(LPVOID, PVOID*);
+    typedef ULONG (WINAPI* pCtxClose)(PVOID);
+    typedef ULONG (WINAPI* pGetLog)(PVOID, BYTE*, UINT32*);
+    HMODULE tbs = LoadLibraryW(L"tbs.dll");
+    if (!tbs) { log.Na(L"tbs.dll not available"); return; }
+    auto ctxCreate = (pCtxCreate)GetProcAddress(tbs, "Tbsi_Context_Create");
+    auto ctxClose = (pCtxClose)GetProcAddress(tbs, "Tbsip_Context_Close");
+    auto getLog = (pGetLog)GetProcAddress(tbs, "Tbsi_Get_TCG_Log");
+    if (!ctxCreate || !ctxClose || !getLog) { log.Na(L"TBS TCG log API not exported"); FreeLibrary(tbs); return; }
+    struct { uint32_t version, flags; } p2{ 2, 2 }; uint32_t p1 = 1; PVOID ctx = nullptr;
+    ULONG r = ctxCreate(&p2, &ctx); if (r != 0 || !ctx) { ctx = nullptr; r = ctxCreate(&p1, &ctx); }
+    if (r != 0 || !ctx) { log.Na(AuditFmt(L"TBS context unavailable for TCG log (hr=0x%08X)", (unsigned)r)); FreeLibrary(tbs); return; }
+    std::vector<BYTE> buf(1u << 20);
+    UINT32 sz = (UINT32)buf.size();
+    r = getLog(ctx, buf.data(), &sz);
+    if (r != 0) {
+        UINT32 need = 0; getLog(ctx, nullptr, &need);
+        if (need > 0 && need <= (64u << 20)) { buf.assign(need, 0); sz = need; r = getLog(ctx, buf.data(), &sz); }
+        if (r != 0) { buf.assign(8u << 20, 0); sz = (UINT32)buf.size(); r = getLog(ctx, buf.data(), &sz); }
+    }
+    ctxClose(ctx); FreeLibrary(tbs);
+    if (r != 0) { log.Na(AuditFmt(L"Tbsi_Get_TCG_Log failed (hr=0x%08X)", (unsigned)r)); return; }
+    if (sz == 0 || sz > buf.size()) { log.Na(AuditFmt(L"TCG log returned %u bytes", (unsigned)sz)); return; }
+    if (!haveProf) { log.Info(AuditFmt(L"TCG log size=%u bytes (no profile -> SMBIOS comparison skipped)", (unsigned)sz)); return; }
+    auto countAscii = [&](const std::string& needle) -> int {
+        if (needle.empty()) return 0;
+        int c = 0; size_t p = 0;
+        while (p + needle.size() <= (size_t)sz) {
+            const void* q = memchr(buf.data() + p, needle[0], (size_t)sz - p);
+            if (!q) break;
+            size_t o = (const BYTE*)q - buf.data();
+            if (o + needle.size() > (size_t)sz) break;
+            if (memcmp(buf.data() + o, needle.data(), needle.size()) == 0) { c++; p = o + needle.size(); } else p = o + 1;
+        }
+        return c;
+    };
+    SmbVals ov = ReadSmbVals(prof.origTable);
+    std::string oSer[3] = { TrimSp(ov.t1ser), TrimSp(ov.t2ser), TrimSp(ov.t4ser) };
+    std::string sSer[3] = { TrimSp(prof.lastT1Ser), TrimSp(prof.lastT2Ser), TrimSp(prof.lastT4Ser) };
+    int oHits = 0, sHits = 0;
+    for (int i = 0; i < 3; i++) {
+        if (oSer[i].size() >= 4) oHits += countAscii(oSer[i]);
+        if (sSer[i].size() >= 4) sHits += countAscii(sSer[i]);
+    }
+    if (!ov.uuid.empty()) oHits += countAscii(UpperA(TrimSp(ov.uuid)));
+    if (!prof.lastUuid.empty()) sHits += countAscii(UpperA(TrimSp(prof.lastUuid)));
+    std::wstring detail = AuditFmt(L"TCG log size=%u bytes; original SMBIOS serial/UUID string hits=%d, spoofed hits=%d", (unsigned)sz, oHits, sHits);
+    if (oHits > 0) log.Diff(detail + L"  (measured-boot log still carries boot-time real values -> cross-check with live SMBIOS)");
+    else log.Ok(detail + L"  (no original SMBIOS serial/UUID strings present in measured log)");
+}
+
+// ======================= 11. Driver-load footprint (event 7045) =======================
+static void AuditCheckDriverFootprint(AuditLog& log) {
+    log.Sec(L"11. Driver-load footprint (recent System event 7045 service installs)");
+    wchar_t tmp[MAX_PATH] = L""; GetTempPathW(MAX_PATH, tmp);
+    std::wstring f = std::wstring(tmp) + L"spufme_evt_7045.txt";
+    DeleteFileW(f.c_str());
+    RunHidden(L"cmd.exe /c wevtutil qe System \"/q:*[System[(EventID=7045)]]\" /c:5 /rd:true /f:text > \"" + f + L"\" 2>&1", 20000);
+    std::vector<uint8_t> raw; std::wstring txt;
+    if (FileReadAll(f, raw) && !raw.empty()) txt = U2W(std::string(raw.begin(), raw.end()));
+    DeleteFileW(f.c_str());
+    if (txt.empty()) { log.Na(L"event 7045 query returned nothing (access or no events)"); return; }
+    size_t pos = 0; int shown = 0;
+    while (pos < txt.size() && shown < 5) {
+        size_t e = txt.find(L"\r\n\r\n", pos); if (e == std::wstring::npos) e = txt.size();
+        std::wstring rec = txt.substr(pos, e - pos); pos = (e == txt.size()) ? txt.size() : e + 2;
+        std::wstring lo = rec; for (auto& ch : lo) ch = (wchar_t)towlower(ch);
+        if (lo.find(L".sys") == std::wstring::npos && lo.find(L"service") == std::wstring::npos) continue;
+        for (auto& ch : rec) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+        while (!rec.empty() && rec.back() == L' ') rec.pop_back();
+        log.Info(L"7045: " + rec.substr(0, 220));
+        shown++;
+    }
+    if (shown == 0) { log.Na(L"no service-install events matched"); return; }
+    log.Ok(L"recent service-install events listed (7045 records stay in the event log; not removed)");
+}
+
 // ======================= entry point =======================
 // Diagnostic mode: spufme.exe --audit
 static int RunAuditCli() {
@@ -971,6 +1152,10 @@ static int RunAuditCli() {
     AuditCheckDisplays(log, wmi);
     AuditCheckProtections(log);
     AuditCheckWindowsIds(log);
+    Prof prof; bool haveProf = LoadProfileFile(kProfPath, prof);
+    AuditCheckEacPersistence(log, prof, haveProf);
+    AuditCheckDriverFootprint(log);
+    AuditCheckTcgLog(log, prof, haveProf);
     wmi.Close();
     log.Raw(L"");
     log.Raw(AuditFmt(L"SUMMARY ok=%d diff=%d na=%d", log.nOk, log.nDiff, log.nNa));

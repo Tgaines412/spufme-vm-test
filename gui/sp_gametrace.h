@@ -236,6 +236,15 @@ static int GcCleanLauncherLogs() {
         logDirs.push_back(L + L"\\Origin\\Logs");
     }
     if (ad[0]) logDirs.push_back(std::wstring(ad) + L"\\Battle.net\\Logs");
+    if (la[0]) {
+        std::wstring L = la;
+        logDirs.push_back(L + L"\\FACEIT\\Logs"); logDirs.push_back(L + L"\\FACEIT");
+        logDirs.push_back(L + L"\\Overwolf\\Logs");
+    }
+    { wchar_t pd2[MAX_PATH] = L""; if (GetEnvironmentVariableW(L"ProgramData", pd2, MAX_PATH)) {
+        std::wstring P = pd2;
+        logDirs.push_back(P + L"\\FACEIT"); logDirs.push_back(P + L"\\Overwolf\\Logs");
+    } }
     for (auto& d : logDirs) { n += GcDeletePatternInDir(d, L"*.log", true); n += GcDeletePatternInDir(d, L"*.dmp", true); }
     if (la[0]) {
         std::wstring saved = std::wstring(la) + L"\\EpicGamesLauncher\\Saved";
@@ -481,6 +490,128 @@ static int GcCleanGameRegKeys(const std::wstring& steam, const std::vector<std::
     return n;
 }
 
+// ---------------- v1.36: EAC persisted traces + TPM quote keys + all-SID user hives ----------------
+// Research (Dec-2026 EAC build): blob1 writes ErrRpt_*/ProductsInstalled under HKLM\Software\Wow6432Node\EasyAntiCheat_EOS;
+// blob1/blob2 persist AttestationKey (magic 0x1eac92f3, handle at +8) and Tpm\PlatformQuoteKeys\EacQuoteKey; Phase 14 sweeps
+// every loaded HKU SID hive. Cleaning these before Apply stops old-session traces tying a new account to the machine.
+static bool GcKeyExistsRoot(HKEY root, const wchar_t* path) {
+    HKEY hk = nullptr; if (RegOpenKeyExW(root, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false; RegCloseKey(hk); return true;
+}
+static bool GcDelTreeRoot(HKEY root, const std::wstring& path) {
+    if (!GcKeyExistsRoot(root, path.c_str())) return false;
+    return RegDeleteTreeW(root, path.c_str()) == ERROR_SUCCESS;
+}
+static bool GcRegValueExistsHklm(const wchar_t* path, const wchar_t* name) {
+    HKEY hk = nullptr; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    LONG r = RegQueryValueExW(hk, name, nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(hk); return r == ERROR_SUCCESS;
+}
+// Best-effort TPM2_EvictControl (owner auth) for the persistent quote handle EAC stores in its AttestationKey blob.
+static bool GcTpmEvictPersistent(uint32_t handle) {
+    if (handle < 0x81000000u || handle > 0x81FFFFFFu) return false;
+    HMODULE tbs = LoadLibraryW(L"tbs.dll"); if (!tbs) return false;
+    typedef ULONG (WINAPI* pCtxCreate)(LPVOID, PVOID*);
+    typedef ULONG (WINAPI* pCtxClose)(PVOID);
+    typedef ULONG (WINAPI* pSubmit)(PVOID, UINT32, UINT32, const BYTE*, UINT32, BYTE*, UINT32*, UINT32*);
+    auto ctxCreate = (pCtxCreate)GetProcAddress(tbs, "Tbsi_Context_Create");
+    auto ctxClose = (pCtxClose)GetProcAddress(tbs, "Tbsip_Context_Close");
+    auto submit = (pSubmit)GetProcAddress(tbs, "Tbsip_Submit_Command");
+    bool ok = false;
+    if (ctxCreate && ctxClose && submit) {
+        struct { uint32_t version, flags; } p2{ 2, 2 };   // TBS_CONTEXT_VERSION_TWO, includeTpm20
+        uint32_t p1 = 1;                                   // TBS_CONTEXT_VERSION_ONE fallback
+        PVOID ctx = nullptr; ULONG r = ctxCreate(&p2, &ctx);
+        if (r != 0 || !ctx) { ctx = nullptr; r = ctxCreate(&p1, &ctx); }
+        if (r == 0 && ctx) {
+            BYTE cmd[64]; size_t p = 0;
+            auto u16 = [&](uint16_t v) { cmd[p++] = (BYTE)(v & 0xFF); cmd[p++] = (BYTE)(v >> 8); };
+            auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; i++) cmd[p++] = (BYTE)((v >> (8 * i)) & 0xFF); };
+            u16(0x8002);            // TPM_ST_SESSIONS
+            u32(0);                 // size placeholder
+            u32(0x00000120);        // TPM_CC_EvictControl
+            u32(0x40000001);        // TPM_RH_OWNER auth handle
+            u32(9);                 // authorization area size
+            u32(0x40000009);        // TPM_RS_PW
+            u16(0);                 // nonce size
+            cmd[p++] = 0;           // session attributes
+            u16(0);                 // hmac size
+            u32(handle);            // objectHandle (persistent)
+            u32(handle);            // persistentHandle (same value = evict)
+            uint32_t sz = (uint32_t)p; memcpy(cmd + 2, &sz, 4);
+            BYTE resp[64] = {}; UINT32 rsz = sizeof(resp), out = 0;
+            ULONG sr = submit(ctx, 0, 200, cmd, (UINT32)p, resp, &rsz, &out);
+            if (sr == 0 && rsz >= 10) {
+                uint32_t rc = 0; for (int i = 0; i < 4; i++) rc |= (uint32_t)resp[6 + i] << (8 * i);
+                ok = (rc == 0);
+            }
+            ctxClose(ctx);
+        }
+    }
+    FreeLibrary(tbs);
+    return ok;
+}
+static int GcCleanEacPersistent(const std::vector<std::wstring>& gameNames, CleanupResult& r) {
+    // 1) HKLM product/crash telemetry keys
+    int prod = 0;
+    if (GcDelTreeRoot(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Wow6432Node\\EasyAntiCheat_EOS")) prod++;
+    if (GcDelTreeRoot(HKEY_LOCAL_MACHINE, L"SOFTWARE\\EasyAntiCheat_EOS")) prod++;
+    if (prod) CleanItem(r, 0, L"EasyAntiCheat product/crash telemetry keys (ProductsInstalled, ErrRpt_*)", prod);
+    else CleanItem(r, 1, L"EasyAntiCheat product/crash telemetry keys (ProductsInstalled, ErrRpt_*)");
+    // 2) TPM quote key + attestation blob; remember the persistent handle for eviction
+    uint32_t attHandle = 0;
+    {
+        std::vector<uint8_t> blob;
+        if (RegGetBin(L"SYSTEM\\CurrentControlSet\\Services\\EasyAntiCheat_EOS\\Attestation", L"AttestationKey", blob) && blob.size() >= 16) {
+            uint32_t magic = 0, h = 0; memcpy(&magic, blob.data(), 4); memcpy(&h, blob.data() + 8, 4);
+            if (magic == 0x1eac92f3u) attHandle = h;
+        }
+        int vals = 0;
+        for (const wchar_t* v : { L"AttestationKey", L"QuoteKeyStatus", L"QuoteKeyCode" })
+            if (GcRegValueExistsHklm(L"SYSTEM\\CurrentControlSet\\Services\\EasyAntiCheat_EOS\\Attestation", v) && RegDelVal(L"SYSTEM\\CurrentControlSet\\Services\\EasyAntiCheat_EOS\\Attestation", v)) vals++;
+        if (GcRegValueExistsHklm(L"SYSTEM\\CurrentControlSet\\Services\\Tpm\\PlatformQuoteKeys", L"EacQuoteKey") && RegDelVal(L"SYSTEM\\CurrentControlSet\\Services\\Tpm\\PlatformQuoteKeys", L"EacQuoteKey")) vals++;
+        if (vals) CleanItem(r, 0, L"EasyAntiCheat TPM quote-key traces (EacQuoteKey / AttestationKey)", vals);
+        else CleanItem(r, 1, L"EasyAntiCheat TPM quote-key traces (EacQuoteKey / AttestationKey)");
+    }
+    if (attHandle >= 0x81000000u && attHandle <= 0x81FFFFFFu) {
+        if (GcTpmEvictPersistent(attHandle)) CleanItem(r, 0, L"TPM persistent quote handle (evicted; game re-provisions on next launch)", 1);
+        else CleanItem(r, 2, L"TPM persistent quote handle eviction (best effort; owner auth / unavailable)", 0);
+    } else CleanItem(r, 1, L"TPM persistent quote handle (no attestation blob found)");
+    // 3) every loaded HKU SID hive: EAC keys + game keys (EAC Phase 14 sweeps \Registry\User\)
+    int sidTrees = 0, sidCount = 0;
+    HKEY users = nullptr;
+    if (RegOpenKeyExW(HKEY_USERS, nullptr, 0, KEY_READ, &users) == ERROR_SUCCESS) {
+        std::vector<std::wstring> sids;
+        for (DWORD i = 0; i < 256; i++) {
+            wchar_t nm[128]; DWORD nl = 128;
+            if (RegEnumKeyExW(users, i, nm, &nl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            if (_wcsnicmp(nm, L"S-1-5-21-", 9) == 0) sids.push_back(nm);
+        }
+        RegCloseKey(users);
+        for (auto& sid : sids) {
+            sidCount++;
+            for (const wchar_t* k : { L"Software\\EasyAntiCheat", L"Software\\EasyAntiCheat_EOS", L"Software\\Wow6432Node\\EasyAntiCheat_EOS", L"Software\\EasyAntiCheatEOS" })
+                if (GcDelTreeRoot(HKEY_USERS, sid + L"\\" + k)) sidTrees++;
+            if (!gameNames.empty()) {
+                HKEY sw = nullptr;
+                if (RegOpenKeyExW(HKEY_USERS, (sid + L"\\Software").c_str(), 0, KEY_READ, &sw) == ERROR_SUCCESS) {
+                    std::vector<std::wstring> del;
+                    for (DWORD i = 0; i < 1024; i++) {
+                        wchar_t nm[256]; DWORD nl = 256;
+                        if (RegEnumKeyExW(sw, i, nm, &nl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+                        std::wstring lo = CleanLower(nm);
+                        for (auto& gn : gameNames) if (CleanLower(gn) == lo) { del.push_back(nm); break; }
+                    }
+                    RegCloseKey(sw);
+                    for (auto& d : del) if (GcDelTreeRoot(HKEY_USERS, sid + L"\\Software\\" + d)) sidTrees++;
+                }
+            }
+        }
+    }
+    if (sidTrees) CleanItem(r, 0, L"Other-user hive EAC/game traces (loaded HKU SIDs: " + std::to_wstring(sidCount) + L")", sidTrees);
+    else CleanItem(r, 1, L"Other-user hive EAC/game traces (loaded HKU SIDs)");
+    return sidTrees;
+}
+
 // Pre-spoof cleanup: removes previous Steam-account traces, EAC/BattlEye/game logs, other launcher logs/caches,
 // crash dumps and Windows recent traces for launchers / anti-cheats / games.
 static CleanupResult RunPreSpoofTraceCleanup() {
@@ -538,6 +669,7 @@ static CleanupResult RunPreSpoofTraceCleanup() {
     if (gd) CleanItem(r, 0, L"Game log/crash/cache files in Documents / Saved Games / AppData", gd); else CleanItem(r, 1, L"Game log/crash/cache files in Documents / Saved Games / AppData");
     int gr = GcCleanGameRegKeys(hasSteam ? steam : L"", gameExes);
     if (gr) CleanItem(r, 0, L"Game settings keys under HKCU\\Software", gr); else CleanItem(r, 1, L"Game settings keys under HKCU\\Software");
+    GcCleanEacPersistent(GcCollectGameNames(hasSteam ? steam : L"", gameExes), r);
     int sb = GcClearShellBags();
     if (sb) CleanItem(r, 0, L"ShellBags (BagMRU / Bags)", sb); else CleanItem(r, 1, L"ShellBags (BagMRU / Bags)");
     int tl = GcCleanTimeline();

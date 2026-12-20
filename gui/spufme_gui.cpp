@@ -200,7 +200,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.35", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.36", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[4] = { L"Admin \u2717", L"System Policy \u2717", L"Smart App Control \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -896,6 +896,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool cleanupCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--cleanup") == 0;
     bool precleanCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--preclean") == 0;
     bool stealthCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--stealth") == 0;
+    bool macProbeCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--macprobe") == 0;
     bool rotate = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--rotate") == 0;
     bool rotateApply = rotate && argc >= 3 && argv[2] && _wcsicmp(argv[2], L"--apply") == 0;
     bool tpmHide = argc >= 3 && argv[1] && _wcsicmp(argv[1], L"--tpm-hide") == 0;
@@ -929,6 +930,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         std::wstring o = L"spufme cleanup\r\n";
         for (auto& l : r.lines) o += L"  " + l + L"\r\n";
         o += r.SummaryLine() + L"\r\n";
+        std::string s = W2U(o); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
+        if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+        return 0;
+    }
+    if (macProbeCli) {
+        std::wstring o = L"spufme macprobe (read-only)\r\n";
+        std::vector<MacAdapter> mas = EnumMacAdapters();
+        if (mas.empty()) o += L"no physical adapter found (virtual/cloud adapters are filtered out)\r\n";
+        KernelCompat kc = CheckKernelCompat(); KernelLayer kl; bool up = kc.ok && kl.Load();
+        bool baseOk = up && kl.ResolveBase(kc.prof);
+        if (!mas.empty()) {
+            if (up) o += std::wstring(L"kernel layer ok base=") + (baseOk ? L"resolved" : L"unresolved") + L"\r\n";
+            else o += L"kernel layer unavailable code=" + std::to_wstring(kc.ok ? kl.lastCode : 0xE100) + L"\r\n";
+        }
+        for (auto& a : mas) {
+            uint8_t c2[6] = {}, p2[6] = {};
+            bool cOk = NdisQueryMacOid(a.guid, 0x01010102u, c2), pOk = NdisQueryMacOid(a.guid, 0x01010101u, p2);
+            o += L"adapter: " + a.desc + L"\r\n  guid=" + a.guid + L"\r\n";
+            o += L"  cur(getadapters)=" + MacToW(a.cur) + L" | OID current=" + (cOk ? MacToW(c2) : std::wstring(L"(query failed)")) +
+                 L" | OID permanent=" + (pOk ? MacToW(p2) : std::wstring(L"(query failed)")) + L"\r\n";
+            if (baseOk) {
+                uint8_t orig[6]; memcpy(orig, a.cur, 6); std::wstring why;
+                std::vector<uint64_t> hits = kl.ScanMacHits(orig, 4096, why);
+                o += L"  RAM 6-byte matches=" + std::to_wstring(hits.size()) + (why.empty() ? L"" : L" why=" + why);
+                if (!hits.empty()) { wchar_t hb[64]; swprintf(hb, 64, L" first=0x%llX", (unsigned long long)hits[0]); o += hb; }
+                o += L"\r\n";
+            } else o += L"  RAM scan skipped (kernel layer/base unavailable)\r\n";
+        }
+        if (up) kl.Unload();
         std::string s = W2U(o); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
         if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
         return 0;

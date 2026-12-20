@@ -204,7 +204,33 @@ static void EnsureTelCaptured(Prof& pr) {
         else t.kind = 1;
         pr.telTgts.push_back(t);
     }
+    // v1.36: NIC class PermanentAddress mirrors the runtime MAC target (EAC reads the NIC class key in ring 0)
+    for (auto& n : pr.nics) {
+        if (n.key.empty()) continue;
+        std::wstring path = std::wstring(kNicBase) + L"\\" + n.key, v;
+        if (!RegGetStr(path.c_str(), L"PermanentAddress", v) || v.empty()) continue;
+        TelTgt t; t.hkcu = false; t.path = path; t.name = L"PermanentAddress"; t.regType = REG_SZ; t.kind = 6; t.present = true;
+        std::vector<uint8_t> raw((v.size() + 1) * 2, 0); memcpy(raw.data(), v.c_str(), v.size() * 2); t.orig = raw;
+        pr.telTgts.push_back(t);
+    }
     pr.telKnown = true;
+}
+// v1.36: profiles saved by <=1.35 have telKnown=true but no kind-6 NIC entries yet
+static void EnsureNicPermCaptured(Prof& pr) {
+    bool added = false;
+    for (auto& n : pr.nics) {
+        if (n.key.empty()) continue;
+        std::wstring path = std::wstring(kNicBase) + L"\\" + n.key;
+        bool have = false;
+        for (auto& t : pr.telTgts) if (!t.hkcu && t.kind == 6 && _wcsicmp(t.path.c_str(), path.c_str()) == 0) { have = true; break; }
+        if (have) continue;
+        std::wstring v;
+        if (!RegGetStr(path.c_str(), L"PermanentAddress", v) || v.empty()) continue;
+        TelTgt t; t.hkcu = false; t.path = path; t.name = L"PermanentAddress"; t.regType = REG_SZ; t.kind = 6; t.present = true;
+        std::vector<uint8_t> raw((v.size() + 1) * 2, 0); memcpy(raw.data(), v.c_str(), v.size() * 2); t.orig = raw;
+        pr.telTgts.push_back(t); added = true;
+    }
+    if (added) SaveProfile(pr);
 }
 static bool TelMintTarget(TelTgt& t, const TargetSet& ids) {
     if (!t.present) return true;
@@ -239,23 +265,26 @@ static bool TelMintTarget(TelTgt& t, const TargetSet& ids) {
         std::vector<uint8_t> out(4); memcpy(out.data(), &nv, 4); t.target = out; return true;
     }
     if (t.kind == 5) {
+        // v1.36: GPU MatchingDeviceId is NEVER spoofed. EAC maps raw PCIe ECAM (ACPI MCFG) and reads the real
+        // VEN/DEV/SUBSYS/REV from hardware config space; a rewritten registry/RAM tuple disagrees with silicon.
+        t.target = t.orig; return true;
+    }
+    if (t.kind == 6) {
+        // v1.36: NIC class PermanentAddress -> the spoofed runtime MAC chosen for this adapter GUID (12 hex chars).
         std::wstring w((const wchar_t*)t.orig.data(), t.orig.size() / 2);
         while (!w.empty() && w.back() == 0) w.pop_back();
-        if (ids.gpus.empty()) return false;
-        std::wstring lw = w; for (auto& c : lw) c = (wchar_t)towlower(c);
-        size_t p = lw.find(L"subsys_");
-        if (p == std::wstring::npos || p + 15 > w.size()) return false;
-        const GpuTgt& g = ids.gpus[0];
-        wchar_t sub[16]; swprintf(sub, 16, L"%04X%04X", g.nSubSystem & 0xFFFF, g.nSubVendor & 0xFFFF);
-        for (int i = 0; i < 8; i++) w[p + 7 + i] = sub[i];
-        size_t rp = lw.find(L"&rev_");
-        if (rp != std::wstring::npos && rp + 7 <= w.size()) {
-            wchar_t rv[4]; swprintf(rv, 4, L"%02X", g.nRevision & 0xFF);
-            w[rp + 5] = rv[0]; w[rp + 6] = rv[1];
+        std::wstring nt = w;
+        bool plain = w.size() == 12;
+        for (auto c : w) if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F'))) plain = false;
+        if (plain) {
+            std::wstring guid; RegGetStr(t.path.c_str(), L"NetCfgInstanceId", guid);
+            std::string key = W2U(guid);
+            for (size_t i = 0; i < ids.macKey.size() && i < ids.macVal.size(); i++) {
+                if (ids.macKey[i] == key && ids.macVal[i].size() == 12) { nt = U2W(ids.macVal[i]); break; }
+            }
         }
-        std::vector<uint8_t> out((w.size() + 1) * 2, 0);
-        memcpy(out.data(), w.c_str(), w.size() * 2);
-        if (out == t.orig) return false;
+        std::vector<uint8_t> out((nt.size() + 1) * 2, 0);
+        memcpy(out.data(), nt.c_str(), nt.size() * 2);
         t.target = out; return true;
     }
     return false;
@@ -271,6 +300,7 @@ static bool EnsureProfile(Prof& pr, bool& created) {
             SaveProfile(pr);
         }
         if (!pr.telKnown) { EnsureTelCaptured(pr); SaveProfile(pr); }
+        EnsureNicPermCaptured(pr);
         if (!pr.targets.valid) { EnsureTargets(pr); SaveProfile(pr); }
         return true;
     }
@@ -320,6 +350,60 @@ static bool PatchRegistrySmbios(const SmbTargets& tg, bool& uuidOk, bool& serOk)
     std::vector<uint8_t> rb; if (!RegGetBin(kRegSmb, L"SMBiosData", rb) || rb != nv) return false;
     uuidOk = ar.uuid; serOk = ar.t1;
     return true;
+}
+
+// ---------------- v1.36: HKLM\HARDWARE\DeviceMap\Scsi Identifier mirror ----------------
+// EAC reads \Registry\Machine\Hardware\DeviceMap\Scsi\Scsi Port 0\Scsi Bus 0\Target Id 0\Logical Unit Id 0\Identifier
+// inside ring 0 and compares it with the storage query. Align it to the same spoofed disk serial (volatile hive).
+static void DevMapCollectKeys(HKEY parent, const std::wstring& rel, int depth, std::vector<std::wstring>& out) {
+    if (depth > 6) return;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(parent, rel.empty() ? nullptr : rel.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) return;
+    wchar_t buf[512]; DWORD sz = sizeof(buf), type = 0;
+    LONG q = RegQueryValueExW(hk, L"Identifier", nullptr, &type, (LPBYTE)buf, &sz);
+    if (q == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && !rel.empty()) out.push_back(rel);
+    RegCloseKey(hk);
+    HKEY rk = nullptr;
+    if (RegOpenKeyExW(parent, rel.empty() ? nullptr : rel.c_str(), 0, KEY_READ, &rk) != ERROR_SUCCESS) return;
+    for (DWORD i = 0; i < 128; i++) {
+        wchar_t sub[256]; DWORD sl = 256;
+        if (RegEnumKeyExW(rk, i, sub, &sl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        DevMapCollectKeys(parent, rel.empty() ? std::wstring(sub) : rel + L"\\" + sub, depth + 1, out);
+    }
+    RegCloseKey(rk);
+}
+struct DevMapSync { int changed = 0, already = 0, other = 0, failed = 0; std::wstring detail; };
+static DevMapSync SyncDeviceMapScsi(const std::vector<DiskTgt>& disks, bool toSpoof) {
+    DevMapSync r;
+    if (disks.empty()) return r;
+    std::vector<std::wstring> keys;
+    DevMapCollectKeys(HKEY_LOCAL_MACHINE, kRegScsiMap, 0, keys);
+    for (auto& k : keys) {
+        std::wstring cur;
+        if (!RegGetStr(k.c_str(), L"Identifier", cur)) continue;
+        std::string curN = NormSerial(W2U(cur));
+        if (curN.empty()) continue;
+        const DiskTgt* hit = nullptr; bool isOrig = false, isSpoof = false;
+        for (auto& d : disks) {
+            std::string on = NormSerial(W2U(d.orig)), sn = NormSerial(W2U(d.spoof));
+            if (!on.empty() && curN == on) { hit = &d; isOrig = true; break; }
+            if (!sn.empty() && curN == sn) { hit = &d; isSpoof = true; break; }
+        }
+        if (!hit) { r.other++; continue; }
+        const std::wstring& target = toSpoof ? hit->spoof : hit->orig;
+        bool atTarget = toSpoof ? isSpoof : isOrig;
+        if (atTarget) { r.already++; continue; }
+        bool wok = RegSetStr(k.c_str(), L"Identifier", target);
+        std::wstring back; bool rb = wok && RegGetStr(k.c_str(), L"Identifier", back);
+        if (rb && NormSerial(W2U(back)) == NormSerial(W2U(target))) {
+            r.changed++;
+            r.detail += (r.detail.empty() ? L"" : L" | ") + cur + L" \u2192 " + target;
+        } else {
+            r.failed++;
+            r.detail += (r.detail.empty() ? L"" : L" | ") + std::wstring(L"write failed (") + std::to_wstring(GetLastError()) + L")";
+        }
+    }
+    return r;
 }
 
 static std::wstring WmiUuidNorm(const std::string& s) { return U2W(UpperA(TrimSp(s))); }
@@ -438,8 +522,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         ui->OnDetail(L"Physical Map   : unavailable");
         setL(L_DISK, ST_FAIL, L"kernel layer unavailable");
         ui->OnDetail(L"Disk Serial    : unavailable (kernel layer unavailable)");
-        setL(L_GPU, ST_FAIL, L"kernel layer unavailable");
-        ui->OnDetail(L"GPU Adapter ID : unavailable (kernel layer unavailable)");
+        setL(L_GPU, ST_NA, L"left real (ECAM-consistent)");
+        ui->OnDetail(L"GPU Adapter ID : left real \u2014 PCI identity unchanged (consistent with raw PCIe ECAM)");
     } else {
         ui->OnLog(L"kernel layer loaded");
         kaslrAttempted = true;
@@ -706,21 +790,14 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
             else { setL(L_VOL, ST_FAIL, std::to_wstring(failN) + L" of " + std::to_wstring(seen) + L" volumes failed"); ui->OnDetail(dd + (whyAll.empty() ? L"" : L"  (" + whyAll + L")")); }
         }
         Trace(L"vol end");
-        // GPU adapter PCI IDs (data-only: DXGKRNL FDO extension tuple, memory-resident)
-        Trace(L"gpu begin");
-        {
-            std::vector<GpuTgt> gt; int gok = 0, gfail = 0, gna = 0; std::wstring gdet, gwhy;
-            bool gran = false;
-            DIAG(L"gpu begin");
-            if (kaslrOk && !(g_skipMask & SKIP_GPU)) gran = DoGpuApply(kl, gt, gok, gfail, gna, gdet, gwhy, &prof.targets.gpus);
-            DIAG(L"gpu done ok=" + std::to_wstring(gok) + L" fail=" + std::to_wstring(gfail) + L" na=" + std::to_wstring(gna));
-            Trace(L"gpu done ok=%d fail=%d na=%d ran=%d", gok, gfail, gna, gran ? 1 : 0);
-            if (!kaslrOk) { setL(L_GPU, ST_FAIL, L"kernel base unresolved"); ui->OnDetail(L"GPU Adapter ID : unavailable (kernel base unresolved)"); }
-            else if (g_skipMask & SKIP_GPU) { setL(L_GPU, ST_NA, L"skipped (test)"); ui->OnDetail(L"GPU Adapter ID : skipped by SPUFME_SKIP"); }
-            else if (gna && gok == 0 && gfail == 0) { prof.gpus.clear(); prof.targets.gpus.clear(); setL(L_GPU, ST_NA, L"no hardware GPU adapter"); ui->OnDetail(L"GPU Adapter ID : " + gdet); }
-            else if (gran && gfail == 0 && gok > 0) { prof.gpus = gt; prof.targets.gpus = gt; setL(L_GPU, ST_PASS, std::to_wstring(gok) + L" adapter(s)"); ui->OnDetail(L"GPU Adapter ID : " + gdet + L"  (device IDs verified via query; registry/Enum PCI unchanged; clears on restart)"); ui->OnLog(L"GPU adapter IDs updated"); }
-            else { prof.gpus = gt; if (gok > 0 || gfail == 0) prof.targets.gpus = gt; setL(L_GPU, ST_FAIL, std::to_wstring(gfail) + L" adapter(s) failed"); ui->OnDetail(L"GPU Adapter ID : " + (gdet.empty() ? L"(none changed)" : gdet) + (gwhy.empty() ? L"" : L"  (" + gwhy + L")")); if (gok > 0) ui->OnLog(L"GPU adapter IDs partially updated"); }
-        }
+        // GPU adapter PCI IDs: v1.36 intentionally left real. EAC maps raw PCIe ECAM (ACPI MCFG) and reads
+        // VEN/DEV/SUBSYS/REV straight off the card; any RAM/registry tuple rewrite disagrees with silicon (100% mismatch).
+        // GPU VEN/DEV/SUBSYS/REV is a model ID, not a unit-unique HWID, so nothing is lost by keeping it real.
+        Trace(L"gpu left real");
+        DIAG(L"gpu left real");
+        prof.gpus.clear(); prof.targets.gpus.clear();
+        setL(L_GPU, ST_NA, L"left real (ECAM-consistent)");
+        ui->OnDetail(L"GPU Adapter ID : left real \u2014 PCI identity (VEN/DEV/SUBSYS/REV) unchanged so raw PCIe ECAM and registry/DXGI/NVAPI agree");
         Trace(L"gpu end");
         // MAC address (v1.34): runtime physical-RAM patch of physical adapters, verified through NDIS OIDs (clears on restart)
         Trace(L"mac begin");
@@ -728,6 +805,10 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         macRowSet = false;
         if (!(g_skipMask & SKIP_MAC)) {
             std::vector<MacAdapter> mas = EnumMacAdapters();
+            if (bootMode && mas.empty()) {
+                // v1.36: at boot the NIC driver may still be initialising - wait for a physical adapter before patching
+                for (int w = 0; w < 30 && mas.empty(); w++) { Sleep(2000); mas = EnumMacAdapters(); }
+            }
             if (mas.empty()) {
                 setL(L_MAC, ST_NA, L"no physical adapter");
                 ui->OnDetail(L"MAC Address    : no physical network adapter found (virtual adapters are not changed)");
@@ -795,6 +876,19 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         DIAG(L"unload done");
         Trace(L"unload end");
         ui->OnLog(L"kernel layer unloaded");
+    }
+
+    // v1.36: align HKLM\HARDWARE\DeviceMap\Scsi\...\Identifier with the spoofed disk serials (EAC reads this mirror in ring 0)
+    if (!res.kernelUnavailable && !diskTg.empty() && !(g_skipMask & SKIP_DISK)) {
+        DevMapSync dm = SyncDeviceMapScsi(diskTg, true);
+        Trace(L"devicemap scsi changed=%d already=%d other=%d failed=%d", dm.changed, dm.already, dm.other, dm.failed);
+        if (dm.changed || dm.failed) {
+            std::wstring dmd = L"DeviceMap Scsi  : " + std::to_wstring(dm.changed) + L" identifier(s) aligned to spoofed disk serial" +
+                (dm.failed ? (L", " + std::to_wstring(dm.failed) + L" failed") : L"");
+            if (!dm.detail.empty()) dmd += L"  (" + dm.detail + L")";
+            ui->OnDetail(dmd);
+            if (dm.changed) ui->OnLog(L"device-map disk identifier aligned");
+        }
     }
 
     // ---------- registry SMBIOS mirror ----------
@@ -938,14 +1032,26 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
             DWORD eChw = 0; r6 = SetStrWithFix(kRegSysInfo, L"ComputerHardwareId", chwNew, &eChw);
             std::wstring back; r6 = r6 && RegGetStr(kRegSysInfo, L"ComputerHardwareId", back) && back == chwNew;
         }
-        bool r7 = true; int telChanged = 0, telFail = 0;
+        bool r7 = true; int telChanged = 0, telFail = 0, telSame = 0, nicReg = 0, gpuRestored = 0;
         for (auto& t : prof.telTgts) {
             if (!t.present) continue;
+            DWORD ty = 0; std::vector<uint8_t> cur, back;
+            if (t.kind == 5) {
+                // v1.36: GPU MatchingDeviceId is kept real (raw PCIe ECAM reads the real silicon IDs)
+                bool have = RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, cur);
+                t.target = t.orig;
+                if (have && cur == t.orig) continue;
+                bool wok = RegWriteRaw(t.hkcu, t.path.c_str(), t.name.c_str(), t.regType, t.orig);
+                bool rb = wok && RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, back) && back == t.orig;
+                if (rb) gpuRestored++; else { telFail++; r7 = false; }
+                continue;
+            }
             if (!TelMintTarget(t, prof.targets)) { telFail++; r7 = false; continue; }
+            bool hadCur = RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, cur);
+            if (hadCur && cur == t.target) { telSame++; continue; }
             bool wok = RegWriteRaw(t.hkcu, t.path.c_str(), t.name.c_str(), t.regType, t.target);
-            DWORD ty = 0; std::vector<uint8_t> back;
             bool rb = wok && RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, back) && back == t.target;
-            if (rb) telChanged++; else { telFail++; r7 = false; }
+            if (rb) { telChanged++; if (t.kind == 6) nicReg++; } else { telFail++; r7 = false; }
         }
         bool pass = r1 && r2 && r3 && r4 && r5 && r6 && r7 && wSus && wDp && wDp4 && wNames;
         std::wstring d = L"Registry ID    : MachineGuid " + prof.origMachineGuid + L" \u2192 " + tg.machineGuid +
@@ -958,7 +1064,12 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         if (prof.origDp4Present) d += L" | DigitalProductId4 \u2192 random";
         if (!prof.origNames.empty()) d += L" | ComputerName " + prof.origNames[0].val + L" \u2192 " + lastName;
         if (prof.chwKnown && prof.origChwPresent) d += L" | ComputerHardwareId " + prof.origChw + L" \u2192 " + chwNew;
-        if (telChanged + telFail > 0) d += L" | Telemetry/PnP IDs " + std::to_wstring(telChanged) + L" changed" + (telFail ? (L", " + std::to_wstring(telFail) + L" failed") : L"");
+        if (telChanged + telFail > 0) {
+            d += L" | Telemetry/PnP IDs " + std::to_wstring(telChanged) + L" changed";
+            if (nicReg > 0) d += L" (NIC class PermanentAddress " + std::to_wstring(nicReg) + L")";
+            if (telFail) d += L", " + std::to_wstring(telFail) + L" failed";
+        }
+        if (gpuRestored > 0) d += L" | GPU MatchingDeviceId restored to real (ECAM-consistent)";
         if (pass) { setL(L_REG, ST_PASS, L"MachineGuid " + tg.machineGuid.substr(0, 8) + L"\u2026"); ui->OnDetail(d); }
         else {
             std::wstring g1, g2, g3, g4, g5;
@@ -1047,6 +1158,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     }
 
     // ---------- persist per-run targets ----------
+    prof.gpus.clear(); prof.targets.gpus.clear();   // v1.36: GPU PCI identity is never spoofed (ECAM-consistent)
     prof.applied = true;
     prof.lastUuid = tg.uuidStr; prof.lastUuidHex = HexStr(tg.smb.uuid, 16);
     prof.lastT1Ser = tg.smb.t1ser; prof.lastT1Sku = tg.smb.t1sku; prof.lastT2Ser = tg.smb.t2ser; prof.lastT4Ser = tg.smb.t4ser;
@@ -1299,17 +1411,23 @@ static int DoVerify(UiSink* ui) {
         if (!prof.lastComputerName.empty()) { for (auto& nv : prof.origNames) { std::wstring g; if (!RegGetStr(nv.path.c_str(), nv.name.c_str(), g) || g != prof.lastComputerName) nameOk = false; } }
         bool chwOk = true;
         { std::wstring gc; if (prof.chwKnown && prof.origChwPresent) chwOk = RegGetStr(kRegSysInfo, L"ComputerHardwareId", gc) && gc == prof.chwTarget; }
-        bool telOk = true; int telN = 0;
+        bool telOk = true; int telN = 0, gpuN = 0;
         for (auto& t : prof.telTgts) {
-            if (!t.present) continue; telN++;
+            if (!t.present) continue;
             DWORD ty = 0; std::vector<uint8_t> back;
+            if (t.kind == 5) {   // GPU MatchingDeviceId must stay real (ECAM-consistent)
+                gpuN++;
+                if (!RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, back) || back != t.orig) telOk = false;
+                continue;
+            }
+            telN++;
             if (t.target.empty() || !RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, back) || back != t.target) telOk = false;
         }
         bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid && chwOk && telOk && susOk && dpOk && dp4Ok && nameOk;
         st[L_REG] = pass ? ST_PASS : ST_FAIL;
         prv[L_REG] = pass ? L"MachineGuid " + prof.lastMachineGuid.substr(0, 8) + L"\u2026" : L"mismatch";
         det[L_REG] = L"Registry ID    : MachineGuid '" + g1 + L"' expected '" + prof.lastMachineGuid + L"' | ProductId '" + g2 + L"' expected '" + prof.lastProductId +
-            L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'" + ((prof.chwKnown && prof.origChwPresent) ? (L" | ComputerHardwareId expected '" + prof.chwTarget + L"' " + (chwOk ? L"(spoofed)" : L"(mismatch)")) : L"") + (telN ? (L" | Telemetry/PnP IDs " + std::wstring(telOk ? L"spoofed" : L"mismatch") + L" (" + std::to_wstring(telN) + L")") : L"");
+            L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'" + ((prof.chwKnown && prof.origChwPresent) ? (L" | ComputerHardwareId expected '" + prof.chwTarget + L"' " + (chwOk ? L"(spoofed)" : L"(mismatch)")) : L"") + (telN ? (L" | Telemetry/PnP IDs " + std::wstring(telOk ? L"verified" : L"mismatch") + L" (" + std::to_wstring(telN) + L")") : L"") + (gpuN ? (L" | GPU MatchingDeviceId real (ECAM-consistent)") : L"");
     }
     // TPM (v1.27: hiding is opt-in, default = left enabled)
     {
@@ -1345,10 +1463,10 @@ static int DoVerify(UiSink* ui) {
             bool ok = applied && all; st[L_EXTRA] = ok ? ST_PASS : ST_FAIL; prv[L_EXTRA] = ok ? L"EDID serial spoofed" : L"not spoofed"; det[L_EXTRA] = d;
         }
     }
-    // GPU Adapter ID
+    // GPU Adapter ID (v1.36: intentionally left real so raw PCIe ECAM and registry/DXGI/NVAPI agree)
     {
-        if (prof.gpus.empty()) { st[L_GPU] = ST_NA; prv[L_GPU] = L"no recorded GPU targets"; det[L_GPU] = L"GPU Adapter ID : no recorded GPU targets"; }
-        else { std::wstring d; bool ok = VerifyGpu(prof.gpus, d); bool pass = applied && ok; st[L_GPU] = pass ? ST_PASS : ST_FAIL; prv[L_GPU] = pass ? L"adapter IDs spoofed" : L"not spoofed"; det[L_GPU] = d; }
+        st[L_GPU] = ST_NA; prv[L_GPU] = L"left real (ECAM-consistent)";
+        det[L_GPU] = L"GPU Adapter ID : left real \u2014 PCI identity not modified (raw PCIe ECAM and registry/DXGI/NVAPI agree)";
     }
     // Mounted Volume ID
     {
@@ -1456,6 +1574,14 @@ static int DoRevert(UiSink* ui) {
         bool good = ok && rb && got == prof.origSmbiosReg; good ? pass++ : fail++;
         ui->OnDetail(L"Restore SMBIOS registry data: " + std::to_wstring(prof.origSmbiosReg.size()) + L" bytes  (" + (good ? L"restored" : L"failed") + L")");
     } else ui->OnDetail(L"Restore SMBIOS registry data: no original saved \u2014 skipped");
+    // v1.36: restore HKLM\HARDWARE\DeviceMap\Scsi\...\Identifier to the original disk serials
+    {
+        DevMapSync dm = SyncDeviceMapScsi(prof.lastDisks, false);
+        if (dm.changed + dm.already + dm.failed > 0) {
+            bool good = dm.failed == 0; good ? pass++ : fail++;
+            ui->OnDetail(L"Restore DeviceMap\\Scsi Identifier: " + std::to_wstring(dm.changed) + L" restored" + (dm.failed ? (L", " + std::to_wstring(dm.failed) + L" failed") : L"") + L"  (" + (good ? L"restored" : L"failed") + L")");
+        } else ui->OnDetail(L"Restore DeviceMap\\Scsi Identifier: no matching value");
+    }
     // --- v20: Windows session IDs / names / monitor EDIDs ---
     for (auto& nv : prof.origNames) chkStr(nv.name.c_str(), nv.path.c_str(), nv.name.c_str(), nv.val);
     if (prof.origSusClientIdPresent) chkStr(L"SusClientId", kRegWu, L"SusClientId", prof.origSusClientId);
@@ -1491,7 +1617,8 @@ static int DoRevert(UiSink* ui) {
         if (uok + ufail == 0) ui->OnDetail(L"Restore USB Serial: nothing to restore");
         else { size_t p = 0; while (p <= udet.size()) { size_t e = udet.find(L'\n', p); if (e == std::wstring::npos) e = udet.size(); if (e > p) ui->OnDetail(udet.substr(p, e - p)); if (e == udet.size()) break; p = e + 1; } }
     }
-    if (!prof.gpus.empty()) ui->OnDetail(L"Restore GPU Adapter ID: memory-resident, cleared on restart");
+    if (!prof.gpus.empty() || !prof.targets.gpus.empty()) ui->OnDetail(L"Restore GPU Adapter ID: legacy tuple target cleared (GPU PCI identity left real)");
+    prof.gpus.clear(); prof.targets.gpus.clear();
     RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 15000);
     ui->OnLog(L"persistent values restored: " + std::to_wstring(pass) + L"/" + std::to_wstring(pass + fail));
     if (!touched.empty()) { ui->OnLog(L"restarting network adapters"); RestartAdaptersForKeys(touched, 4000); }

@@ -536,6 +536,13 @@ static const wchar_t* kRegGpu = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d
 static const wchar_t* kRegTpm = L"SYSTEM\\CurrentControlSet\\Services\\TPM";
 static const wchar_t* kRegSmb = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
 static const wchar_t* kRegSysInfo = L"SYSTEM\\CurrentControlSet\\Control\\SystemInformation";
+// v1.36: EAC persistence traces + raw-hardware consistency mirrors (Dec-2026 EAC teardown)
+static const wchar_t* kRegEacWow = L"SOFTWARE\\Wow6432Node\\EasyAntiCheat_EOS";
+static const wchar_t* kRegEacWow64 = L"SOFTWARE\\EasyAntiCheat_EOS";
+static const wchar_t* kRegEacSvc = L"SYSTEM\\CurrentControlSet\\Services\\EasyAntiCheat_EOS";
+static const wchar_t* kRegEacAttest = L"SYSTEM\\CurrentControlSet\\Services\\EasyAntiCheat_EOS\\Attestation";
+static const wchar_t* kRegTpmQuote = L"SYSTEM\\CurrentControlSet\\Services\\Tpm\\PlatformQuoteKeys";
+static const wchar_t* kRegScsiMap = L"HARDWARE\\DeviceMap\\Scsi";
 static const wchar_t* kTaskName = L"WinDiagHostBoot";
 static const wchar_t* kResetTaskName = L"WinDiagHostReset";
 static const wchar_t* kJobTaskName = L"WinDiagHostJob";
@@ -599,10 +606,10 @@ static std::wstring RedactLogLine(const std::wstring& in) {
 }
 static void TraceReset() {
     CreateSecureDataDir();
-    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.35  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.36  " + LogStamp()) + "\r\n", true);
 }
 static void DeskLogReset() {
-    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.35  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.36  " + LogStamp()) + "\r\n", true);
 }
 static void Trace(const wchar_t* fmt, ...) {
     wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
@@ -656,7 +663,8 @@ struct TelTgt {
     bool hkcu = false;
     std::wstring path, name;
     uint32_t regType = 0;
-    int kind = 0;          // 0 string randomize, 1 binary random, 2 dword time, 5 custom string (GPU MatchingDeviceId)
+    int kind = 0;          // 0 string randomize, 1 binary random, 2 dword time, 5 GPU MatchingDeviceId (kept real, ECAM-consistent),
+                           // 6 NIC class PermanentAddress (mirrors the runtime MAC target; v1.36)
     bool present = false;
     std::vector<uint8_t> orig, target;
 };
