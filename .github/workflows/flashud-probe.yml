@@ -95,6 +95,7 @@ jobs:
           $reboot = $false
           $oku = [Fl]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, "ROOT\FlashUDTest", $inf, 1, [ref]$reboot)
           Post "flashud_probe UpdateDriver ok=$oku err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error()) reboot=$reboot"
+          try { Get-Content "$env:WINDIR\INF\setupapi.dev.log" -Tail 25 -ErrorAction SilentlyContinue | ForEach-Object { $l = ($_ -replace '\s+',' ').Trim(); if ($l) { Post ("flashud_probe inf: " + $l.Substring(0, [Math]::Min(200, $l.Length))) } } } catch {}
           Start-Sleep -Seconds 2
           $svc = Get-Service -Name flashudprb -ErrorAction SilentlyContinue
           Post "flashud_probe service flashudprb status=$(if ($svc) { $svc.Status } else { 'missing' })"
