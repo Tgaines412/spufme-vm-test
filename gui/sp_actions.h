@@ -154,6 +154,111 @@ static std::vector<MacAdapter> EnumMacAdapters() {
     return out;
 }
 
+
+// ---------------- v1.35: telemetry / PnP registry value spoof (generic, HKCU/HKLM) ----------------
+static bool RegReadRaw(bool hkcu, const wchar_t* path, const wchar_t* name, DWORD& type, std::vector<uint8_t>& data) {
+    HKEY root = hkcu ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE, hk = nullptr;
+    if (RegOpenKeyExW(root, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    DWORD sz = 0, ty = 0;
+    LONG r = RegQueryValueExW(hk, name, nullptr, &ty, nullptr, &sz);
+    if (r != ERROR_SUCCESS) { RegCloseKey(hk); return false; }
+    data.resize(sz);
+    r = RegQueryValueExW(hk, name, nullptr, &ty, data.data(), &sz);
+    RegCloseKey(hk);
+    if (r != ERROR_SUCCESS) return false;
+    data.resize(sz); type = ty; return true;
+}
+static bool RegWriteRaw(bool hkcu, const wchar_t* path, const wchar_t* name, DWORD type, const std::vector<uint8_t>& data) {
+    HKEY root = hkcu ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE, hk = nullptr;
+    if (RegCreateKeyExW(root, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) return false;
+    LONG r = RegSetValueExW(hk, name, 0, type, data.empty() ? nullptr : data.data(), (DWORD)data.size());
+    RegCloseKey(hk);
+    return r == ERROR_SUCCESS;
+}
+struct TelDef { bool hkcu; const wchar_t* path; const wchar_t* name; int kind; };
+static const TelDef kTelDefs[] = {
+    { false, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"InstallDate", 2 },
+    { false, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"InstallationID", -1 },
+    { true,  L"Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo", L"Id", -1 },
+    { false, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CDP", L"DeviceId", -1 },
+    { true,  L"Software\\Microsoft\\Windows\\CurrentVersion\\CDP", L"DeviceId", -1 },
+    { false, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PushNotifications", L"DeviceId", -1 },
+    { true,  L"Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications", L"DeviceId", -1 },
+    { false, L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000", L"HardwareInformation.MatchingDeviceId", 5 },
+    { false, L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0001", L"HardwareInformation.MatchingDeviceId", 5 },
+    { false, L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0002", L"HardwareInformation.MatchingDeviceId", 5 },
+};
+static void EnsureTelCaptured(Prof& pr) {
+    if (pr.telKnown) return;
+    pr.telTgts.clear();
+    for (auto& d : kTelDefs) {
+        TelTgt t; t.hkcu = d.hkcu; t.path = d.path; t.name = d.name;
+        DWORD ty = 0; std::vector<uint8_t> data;
+        if (!RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, data)) { t.present = false; continue; }
+        t.present = true; t.regType = ty; t.orig = data;
+        if (d.kind >= 0) t.kind = d.kind;
+        else if (ty == REG_SZ || ty == REG_EXPAND_SZ) t.kind = 0;
+        else if (ty == REG_DWORD) t.kind = 2;
+        else t.kind = 1;
+        pr.telTgts.push_back(t);
+    }
+    pr.telKnown = true;
+}
+static bool TelMintTarget(TelTgt& t, const TargetSet& ids) {
+    if (!t.present) return true;
+    if (!t.target.empty()) return true;
+    if (t.kind == 0) {
+        std::wstring w((const wchar_t*)t.orig.data(), t.orig.size() / 2);
+        while (!w.empty() && w.back() == 0) w.pop_back();
+        if (w.empty()) return false;
+        std::wstring nt = w;
+        for (int k = 0; k < 8 && nt == w; k++) nt = U2W(RandomizeLike(W2U(w)));
+        if (nt == w) return false;
+        std::vector<uint8_t> out((nt.size() + 1) * 2, 0);
+        memcpy(out.data(), nt.c_str(), nt.size() * 2);
+        t.target = out; return true;
+    }
+    if (t.kind == 1) {
+        if (t.orig.empty()) return false;
+        std::vector<uint8_t> out(t.orig.size()); RandFill(out.data(), out.size());
+        if (out == t.orig) out[0] ^= 0x5A;
+        t.target = out; return true;
+    }
+    if (t.kind == 2) {
+        if (t.orig.size() != 4) return false;
+        uint32_t v = 0; memcpy(&v, t.orig.data(), 4); uint32_t nv = v;
+        for (int k = 0; k < 16 && nv == v; k++) {
+            if (v >= 1500000000u && v <= 1900000000u) {
+                uint8_t r[4]; RandFill(r, 4); uint32_t rv = 0; memcpy(&rv, r, 4);
+                uint32_t span = 300u * 86400u; uint32_t off = 86400u + (rv % span);
+                nv = (v > 1700000000u + 0) ? (v > off ? v - off : v + off) : v + off;
+            } else { uint8_t r[4]; RandFill(r, 4); memcpy(&nv, r, 4); }
+        }
+        std::vector<uint8_t> out(4); memcpy(out.data(), &nv, 4); t.target = out; return true;
+    }
+    if (t.kind == 5) {
+        std::wstring w((const wchar_t*)t.orig.data(), t.orig.size() / 2);
+        while (!w.empty() && w.back() == 0) w.pop_back();
+        if (ids.gpus.empty()) return false;
+        std::wstring lw = w; for (auto& c : lw) c = (wchar_t)towlower(c);
+        size_t p = lw.find(L"subsys_");
+        if (p == std::wstring::npos || p + 15 > w.size()) return false;
+        const GpuTgt& g = ids.gpus[0];
+        wchar_t sub[16]; swprintf(sub, 16, L"%04X%04X", g.nSubSystem & 0xFFFF, g.nSubVendor & 0xFFFF);
+        for (int i = 0; i < 8; i++) w[p + 7 + i] = sub[i];
+        size_t rp = lw.find(L"&rev_");
+        if (rp != std::wstring::npos && rp + 7 <= w.size()) {
+            wchar_t rv[4]; swprintf(rv, 4, L"%02X", g.nRevision & 0xFF);
+            w[rp + 5] = rv[0]; w[rp + 6] = rv[1];
+        }
+        std::vector<uint8_t> out((w.size() + 1) * 2, 0);
+        memcpy(out.data(), w.c_str(), w.size() * 2);
+        if (out == t.orig) return false;
+        t.target = out; return true;
+    }
+    return false;
+}
+
 static bool EnsureProfile(Prof& pr, bool& created) {
     created = false;
     if (LoadProfile(pr)) {
@@ -163,6 +268,7 @@ static bool EnsureProfile(Prof& pr, bool& created) {
             pr.chwKnown = true;
             SaveProfile(pr);
         }
+        if (!pr.telKnown) { EnsureTelCaptured(pr); SaveProfile(pr); }
         if (!pr.targets.valid) { EnsureTargets(pr); SaveProfile(pr); }
         return true;
     }
@@ -185,6 +291,7 @@ static bool EnsureProfile(Prof& pr, bool& created) {
     pr.edids = EnumEdids();
     pr.origChwPresent = RegGetStr(kRegSysInfo, L"ComputerHardwareId", pr.origChw);
     pr.chwKnown = true;
+    EnsureTelCaptured(pr);
     pr.version = 3;
     EnsureTargets(pr);
     CreateSecureDataDir();
@@ -829,7 +936,16 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
             DWORD eChw = 0; r6 = SetStrWithFix(kRegSysInfo, L"ComputerHardwareId", chwNew, &eChw);
             std::wstring back; r6 = r6 && RegGetStr(kRegSysInfo, L"ComputerHardwareId", back) && back == chwNew;
         }
-        bool pass = r1 && r2 && r3 && r4 && r5 && r6 && wSus && wDp && wDp4 && wNames;
+        bool r7 = true; int telChanged = 0, telFail = 0;
+        for (auto& t : prof.telTgts) {
+            if (!t.present) continue;
+            if (!TelMintTarget(t, prof.targets)) { telFail++; r7 = false; continue; }
+            bool wok = RegWriteRaw(t.hkcu, t.path.c_str(), t.name.c_str(), t.regType, t.target);
+            DWORD ty = 0; std::vector<uint8_t> back;
+            bool rb = wok && RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, back) && back == t.target;
+            if (rb) telChanged++; else { telFail++; r7 = false; }
+        }
+        bool pass = r1 && r2 && r3 && r4 && r5 && r6 && r7 && wSus && wDp && wDp4 && wNames;
         std::wstring d = L"Registry ID    : MachineGuid " + prof.origMachineGuid + L" \u2192 " + tg.machineGuid +
             L" | ProductId " + prof.origProductId + L" \u2192 " + tg.productId +
             L" | HwProfileGuid " + prof.origHwProfileGuid + L" \u2192 " + tg.hwProfileGuid +
@@ -840,6 +956,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         if (prof.origDp4Present) d += L" | DigitalProductId4 \u2192 random";
         if (!prof.origNames.empty()) d += L" | ComputerName " + prof.origNames[0].val + L" \u2192 " + lastName;
         if (prof.chwKnown && prof.origChwPresent) d += L" | ComputerHardwareId " + prof.origChw + L" \u2192 " + chwNew;
+        if (telChanged + telFail > 0) d += L" | Telemetry/PnP IDs " + std::to_wstring(telChanged) + L" changed" + (telFail ? (L", " + std::to_wstring(telFail) + L" failed") : L"");
         if (pass) { setL(L_REG, ST_PASS, L"MachineGuid " + tg.machineGuid.substr(0, 8) + L"\u2026"); ui->OnDetail(d); }
         else {
             std::wstring g1, g2, g3, g4, g5;
@@ -1180,11 +1297,17 @@ static int DoVerify(UiSink* ui) {
         if (!prof.lastComputerName.empty()) { for (auto& nv : prof.origNames) { std::wstring g; if (!RegGetStr(nv.path.c_str(), nv.name.c_str(), g) || g != prof.lastComputerName) nameOk = false; } }
         bool chwOk = true;
         { std::wstring gc; if (prof.chwKnown && prof.origChwPresent) chwOk = RegGetStr(kRegSysInfo, L"ComputerHardwareId", gc) && gc == prof.chwTarget; }
-        bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid && chwOk && susOk && dpOk && dp4Ok && nameOk;
+        bool telOk = true; int telN = 0;
+        for (auto& t : prof.telTgts) {
+            if (!t.present) continue; telN++;
+            DWORD ty = 0; std::vector<uint8_t> back;
+            if (t.target.empty() || !RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, back) || back != t.target) telOk = false;
+        }
+        bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid && chwOk && telOk && susOk && dpOk && dp4Ok && nameOk;
         st[L_REG] = pass ? ST_PASS : ST_FAIL;
         prv[L_REG] = pass ? L"MachineGuid " + prof.lastMachineGuid.substr(0, 8) + L"\u2026" : L"mismatch";
         det[L_REG] = L"Registry ID    : MachineGuid '" + g1 + L"' expected '" + prof.lastMachineGuid + L"' | ProductId '" + g2 + L"' expected '" + prof.lastProductId +
-            L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'" + ((prof.chwKnown && prof.origChwPresent) ? (L" | ComputerHardwareId expected '" + prof.chwTarget + L"' " + (chwOk ? L"(spoofed)" : L"(mismatch)")) : L"");
+            L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'" + ((prof.chwKnown && prof.origChwPresent) ? (L" | ComputerHardwareId expected '" + prof.chwTarget + L"' " + (chwOk ? L"(spoofed)" : L"(mismatch)")) : L"") + (telN ? (L" | Telemetry/PnP IDs " + std::wstring(telOk ? L"spoofed" : L"mismatch") + L" (" + std::to_wstring(telN) + L")") : L"");
     }
     // TPM (v1.27: hiding is opt-in, default = left enabled)
     {
@@ -1277,6 +1400,14 @@ static int DoRevert(UiSink* ui) {
     if (!prof.origHwProfileGuid.empty()) chkStr(L"HwProfileGuid", kRegHp, L"HwProfileGuid", prof.origHwProfileGuid);
     if (!prof.origMachineId.empty()) chkStr(L"MachineId", kRegMi, L"MachineId", prof.origMachineId);
     if (prof.origChwPresent) chkStr(L"ComputerHardwareId", kRegSysInfo, L"ComputerHardwareId", prof.origChw);
+    for (auto& t : prof.telTgts) {
+        if (!t.present) continue;
+        bool wok = RegWriteRaw(t.hkcu, t.path.c_str(), t.name.c_str(), t.regType, t.orig);
+        DWORD ty = 0; std::vector<uint8_t> back;
+        bool good = wok && RegReadRaw(t.hkcu, t.path.c_str(), t.name.c_str(), ty, back) && back == t.orig;
+        good ? pass++ : fail++;
+        ui->OnDetail(std::wstring(L"Restore ") + t.name + L": " + (good ? L"restored" : L"failed"));
+    }
     if (prof.origTpmPresent) {
         DWORD cur = 0; bool had = RegGetDword(kRegTpm, L"Start", cur);
         if (had && cur == prof.origTpmStart) ui->OnDetail(L"Restore TPM.Start: already " + std::to_wstring(prof.origTpmStart) + L"  (nothing to restore)");
@@ -1398,6 +1529,7 @@ static RotateResult DoRotateIdentity(UiSink* ui, bool reapply, bool interactive 
     if (haveProf && LoadProfileFile(kProfPath, prof)) {
         prof.targets = TargetSet{};                      // clear identity; orig* untouched
         prof.chwTarget.clear();
+        for (auto& t : prof.telTgts) t.target.clear();
         // keep lastSmbTable: it is the table still present in firmware/RAM this session, so the next Apply can
         // recognise and overwrite it with the new identity (after a reboot the firmware table is the original again)
         prof.version = 3;

@@ -599,10 +599,10 @@ static std::wstring RedactLogLine(const std::wstring& in) {
 }
 static void TraceReset() {
     CreateSecureDataDir();
-    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.34  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.35  " + LogStamp()) + "\r\n", true);
 }
 static void DeskLogReset() {
-    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.34  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.35  " + LogStamp()) + "\r\n", true);
 }
 static void Trace(const wchar_t* fmt, ...) {
     wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
@@ -651,6 +651,16 @@ struct TargetSet {
     std::vector<std::string> macKey, macVal;   // v1.34: adapter GUID -> runtime spoofed MAC (12 hex chars)
 };
 
+// v1.35: generic registry value target (telemetry IDs, PnP HardwareInformation values)
+struct TelTgt {
+    bool hkcu = false;
+    std::wstring path, name;
+    uint32_t regType = 0;
+    int kind = 0;          // 0 string randomize, 1 binary random, 2 dword time, 5 custom string (GPU MatchingDeviceId)
+    bool present = false;
+    std::vector<uint8_t> orig, target;
+};
+
 struct Prof {
     uint32_t version = 3;
     std::wstring origMachineGuid, origProductId, origHwProfileGuid, origMachineId, origAdapterUuid;
@@ -689,6 +699,9 @@ struct Prof {
     bool chwKnown = false;             // ComputerHardwareId block present in the profile
     bool origChwPresent = false; std::wstring origChw;
     std::wstring chwTarget;            // spoofed ComputerHardwareId (part of the saved identity)
+    // ---- v1.35 additions ----
+    bool telKnown = false;
+    std::vector<TelTgt> telTgts;
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -710,6 +723,8 @@ static const uint32_t kProfChwMagic = 0x31574843u;   // 'CHW1'
 static const uint32_t kProfChwEnd   = 0x31444E43u;   // 'CND1'
 static const uint32_t kProfMacMagic = 0x3143414Du;   // 'MAC1'
 static const uint32_t kProfMacEnd   = 0x31444E4Du;   // 'MND1'
+static const uint32_t kProfTelMagic = 0x314C4554u;   // 'TEL1'
+static const uint32_t kProfTelEnd   = 0x314E4554u;   // 'TNE1'
 static void PutStrVec(std::vector<uint8_t>& b, const std::vector<std::string>& v) {
     PutU32(b, (uint32_t)v.size()); for (auto& s : v) PutStr(b, s);
 }
@@ -827,6 +842,15 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     PutU32(b, kProfMacMagic);
     PutStrVec(b, pr.targets.macKey); PutStrVec(b, pr.targets.macVal);
     PutU32(b, kProfMacEnd);
+    // v1.35 optional block: telemetry / PnP registry value targets
+    PutU32(b, kProfTelMagic);
+    PutU32(b, (uint32_t)pr.telTgts.size());
+    for (auto& t : pr.telTgts) {
+        PutU32(b, t.hkcu ? 1 : 0); PutWStr(b, t.path); PutWStr(b, t.name);
+        PutU32(b, t.regType); PutU32(b, (uint32_t)t.kind); PutU32(b, t.present ? 1 : 0);
+        PutBytes(b, t.orig); PutBytes(b, t.target);
+    }
+    PutU32(b, kProfTelEnd);
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -916,6 +940,26 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
             bool endOk = r.ok && r.U32() == kProfMacEnd;
             if (r.ok && endOk && mk.size() == mv.size()) { pr.targets.macKey = mk; pr.targets.macVal = mv; }
             else { pr.targets.macKey.clear(); pr.targets.macVal.clear(); }
+            r.ok = true;
+        } else {
+            r.p = save;
+        }
+    }
+    // v1.35 optional block: telemetry / PnP registry value targets
+    if (r.ok && r.Rem() >= 4) {
+        size_t save = r.p;
+        if (r.U32() == kProfTelMagic) {
+            uint32_t n = r.U32(); std::vector<TelTgt> ts;
+            if (n > 256) r.ok = false;
+            for (uint32_t i = 0; i < n && r.ok; i++) {
+                TelTgt t; t.hkcu = r.U32() != 0; t.path = r.WStr(); t.name = r.WStr();
+                t.regType = r.U32(); t.kind = (int)r.U32(); t.present = r.U32() != 0;
+                t.orig = r.Bytes(); t.target = r.Bytes();
+                ts.push_back(t);
+            }
+            bool endOk = r.ok && r.U32() == kProfTelEnd;
+            if (r.ok && endOk) { pr.telKnown = true; pr.telTgts = ts; }
+            else { pr.telKnown = false; pr.telTgts.clear(); }
             r.ok = true; r.p = b.size();
         } else {
             r.p = save;

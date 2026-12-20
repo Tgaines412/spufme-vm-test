@@ -380,6 +380,107 @@ static int GcCleanRecentDocsReg() {
     return n;
 }
 
+
+static int GcClearShellBags() {
+    int n = 0;
+    for (const wchar_t* k : { L"Software\\Microsoft\\Windows\\Shell\\BagMRU", L"Software\\Microsoft\\Windows\\Shell\\Bags",
+                              L"Software\\Microsoft\\Windows\\ShellNoRoam\\BagMRU", L"Software\\Microsoft\\Windows\\ShellNoRoam\\Bags" })
+        if (RegDeleteTreeW(HKEY_CURRENT_USER, k) == ERROR_SUCCESS) n++;
+    return n;
+}
+static int GcCleanTimeline() {
+    wchar_t la[MAX_PATH] = L""; if (!GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH)) return 0;
+    int n = 0;
+    WIN32_FIND_DATAW fd{};
+    std::wstring base = std::wstring(la) + L"\\ConnectedDevicesPlatform";
+    HANDLE h = FindFirstFileW((base + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        n += GcDeletePatternInDir(base + L"\\" + fd.cFileName, L"ActivitiesCache.db*", false);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return n;
+}
+static int GcCleanDefenderHistory() {
+    int n = 0;
+    n += GcDeletePatternInDir(L"C:\\ProgramData\\Microsoft\\Windows Defender\\Scans\\History\\Service\\DetectionHistory", L"*", true);
+    return n;
+}
+static int GcCleanSearchIndex() {
+    std::wstring dir = L"C:\\ProgramData\\Microsoft\\Search\\Data\\Applications\\Windows";
+    if (!GcIsDir(dir)) return 0;
+    bool stopped = RunHidden(L"net stop WSearch", 20000);
+    if (!stopped) return 0;
+    int n = GcDeletePatternInDir(dir, L"Windows.edb*", false) + GcDeletePatternInDir(dir, L"*.edb", false);
+    RunHidden(L"net start WSearch", 20000);
+    return n;
+}
+static std::vector<std::wstring> GcCollectGameNames(const std::wstring& steam, const std::vector<std::wstring>& gameExes) {
+    std::vector<std::wstring> names;
+    if (!steam.empty()) {
+        std::wstring common = steam + L"\\steamapps\\common";
+        WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((common + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do { if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) names.push_back(fd.cFileName); } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    for (auto& e : gameExes) if (e.size() >= 4) names.push_back(e);
+    return names;
+}
+static int GcCleanGameUserData(const std::wstring& steam, const std::vector<std::wstring>& gameExes) {
+    int n = 0;
+    std::vector<std::wstring> names = GcCollectGameNames(steam, gameExes);
+    if (names.empty()) return 0;
+    wchar_t up[MAX_PATH] = L"", ad[MAX_PATH] = L"", la[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH); GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH); GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH);
+    std::vector<std::wstring> roots;
+    if (up[0]) { roots.push_back(std::wstring(up) + L"\\Documents"); roots.push_back(std::wstring(up) + L"\\Saved Games"); }
+    if (ad[0]) roots.push_back(std::wstring(ad));
+    if (la[0]) roots.push_back(std::wstring(la));
+    for (auto& r : roots) {
+        if (!GcIsDir(r)) continue;
+        WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((r + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        std::vector<std::wstring> matched;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            std::wstring lo = CleanLower(fd.cFileName);
+            for (auto& nm : names) if (CleanLower(nm) == lo) { matched.push_back(r + L"\\" + fd.cFileName); break; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        for (auto& gd : matched) {
+            n += GcDeletePatternInDir(gd, L"*.log", true);
+            n += GcDeletePatternInDir(gd, L"*.dmp", true);
+            for (const wchar_t* sub : { L"Logs", L"logs", L"Crashes", L"CrashReports", L"cache", L"Cache", L"Saved\\Logs", L"Saved\\Crashes" }) {
+                std::wstring sd = gd + L"\\" + sub;
+                if (GcIsDir(sd)) n += GcDeletePatternInDir(sd, L"*", true);
+            }
+        }
+    }
+    return n;
+}
+static int GcCleanGameRegKeys(const std::wstring& steam, const std::vector<std::wstring>& gameExes) {
+    int n = 0;
+    std::vector<std::wstring> names = GcCollectGameNames(steam, gameExes);
+    if (names.empty()) return 0;
+    HKEY sw = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &sw) != ERROR_SUCCESS) return 0;
+    std::vector<std::wstring> del;
+    for (DWORD i = 0; i < 1024; i++) {
+        wchar_t nm[256]; DWORD nl = 256;
+        LONG r = RegEnumKeyExW(sw, i, nm, &nl, nullptr, nullptr, nullptr, nullptr);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+        std::wstring lo = CleanLower(nm);
+        for (auto& gn : names) if (CleanLower(gn) == lo) { del.push_back(nm); break; }
+    }
+    RegCloseKey(sw);
+    for (auto& d : del) if (RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(L"Software\\") + d).c_str()) == ERROR_SUCCESS) n++;
+    return n;
+}
+
 // Pre-spoof cleanup: removes previous Steam-account traces, EAC/BattlEye/game logs, other launcher logs/caches,
 // crash dumps and Windows recent traces for launchers / anti-cheats / games.
 static CleanupResult RunPreSpoofTraceCleanup() {
@@ -433,8 +534,25 @@ static CleanupResult RunPreSpoofTraceCleanup() {
     if (rdoc) CleanItem(r, 0, L"Explorer RecentDocs history", rdoc); else CleanItem(r, 1, L"Explorer RecentDocs history");
     int wer = GcCleanWer(gameExes);
     if (wer) CleanItem(r, 0, L"Windows Error Reporting entries for launchers / anti-cheats / games", wer); else CleanItem(r, 1, L"Windows Error Reporting entries for launchers / anti-cheats / games");
+    int gd = GcCleanGameUserData(hasSteam ? steam : L"", gameExes);
+    if (gd) CleanItem(r, 0, L"Game log/crash/cache files in Documents / Saved Games / AppData", gd); else CleanItem(r, 1, L"Game log/crash/cache files in Documents / Saved Games / AppData");
+    int gr = GcCleanGameRegKeys(hasSteam ? steam : L"", gameExes);
+    if (gr) CleanItem(r, 0, L"Game settings keys under HKCU\\Software", gr); else CleanItem(r, 1, L"Game settings keys under HKCU\\Software");
+    int sb = GcClearShellBags();
+    if (sb) CleanItem(r, 0, L"ShellBags (BagMRU / Bags)", sb); else CleanItem(r, 1, L"ShellBags (BagMRU / Bags)");
+    int tl = GcCleanTimeline();
+    if (tl) CleanItem(r, 0, L"Windows Timeline cache (ActivitiesCache.db)", tl); else CleanItem(r, 1, L"Windows Timeline cache (ActivitiesCache.db)");
+    bool defDir = GcIsDir(L"C:\\ProgramData\\Microsoft\\Windows Defender\\Scans\\History\\Service\\DetectionHistory");
+    int df = GcCleanDefenderHistory();
+    if (df) CleanItem(r, 0, L"Defender scan history files", df); else if (defDir) CleanItem(r, 2, L"Defender scan history (access denied / tamper protected)", 0); else CleanItem(r, 1, L"Defender scan history files");
+    int si = GcCleanSearchIndex();
+    if (si) CleanItem(r, 0, L"Windows Search index database (WSearch reset)", si); else CleanItem(r, 1, L"Windows Search index database (WSearch reset)");
+    bool arpOk = RunHidden(L"netsh interface ip delete arpcache", 15000);
+    if (arpOk) CleanItem(r, 0, L"ARP cache flush", 1); else CleanItem(r, 1, L"ARP cache flush");
+    bool dnsOk = RunHidden(L"ipconfig /flushdns", 15000);
+    if (dnsOk) CleanItem(r, 0, L"DNS cache flush", 1); else CleanItem(r, 1, L"DNS cache flush");
+    CleanItem(r, 2, L"Stale Enum\\DISPLAY / Enum\\SCSI entries (not removed safely)", 0);
     CleanItem(r, 2, L"System/Application event logs (not removed safely)", 0);
     CleanItem(r, 2, L"Amcache application store (not removed safely)", 0);
-    CleanItem(r, 2, L"ShellBags and jump lists (not removed safely)", 0);
     return r;
 }
