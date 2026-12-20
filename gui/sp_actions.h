@@ -96,6 +96,64 @@ static void BuildRunTargets(const Prof& prof, SmbTargetSets& tg) {
     tg.digitalProductId = t.digitalProductId; tg.digitalProductId4 = t.digitalProductId4;
 }
 
+
+// ---------------- v1.34: runtime MAC layer helpers + SPUFME_SKIP test switches ----------------
+static int g_skipMask = 0;
+enum { SKIP_DISK = 1, SKIP_VOL = 2, SKIP_GPU = 4, SKIP_MAC = 8 };
+static void ParseSkipEnv() {
+    g_skipMask = 0;
+    wchar_t b[128] = L""; DWORD n = GetEnvironmentVariableW(L"SPUFME_SKIP", b, 128);
+    if (!n) return;
+    std::wstring s(b, n); for (auto& c : s) c = (wchar_t)towlower(c);
+    if (s.find(L"disk") != std::wstring::npos) g_skipMask |= SKIP_DISK;
+    if (s.find(L"vol") != std::wstring::npos) g_skipMask |= SKIP_VOL;
+    if (s.find(L"gpu") != std::wstring::npos) g_skipMask |= SKIP_GPU;
+    if (s.find(L"mac") != std::wstring::npos) g_skipMask |= SKIP_MAC;
+}
+
+static bool NdisQueryMacOid(const std::wstring& adapterName, uint32_t oid, uint8_t out[6]) {
+    if (adapterName.empty()) return false;
+    std::wstring dev = L"\\\\.\\" + adapterName;
+    HANDLE h = CreateFileW(dev.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    uint8_t buf[8] = {}; DWORD ret = 0;
+    BOOL ok = DeviceIoControl(h, 0x00170002u, (LPVOID)&oid, 4, buf, 6, &ret, nullptr);
+    CloseHandle(h);
+    if (!ok || ret < 6) return false;
+    memcpy(out, buf, 6);
+    return true;
+}
+static bool MacIsZero(const uint8_t m[6]) { for (int i = 0; i < 6; i++) if (m[i]) return false; return true; }
+static std::wstring MacToW(const uint8_t m[6]) { wchar_t b[24]; swprintf(b, 24, L"%02X-%02X-%02X-%02X-%02X-%02X", m[0], m[1], m[2], m[3], m[4], m[5]); return b; }
+struct MacAdapter { std::wstring guid, desc, name; uint8_t cur[6] = {}, perm[6] = {}; bool havePerm = false; };
+static bool MacDescVirtual(const std::wstring& d) {
+    std::wstring lo; for (auto c : d) lo.push_back((wchar_t)towlower(c));
+    for (const wchar_t* n : { L"virtual", L"hyper-v", L"vmware", L"virtualbox", L"vbox", L"tap-", L"wintun", L"loopback", L"pseudo",
+                              L"wan miniport", L"tunnel", L"bluetooth", L"npcap", L"kernel debug", L"teredo", L"isatap", L"6to4", L"mellanox" })
+        if (lo.find(n) != std::wstring::npos) return true;
+    return false;
+}
+static std::vector<MacAdapter> EnumMacAdapters() {
+    std::vector<MacAdapter> out;
+    ULONG sz = 0;
+    GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &sz);
+    if (!sz) return out;
+    std::vector<uint8_t> buf(sz);
+    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, (PIP_ADAPTER_ADDRESSES)buf.data(), &sz) != NO_ERROR) return out;
+    for (auto a = (PIP_ADAPTER_ADDRESSES)buf.data(); a; a = a->Next) {
+        if (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) continue;
+        if (a->PhysicalAddressLength != 6) continue;
+        MacAdapter m; m.guid = a->AdapterName ? U2W(std::string(a->AdapterName)) : L""; m.name = a->FriendlyName ? a->FriendlyName : L"";
+        m.desc = a->Description ? a->Description : L"";
+        if (m.guid.empty() || MacDescVirtual(m.desc)) continue;
+        memcpy(m.cur, a->PhysicalAddress, 6);
+        if (MacIsZero(m.cur)) continue;
+        m.havePerm = NdisQueryMacOid(m.guid, 0x01010101u, m.perm) && !MacIsZero(m.perm);
+        out.push_back(m);
+    }
+    return out;
+}
+
 static bool EnsureProfile(Prof& pr, bool& created) {
     created = false;
     if (LoadProfile(pr)) {
@@ -196,6 +254,7 @@ struct ApplyResult { int failed = 0; int pass = 0; int na = 0; bool kernelUnavai
 
 static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     ApplyResult res;
+    ParseSkipEnv();
     DIAG(L"apply begin");
     TraceReset();
     if (!bootMode && deskLog) DeskLogReset();
@@ -239,6 +298,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     bool mssUuidOk = false, mssSerOk = false;
     uint64_t physAddr = 0; uint32_t physLen = 0;
     std::vector<DiskTgt> diskTg;
+    bool macRowSet = false;
     std::vector<uint8_t> patchedTable;
     std::wstring lastSus, lastName; std::vector<uint8_t> lastDp, lastDp4;
     std::vector<VolTgt> volTg;
@@ -398,7 +458,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         } else { setL(L_PHYSMAP, ST_FAIL, L"unresolved"); ui->OnDetail(L"Physical Map   : unavailable (kernel base unresolved)"); }
         // disk serials: scan physical RAM for the identity text, write in place, confirm through the storage query
         int disksSeen = 0, disksOk = 0, disksFail = 0, disksShort = 0; std::wstring diskWhy;
-        if (kaslrOk) {
+        if (kaslrOk && !(g_skipMask & SKIP_DISK)) {
             for (int di = 0; di < 8; di++) {
                 Trace(L"disk probe %d", di);
                 wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", di);
@@ -479,7 +539,10 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         }
         if (kaslrOk) {
             Trace(L"disk row update (seen=%d ok=%d fail=%d)", disksSeen, disksOk, disksFail);
-            if (disksSeen == 0) {
+            if (g_skipMask & SKIP_DISK) {
+                setL(L_DISK, ST_NA, L"skipped (test)");
+                ui->OnDetail(L"Disk Serial    : skipped by SPUFME_SKIP");
+            } else if (disksSeen == 0) {
                 if (disksShort > 0) { setL(L_DISK, ST_NA, L"serial too short to spoof"); ui->OnDetail(L"Disk Serial    : " + std::to_wstring(disksShort) + L" drive(s) report a serial shorter than 4 characters \u2014 skipped"); }
                 else { setL(L_DISK, ST_NA, L"no disk serial exposed"); ui->OnDetail(L"Disk Serial    : not exposed by this system"); }
             } else if (disksFail == 0) {
@@ -502,7 +565,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         Trace(L"vol begin");
         {
             int seen = 0, okN = 0, failN = 0; std::wstring whyAll, dd = L"Volume Serial  : ";
-            if (kaslrOk) {
+            if (kaslrOk && !(g_skipMask & SKIP_VOL)) {
                 for (wchar_t L = 'A'; L <= 'Z'; L++) {
                     wchar_t root[8]; swprintf(root, 8, L"%c:\\", L);
                     if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
@@ -528,6 +591,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
                 }
             }
             if (!kaslrOk) { setL(L_VOL, ST_FAIL, L"kernel layer unavailable"); ui->OnDetail(L"Volume Serial  : unavailable (kernel layer unresolved)"); }
+            else if (g_skipMask & SKIP_VOL) { setL(L_VOL, ST_NA, L"skipped (test)"); ui->OnDetail(L"Volume Serial  : skipped by SPUFME_SKIP"); }
             else if (seen == 0) { setL(L_VOL, ST_NA, L"no fixed volume found"); ui->OnDetail(L"Volume Serial  : no fixed volume found"); }
             else if (failN == 0) { setL(L_VOL, ST_PASS, volTg[0].drive + L": " + HexU32(volTg[0].spoof)); ui->OnDetail(dd + L"  (GetVolumeInformation verified; clears on restart)"); ui->OnLog(L"volume serial updated"); }
             else { setL(L_VOL, ST_FAIL, std::to_wstring(failN) + L" of " + std::to_wstring(seen) + L" volumes failed"); ui->OnDetail(dd + (whyAll.empty() ? L"" : L"  (" + whyAll + L")")); }
@@ -539,15 +603,83 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
             std::vector<GpuTgt> gt; int gok = 0, gfail = 0, gna = 0; std::wstring gdet, gwhy;
             bool gran = false;
             DIAG(L"gpu begin");
-            if (kaslrOk) gran = DoGpuApply(kl, gt, gok, gfail, gna, gdet, gwhy, &prof.targets.gpus);
+            if (kaslrOk && !(g_skipMask & SKIP_GPU)) gran = DoGpuApply(kl, gt, gok, gfail, gna, gdet, gwhy, &prof.targets.gpus);
             DIAG(L"gpu done ok=" + std::to_wstring(gok) + L" fail=" + std::to_wstring(gfail) + L" na=" + std::to_wstring(gna));
             Trace(L"gpu done ok=%d fail=%d na=%d ran=%d", gok, gfail, gna, gran ? 1 : 0);
             if (!kaslrOk) { setL(L_GPU, ST_FAIL, L"kernel base unresolved"); ui->OnDetail(L"GPU Adapter ID : unavailable (kernel base unresolved)"); }
+            else if (g_skipMask & SKIP_GPU) { setL(L_GPU, ST_NA, L"skipped (test)"); ui->OnDetail(L"GPU Adapter ID : skipped by SPUFME_SKIP"); }
             else if (gna && gok == 0 && gfail == 0) { prof.gpus.clear(); prof.targets.gpus.clear(); setL(L_GPU, ST_NA, L"no hardware GPU adapter"); ui->OnDetail(L"GPU Adapter ID : " + gdet); }
             else if (gran && gfail == 0 && gok > 0) { prof.gpus = gt; prof.targets.gpus = gt; setL(L_GPU, ST_PASS, std::to_wstring(gok) + L" adapter(s)"); ui->OnDetail(L"GPU Adapter ID : " + gdet + L"  (device IDs verified via query; registry/Enum PCI unchanged; clears on restart)"); ui->OnLog(L"GPU adapter IDs updated"); }
             else { prof.gpus = gt; if (gok > 0 || gfail == 0) prof.targets.gpus = gt; setL(L_GPU, ST_FAIL, std::to_wstring(gfail) + L" adapter(s) failed"); ui->OnDetail(L"GPU Adapter ID : " + (gdet.empty() ? L"(none changed)" : gdet) + (gwhy.empty() ? L"" : L"  (" + gwhy + L")")); if (gok > 0) ui->OnLog(L"GPU adapter IDs partially updated"); }
         }
         Trace(L"gpu end");
+        // MAC address (v1.34): runtime physical-RAM patch of physical adapters, verified through NDIS OIDs (clears on restart)
+        Trace(L"mac begin");
+        DIAG(L"mac begin");
+        macRowSet = false;
+        if (!(g_skipMask & SKIP_MAC)) {
+            std::vector<MacAdapter> mas = EnumMacAdapters();
+            if (mas.empty()) {
+                setL(L_MAC, ST_NA, L"no physical adapter");
+                ui->OnDetail(L"MAC Address    : no physical network adapter found (virtual adapters are not changed)");
+                macRowSet = true;
+            } else {
+                int mOk = 0, mFail = 0; std::wstring det = L"MAC Address    : ";
+                for (size_t ai = 0; ai < mas.size(); ai++) {
+                    MacAdapter& a = mas[ai];
+                    uint8_t orig[6]; memcpy(orig, a.havePerm ? a.perm : a.cur, 6);
+                    std::wstring origW = MacToW(orig), desc = a.desc;
+                    std::string key = W2U(a.guid);
+                    int idx = -1; for (size_t i = 0; i < prof.targets.macKey.size(); i++) if (prof.targets.macKey[i] == key) { idx = (int)i; break; }
+                    uint8_t nw[6]; bool haveTarget = false;
+                    if (idx >= 0 && idx < (int)prof.targets.macVal.size()) haveTarget = MacFromHex(prof.targets.macVal[idx], nw);
+                    if (!haveTarget) {
+                        for (int t = 0; t < 16; t++) {
+                            uint8_t rb[3]; RandFill(rb, 3);
+                            nw[0] = (uint8_t)(orig[0] & 0xFC); nw[1] = orig[1]; nw[2] = orig[2]; nw[3] = rb[0]; nw[4] = rb[1]; nw[5] = rb[2];
+                            if (memcmp(nw, orig, 6) != 0) break;
+                        }
+                        if (idx < 0) { prof.targets.macKey.push_back(key); prof.targets.macVal.push_back(MacHex(nw)); }
+                        else prof.targets.macVal[idx] = MacHex(nw);
+                    }
+                    std::wstring newW = MacToW(nw);
+                    if (memcmp(nw, orig, 6) == 0) { mFail++; det += desc + L": target equals original | "; continue; }
+                    uint8_t ox[6]; for (int k = 0; k < 6; k++) ox[k] = orig[k] ^ 0x5A;
+                    std::wstring why; std::vector<uint64_t> hits = kl.ScanMacHits(orig, 4096, why);
+                    bool ok = false;
+                    if (hits.empty()) { why = why.empty() ? L"MAC pattern not found in RAM" : why; }
+                    else {
+                        int wrote = kl.WriteMacHits(hits, nw);
+                        uint8_t p2[6] = {}, c2[6] = {};
+                        bool pOk = NdisQueryMacOid(a.guid, 0x01010101u, p2) && memcmp(p2, nw, 6) == 0;
+                        bool cOk = NdisQueryMacOid(a.guid, 0x01010102u, c2) && memcmp(c2, nw, 6) == 0;
+                        if (!cOk) { std::vector<MacAdapter> chk = EnumMacAdapters(); for (auto& x : chk) if (_wcsicmp(x.guid.c_str(), a.guid.c_str()) == 0 && memcmp(x.cur, nw, 6) == 0) cOk = true; }
+                        bool pReq = a.havePerm;   // if the driver answers the permanent OID, require both permanent + current to change
+                        bool allOk = wrote == (int)hits.size() && cOk && (!pReq || pOk);
+                        if (allOk) { ok = true; }
+                        else {
+                            uint8_t ob[6]; for (int k = 0; k < 6; k++) ob[k] = ox[k] ^ 0x5A;
+                            kl.WriteMacHits(hits, ob);
+                            if (!cOk) why = L"current address readback mismatch (restored)";
+                            else if (pReq && !pOk) why = L"permanent address readback mismatch (restored)";
+                            else why = L"physical write incomplete (restored)";
+                        }
+                    }
+                    if (ok) { mOk++; det += desc + L" " + origW + L" \u2192 " + newW + L" (" + std::to_wstring(hits.size()) + L" copies; OID verified) | "; }
+                    else { mFail++; det += desc + L": " + why + L" | "; }
+                }
+                if (det.size() >= 3) det.erase(det.size() - 3);
+                Trace(L"mac done ok=%d fail=%d", mOk, mFail);
+                if (mFail == 0 && mOk > 0) { setL(L_MAC, ST_PASS, std::to_wstring(mOk) + L" adapter(s)"); ui->OnDetail(det + L"  (physical RAM patch; clears on restart)"); }
+                else { setL(L_MAC, ST_FAIL, std::to_wstring(mFail) + L" adapter(s) failed"); ui->OnDetail(det); }
+                macRowSet = true;
+            }
+        } else {
+            setL(L_MAC, ST_NA, L"skipped (test)");
+            ui->OnDetail(L"MAC Address    : skipped by SPUFME_SKIP");
+            macRowSet = true;
+        }
+        Trace(L"mac end");
         Trace(L"unload begin");
         DIAG(L"unload begin");
         kl.Unload();
@@ -629,15 +761,28 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         }
     }
 
-    // ---------- MAC address (v1.27: not spoofed; see plan section 4) ----------
-    Trace(L"mac begin");
-    DIAG(L"mac begin");
+    // ---------- MAC address (v1.34 row set in the kernel phase; here only heal <=1.26 registry overrides) ----------
+    Trace(L"mac heal begin");
     {
-        if (prof.nics.empty()) {
-            setL(L_MAC, ST_NA, L"no adapter found");
-            ui->OnDetail(L"MAC Address    : no adapter found");
+        if (!macRowSet) {
+            if (prof.nics.empty()) {
+                setL(L_MAC, ST_NA, L"no adapter found");
+                ui->OnDetail(L"MAC Address    : no adapter found");
+            } else {
+                std::vector<std::wstring> heal;
+                for (auto& n : prof.nics) {
+                    std::wstring path = std::wstring(kNicBase) + L"\\" + n.key, got;
+                    bool have = RegGetStr(path.c_str(), L"NetworkAddress", got);
+                    bool wantOrig = n.hadNetAddr && !n.netAddr.empty();
+                    if (wantOrig) { if (!have || _wcsicmp(got.c_str(), n.netAddr.c_str()) != 0) { if (SetStrWithFix(path.c_str(), L"NetworkAddress", n.netAddr)) heal.push_back(n.key); } }
+                    else if (have) { if (DelValWithFix(path.c_str(), L"NetworkAddress")) heal.push_back(n.key); }
+                }
+                if (!heal.empty()) { RestartAdaptersForKeys(heal, 3000); ui->OnLog(L"cleared a leftover network address override"); }
+                setL(L_MAC, ST_NA, L"not changed (hardware address)");
+                ui->OnDetail(L"MAC Address    : not changed \u2014 the adapter keeps its hardware address");
+            }
         } else {
-            // Heal overrides written by <=1.26 (remove NetworkAddress, or restore its pre-Spufme value).
+            // Heal overrides written by <=1.26 even when the runtime MAC layer already set the row.
             std::vector<std::wstring> heal;
             for (auto& n : prof.nics) {
                 std::wstring path = std::wstring(kNicBase) + L"\\" + n.key, got;
@@ -646,10 +791,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
                 if (wantOrig) { if (!have || _wcsicmp(got.c_str(), n.netAddr.c_str()) != 0) { if (SetStrWithFix(path.c_str(), L"NetworkAddress", n.netAddr)) heal.push_back(n.key); } }
                 else if (have) { if (DelValWithFix(path.c_str(), L"NetworkAddress")) heal.push_back(n.key); }
             }
-            DIAG(L"mac heal nics=" + std::to_wstring(prof.nics.size()) + L" healed=" + std::to_wstring(heal.size()));
             if (!heal.empty()) { RestartAdaptersForKeys(heal, 3000); ui->OnLog(L"cleared a leftover network address override"); }
-            setL(L_MAC, ST_NA, L"not changed (hardware address)");
-            ui->OnDetail(L"MAC Address    : not changed \u2014 the adapter keeps its hardware address");
         }
     }
 
@@ -995,19 +1137,35 @@ static int DoVerify(UiSink* ui) {
             det[L_VOL] = d;
         }
     }
-    // MAC (v1.27: layer no longer spoofs; only a leftover <=1.26 registry override is reported)
+    // MAC (v1.34: runtime physical-RAM MAC patch, verified through NDIS permanent + current address OIDs)
     {
-        if (prof.nics.empty()) { st[L_MAC] = ST_NA; prv[L_MAC] = L"no adapter found"; det[L_MAC] = L"MAC Address    : no adapter found"; }
+        bool leftover = false; std::wstring lv;
+        for (auto& n : prof.nics) {
+            std::wstring path = std::wstring(kNicBase) + L"\\" + n.key, got;
+            bool have = RegGetStr(path.c_str(), L"NetworkAddress", got);
+            if (have && !(n.hadNetAddr && _wcsicmp(got.c_str(), n.netAddr.c_str()) == 0)) { leftover = true; lv += L" | " + n.desc + L": leftover override present"; }
+        }
+        std::vector<MacAdapter> mas = EnumMacAdapters();
+        if (mas.empty()) { st[L_MAC] = ST_NA; prv[L_MAC] = L"no physical adapter"; det[L_MAC] = L"MAC Address    : no physical adapter found" + lv; }
         else {
-            bool leftover = false; std::wstring d = L"MAC Address    : not spoofed (hardware address is kept)";
-            for (auto& n : prof.nics) {
-                std::wstring path = std::wstring(kNicBase) + L"\\" + n.key, got;
-                bool have = RegGetStr(path.c_str(), L"NetworkAddress", got);
-                if (have && !(n.hadNetAddr && _wcsicmp(got.c_str(), n.netAddr.c_str()) == 0)) { leftover = true; d += L" | " + n.desc + L": leftover override present \u2014 run Apply or Revert"; }
+            int okN = 0, failN = 0; std::wstring d = L"MAC Address    : ";
+            for (size_t ai = 0; ai < mas.size(); ai++) {
+                MacAdapter& a = mas[ai];
+                std::string key = W2U(a.guid), spoofHex;
+                for (size_t i = 0; i < prof.targets.macKey.size(); i++) if (prof.targets.macKey[i] == key) { if (i < prof.targets.macVal.size()) spoofHex = prof.targets.macVal[i]; break; }
+                uint8_t want[6]; bool haveWant = MacFromHex(spoofHex, want);
+                uint8_t p2[6] = {}, c2[6] = {};
+                bool pOk = NdisQueryMacOid(a.guid, 0x01010101u, p2);
+                bool cOk = NdisQueryMacOid(a.guid, 0x01010102u, c2);
+                if (!cOk) { cOk = true; memcpy(c2, a.cur, 6); }
+                bool ok = applied && haveWant && pOk && memcmp(p2, want, 6) == 0 && memcmp(c2, want, 6) == 0;
+                if (ok) okN++; else failN++;
+                if (ai) d += L" | ";
+                d += a.desc + L": perm " + (pOk ? MacToW(p2) : std::wstring(L"?")) + L" / cur " + (cOk ? MacToW(c2) : std::wstring(L"?")) + L" expected " + (haveWant ? MacToW(want) : std::wstring(L"(none)")) + (ok ? L" (spoofed)" : L" (not spoofed)");
             }
-            if (applied && leftover) { st[L_MAC] = ST_FAIL; prv[L_MAC] = L"leftover override"; }
-            else { st[L_MAC] = ST_NA; prv[L_MAC] = L"not changed (hardware)"; }
-            det[L_MAC] = d;
+            if (leftover) { st[L_MAC] = applied ? ST_FAIL : ST_NA; prv[L_MAC] = L"leftover override"; det[L_MAC] = d + lv; }
+            else if (failN == 0) { st[L_MAC] = ST_PASS; prv[L_MAC] = std::to_wstring(okN) + L" adapter(s)"; det[L_MAC] = d; }
+            else { st[L_MAC] = ST_FAIL; prv[L_MAC] = L"not spoofed"; det[L_MAC] = d + lv; }
         }
     }
     // Registry ID

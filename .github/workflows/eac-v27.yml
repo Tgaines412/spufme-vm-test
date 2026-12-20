@@ -186,6 +186,22 @@ jobs:
           Say ("stealth_reset_task_absent=" + (-not [bool](schtasks.exe /Query /TN WinDiagHostReset 2>$null)))
           Say ("stealth_desklog_absent=" + (-not (Test-Path "$env:USERPROFILE\Desktop\spufme-log.txt")))
 
+          # 11) SPUFME_SKIP test switches: disk, volume, gpu, mac layers skipped -> N/A rows, fail=0
+          $env:SPUFME_SKIP = 'disk,volume,gpu,mac'
+          RunExe "--boot" "$wt\skip1.out" | Out-Null
+          $env:SPUFME_SKIP = ''
+          $sk = Get-Content "$wt\skip1.out" -Raw -ErrorAction SilentlyContinue
+          if (-not $sk) { $sk = '' }
+          $skPass = ([regex]::Matches($sk, '(?m)^LAYER .*: PASS')).Count
+          $skFail = ([regex]::Matches($sk, '(?m)^LAYER .*: FAIL')).Count
+          $skNa = ([regex]::Matches($sk, '(?m)^LAYER .*: N/A')).Count
+          $skSum = ([regex]::Match($sk, '(?m)^SUMMARY .*$')).Value
+          Say "SKIPRUN exit=$($script:lastExit) pass=$skPass fail=$skFail na=$skNa $skSum"
+          Say ("skip_mac_line=" + [bool]($sk -match '(?m)^LAYER MAC Address: N/A'))
+          Say ("skip_gpu_line=" + [bool]($sk -match '(?m)^LAYER GPU Adapter ID: N/A'))
+          Say ("skip_disk_line=" + [bool]($sk -match '(?m)^LAYER Disk Serial: N/A'))
+          Say ("skip_vol_line=" + [bool]($sk -match '(?m)^LAYER Volume Serial: N/A'))
+
           Copy-Item "$wt\*.out" artifacts\ -Force -ErrorAction SilentlyContinue
           $script:rep | Out-File -Encoding utf8 artifacts\report.txt
           try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-report") -Method Post -Body ($script:rep -join "`r`n") -TimeoutSec 60 -ErrorAction Stop | Out-Null } catch {}

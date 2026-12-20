@@ -200,7 +200,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.33", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.34", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[4] = { L"Admin \u2717", L"System Policy \u2717", L"Smart App Control \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -903,6 +903,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     std::wstring drvPath = (drvTest && argc >= 3 && argv[2]) ? argv[2] : L"";
     std::wstring drvDev = (drvTest && argc >= 4 && argv[3]) ? argv[3] : L"";
     if (argv) LocalFree(argv);
+    ParseSkipEnv();
     if (tpmHide) {
         HeadlessSink hs; Prof pr; bool created = false;
         if (!EnsureProfile(pr, created)) { hs.Out(L"profile unavailable"); return 1; }

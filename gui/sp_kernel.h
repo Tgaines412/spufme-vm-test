@@ -742,6 +742,37 @@ struct KernelLayer {
         why = wok ? L"readback mismatch (restored)" : L"write failed (restored)";
         return false;
     }
+
+    // v1.34: runtime MAC layer — find every used-RAM occurrence of a 6-byte MAC. The caller's pattern buffer and
+    // other copies in our own process are themselves hits; the caller keeps the true original XOR-obfuscated.
+    std::vector<uint64_t> ScanMacHits(const uint8_t pat[6], size_t maxHits, std::wstring& why) {
+        std::vector<uint64_t> hits; why.clear();
+        if (!EnsureRanges()) { why = L"no memory map"; return hits; }
+        bool tooMany = false;
+        ForEachUsedRegion(0x40, [&](uint64_t blockPos, uint64_t blockLen, const uint8_t* data, uint32_t rd) {
+            if (tooMany) return;
+            uint64_t lim = blockLen; if (lim > rd) lim = rd; if (lim < 6) return;
+            uint64_t j = 0;
+            while (j + 6 <= lim) {
+                const uint8_t* q = (const uint8_t*)memchr(data + j, pat[0], (size_t)(lim - j));
+                if (!q) break;
+                size_t idx = (size_t)(q - data);
+                if (idx + 6 > lim) break;
+                if (memcmp(data + idx, pat, 6) == 0) {
+                    hits.push_back(blockPos + idx);
+                    if (hits.size() > maxHits) { tooMany = true; return; }
+                }
+                j = idx + 1;
+            }
+        });
+        if (tooMany) { hits.clear(); why = L"too many MAC matches"; }
+        return hits;
+    }
+    int WriteMacHits(const std::vector<uint64_t>& hits, const uint8_t m[6]) {
+        int n = 0;
+        for (uint64_t a : hits) if (PhysWriteVerify(a, m, 6)) n++;
+        return n;
+    }
 };
 
 // ---------------- disk serial helpers (user-mode storage query) ----------------

@@ -131,6 +131,13 @@ static std::wstring RandomGUID(bool braces, bool lower) {
     if (lower) for (auto& c : s) c = towlower(c);
     return s;
 }
+static std::string MacHex(const uint8_t m[6]) { char b[16]; snprintf(b, 16, "%02X%02X%02X%02X%02X%02X", m[0], m[1], m[2], m[3], m[4], m[5]); return b; }
+static bool MacFromHex(const std::string& h, uint8_t m[6]) {
+    if (h.size() != 12) return false;
+    auto hv = [](char c) -> int { if (c >= '0' && c <= '9') return c - '0'; if (c >= 'A' && c <= 'F') return c - 'A' + 10; if (c >= 'a' && c <= 'f') return c - 'a' + 10; return -1; };
+    for (int i = 0; i < 6; i++) { int a = hv(h[i * 2]), b = hv(h[i * 2 + 1]); if (a < 0 || b < 0) return false; m[i] = (uint8_t)((a << 4) | b); }
+    return true;
+}
 // Randomize a string preserving character classes / separators / length.
 static std::string RandomizeLike(const std::string& in) {
     static const char* D = "0123456789";
@@ -592,10 +599,10 @@ static std::wstring RedactLogLine(const std::wstring& in) {
 }
 static void TraceReset() {
     CreateSecureDataDir();
-    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.33  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.34  " + LogStamp()) + "\r\n", true);
 }
 static void DeskLogReset() {
-    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.33  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.34  " + LogStamp()) + "\r\n", true);
 }
 static void Trace(const wchar_t* fmt, ...) {
     wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
@@ -641,6 +648,7 @@ struct TargetSet {
     std::vector<VolTgt> vols;
     std::vector<GpuTgt> gpus;
     std::vector<std::vector<uint8_t>> edidSpoof;
+    std::vector<std::string> macKey, macVal;   // v1.34: adapter GUID -> runtime spoofed MAC (12 hex chars)
 };
 
 struct Prof {
@@ -700,6 +708,8 @@ static const uint32_t kProfTgtMagic = 0x31544753u;   // 'SGT1'
 static const uint32_t kProfTgtEnd   = 0x31444E4Eu;   // 'NED1'
 static const uint32_t kProfChwMagic = 0x31574843u;   // 'CHW1'
 static const uint32_t kProfChwEnd   = 0x31444E43u;   // 'CND1'
+static const uint32_t kProfMacMagic = 0x3143414Du;   // 'MAC1'
+static const uint32_t kProfMacEnd   = 0x31444E4Du;   // 'MND1'
 static void PutStrVec(std::vector<uint8_t>& b, const std::vector<std::string>& v) {
     PutU32(b, (uint32_t)v.size()); for (auto& s : v) PutStr(b, s);
 }
@@ -813,6 +823,10 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     PutU32(b, kProfChwMagic);
     PutU32(b, pr.origChwPresent ? 1 : 0); PutWStr(b, pr.origChw); PutWStr(b, pr.chwTarget);
     PutU32(b, kProfChwEnd);
+    // v1.34 optional block (runtime MAC targets; ignored by older readers)
+    PutU32(b, kProfMacMagic);
+    PutStrVec(b, pr.targets.macKey); PutStrVec(b, pr.targets.macVal);
+    PutU32(b, kProfMacEnd);
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -889,6 +903,19 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
             bool endOk = r.ok && r.U32() == kProfChwEnd;
             if (r.ok && endOk) { pr.chwKnown = true; pr.origChwPresent = pres; pr.origChw = o; pr.chwTarget = t; }
             else { pr.chwKnown = false; pr.origChwPresent = false; pr.origChw.clear(); pr.chwTarget.clear(); }
+            r.ok = true;
+        } else {
+            r.p = save;
+        }
+    }
+    // v1.34 optional block: runtime MAC targets
+    if (r.ok && r.Rem() >= 4) {
+        size_t save = r.p;
+        if (r.U32() == kProfMacMagic) {
+            std::vector<std::string> mk = GetStrVec(r), mv = GetStrVec(r);
+            bool endOk = r.ok && r.U32() == kProfMacEnd;
+            if (r.ok && endOk && mk.size() == mv.size()) { pr.targets.macKey = mk; pr.targets.macVal = mv; }
+            else { pr.targets.macKey.clear(); pr.targets.macVal.clear(); }
             r.ok = true; r.p = b.size();
         } else {
             r.p = save;
