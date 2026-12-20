@@ -198,9 +198,13 @@ jobs:
             Say ("checklist_new_account=" + [bool]($chkTxt -match 'USE A NEW GAME ACCOUNT'))
             Say ("checklist_vpn=" + [bool]($chkTxt -match 'TURN YOUR VPN ON'))
             Say ("checklist_cleanup_line=" + [bool]($chkTxt -match 'Cleanup:'))
+            Say ("checklist_preclean=" + [bool]($chkTxt -match 'Pre-clean:'))
+            Say ("checklist_preclean_done=" + [bool]($chkTxt -match 'Pre-spoof cleanup done'))
             $detTxt = [W]::Get($top, 2200)
             Say ("details_has_cleanup=" + [bool]($detTxt -match 'Cleanup '))
+            Say ("details_has_preclean=" + [bool]($detTxt -match 'Pre-spoof cleanup'))
             Say ("checklist_summary_cleanup=" + [bool]($sum -match 'cleanup \d+ cleaned'))
+            Say ("summary_preclean=" + [bool]($sum -match 'pre-clean \d+ cleaned'))
             Say ("post_apply_profile=" + (Test-Path 'C:\ProgramData\WinDiagHost\profile.bin') + " host=" + (Test-Path 'C:\ProgramData\WinDiagHost\host.exe'))
           }
           DumpUi $top "AFTER_APPLY"

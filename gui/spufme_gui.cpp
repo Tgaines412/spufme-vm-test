@@ -199,7 +199,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.29", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.30", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[4] = { L"Admin \u2717", L"System Policy \u2717", L"Smart App Control \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -871,6 +871,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool drvTest = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--drvtest") == 0;
     bool auditCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--audit") == 0;
     bool cleanupCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--cleanup") == 0;
+    bool precleanCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--preclean") == 0;
     bool rotate = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--rotate") == 0;
     bool rotateApply = rotate && argc >= 3 && argv[2] && _wcsicmp(argv[2], L"--apply") == 0;
     bool tpmHide = argc >= 3 && argv[1] && _wcsicmp(argv[1], L"--tpm-hide") == 0;
@@ -888,6 +889,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         bool ok = SaveProfile(pr);
         hs.Out(std::wstring(L"tpm hide ") + (tpmOn ? L"enabled" : L"disabled") + (ok ? L"" : L" (save failed)"));
         return ok ? 0 : 2;
+    }
+    if (precleanCli) {
+        CleanupResult r = RunPreSpoofTraceCleanup();
+        std::wstring o = L"spufme pre-spoof cleanup\r\n";
+        for (auto& l : r.lines) o += L"  " + l + L"\r\n";
+        o += L"PRECLEAN cleaned=" + std::to_wstring(r.cleaned) + L" absent=" + std::to_wstring(r.absent) + L" skipped=" + std::to_wstring(r.skipped) + L"\r\n";
+        std::string s = W2U(o); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
+        if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+        return 0;
     }
     if (cleanupCli) {
         CleanupResult r = RunPostSpoofCleanup(false);

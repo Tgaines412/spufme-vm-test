@@ -7,6 +7,7 @@
 #include "sp_gpu.h"
 #include "sp_wmi.h"
 #include "sp_cleanup.h"
+#include "sp_gametrace.h"
 
 enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MOUNT, L_MAC, L_REG, L_EXTRA, L_GPU, L_USB, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
 enum LStatus { ST_PENDING = 0, ST_PASS, ST_FAIL, ST_NA };
@@ -217,6 +218,17 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     if (!EnsureProfile(prof, created)) { ui->OnLog(L"could not save original values"); ui->OnLog(L"protected profile unavailable"); failAll(); return res; }
     ui->OnLog(created ? L"original values saved to protected profile" : L"protected profile loaded");
     DIAG(L"profile ready created=" + std::to_wstring(created ? 1 : 0) + L" origTbl=" + std::to_wstring(prof.origTable.size()));
+
+    // v1.30: pre-spoof cleanup (before any spoof write): previous Steam-account / EAC / game / Windows recent traces.
+    CleanupResult gcr; bool interactiveRun = !bootMode && deskLog;
+    if (interactiveRun) {
+        ui->OnLog(L"pre-spoof cleanup started");
+        Trace(L"preclean begin");
+        gcr = RunPreSpoofTraceCleanup();
+        ui->OnDetail(L"Pre-spoof cleanup : " + gcr.ShortLine());
+        for (auto& l : gcr.lines) { ui->OnLog(L"pre-clean: " + l); ui->OnDetail(L"Pre-clean      : " + l); }
+        Trace(L"preclean done cleaned=%d absent=%d skipped=%d", gcr.cleaned, gcr.absent, gcr.skipped);
+    }
 
     SmbTargetSets tg; BuildRunTargets(prof, tg);
     SmbVals origVals = ReadSmbVals(prof.origTable);
@@ -795,7 +807,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     SaveProfile(prof);
     DIAG(L"apply done");
 
-    CleanupResult clr; bool interactiveRun = !bootMode && deskLog;
+    CleanupResult clr;
     if (interactiveRun) {
         clr = RunPostSpoofCleanup(false);
         for (auto& l : clr.lines) { ui->OnLog(L"cleanup: " + l); ui->OnDetail(L"Cleanup        : " + l); }
@@ -811,14 +823,15 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     for (int i = 0; i < L_COUNT; i++) { if (st[i] == ST_PASS) pass++; else if (st[i] == ST_FAIL) fail++; else if (st[i] == ST_NA) na++; else { st[i] = ST_FAIL; fail++; ui->OnLayer(i, ST_FAIL, L"not applied"); } }
     res.failed = fail; res.pass = pass; res.na = na;
     std::wstring sumTxt = (fail == 0) ? std::wstring(L"All layers PASS") : (std::to_wstring(fail) + L" layers failed \u2014 see details");
-    if (interactiveRun && fail == 0) sumTxt += L" \u2014 " + clr.ShortLine();
+    if (interactiveRun && fail == 0) sumTxt += L" \u2014 " + gcr.ShortLine() + L"; " + clr.ShortLine();
     ui->OnSummary(sumTxt);
     ui->OnLog(L"spoof complete: " + std::to_wstring(pass) + L" passed, " + std::to_wstring(fail) + L" failed, " + std::to_wstring(na) + L" not applicable");
     if (interactiveRun && fail == 0) {
-        wchar_t act[200];
-        swprintf(act, 200, L"Spoof active: %d passed, %d failed, %d N/A  \u00B7  Cleanup: %d cleaned, %d not present, %d skipped", pass, fail, na, clr.cleaned, clr.absent, clr.skipped);
+        wchar_t act[320];
+        swprintf(act, 320, L"Spoof active: %d passed, %d failed, %d N/A  \u00B7  Pre-clean: %d cleaned, %d skipped  \u00B7  Cleanup: %d cleaned, %d skipped", pass, fail, na, gcr.cleaned, gcr.skipped, clr.cleaned, clr.skipped);
         std::wstring ck = L"POST-SPOOF CHECKLIST\r\n";
         ck += std::wstring(L"  \u2022 ") + act + L"\r\n";
+        ck += L"  \u2022 Pre-spoof cleanup done: Steam / EasyAntiCheat / game / Windows recent traces checked before the spoof started\r\n";
         ck += L"  \u2022 USE A NEW GAME ACCOUNT \u2014 a banned account stays banned\r\n";
         ck += L"  \u2022 TURN YOUR VPN ON BEFORE LAUNCHING\r\n";
         ck += L"  \u2022 Do not launch during Apply \u00B7 Verify any time \u00B7 Install Boot Task to keep the spoof after restart";

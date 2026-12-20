@@ -86,6 +86,13 @@ jobs:
           Say ("cleanup_skipped_entries=" + [bool]($cl -match 'skipped \(not removed safely\)'))
           Say ("cleanup_profile_intact=" + (Test-Path 'C:\ProgramData\WinDiagHost\profile.bin'))
           Say ("cleanup_trace_intact=" + (Test-Path 'C:\ProgramData\WinDiagHost\trace.log'))
+          # 1c) pre-spoof cleanup CLI (Steam/EAC/game/Windows recent traces; on a clean runner all not present)
+          RunExe "--preclean" "$wt\preclean1.out" | Out-Null
+          $pl = Get-Content "$wt\preclean1.out" -Raw -ErrorAction SilentlyContinue
+          if (-not $pl) { $pl = '' }
+          Say ("PRECLEANRUN exit=$($script:lastExit) " + (($pl -replace '\r?\n', ' | ').Trim()))
+          Say ("preclean_summary_line=" + [bool]($pl -match 'PRECLEAN cleaned=\d+ absent=\d+ skipped=\d+'))
+          Say ("preclean_skipped_entries=" + [bool]($pl -match 'skipped \(not removed safely\)'))
           Say ("CMP realism_cpu orig==a1 " + ((Cmp 'orig' 'a1' @('cpuName','cpuMfg')) -eq ''))
           Say ("CMP realism_rammp orig==a1 " + ((Cmp 'orig' 'a1' @('rammp')) -eq ''))
           Say ("CMP changed_ids orig!=a1 [" + (Cmp 'orig' 'a1' $idKeys) + "]")
