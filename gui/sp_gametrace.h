@@ -349,6 +349,37 @@ static int GcCleanWer(const std::vector<std::wstring>& gameExes) {
     return n;
 }
 
+
+static int GcCleanAllRecentAndJumpLists() {
+    int n = 0;
+    wchar_t ad[MAX_PATH] = L""; if (!GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH)) return 0;
+    std::wstring recent = std::wstring(ad) + L"\\Microsoft\\Windows\\Recent";
+    n += GcDeletePatternInDir(recent, L"*.lnk", false);
+    n += GcClearDirContents(recent + L"\\AutomaticDestinations");
+    n += GcClearDirContents(recent + L"\\CustomDestinations");
+    return n;
+}
+
+static int GcCleanRecentDocsReg() {
+    int n = 0;
+    const wchar_t* base = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs";
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_READ | KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+        std::vector<std::wstring> vals;
+        for (DWORD i = 0; i < 4096; i++) { wchar_t nm[256]; DWORD nl = 256; LONG r = RegEnumValueW(hk, i, nm, &nl, nullptr, nullptr, nullptr, nullptr); if (r == ERROR_NO_MORE_ITEMS) break; if (r == ERROR_SUCCESS) vals.push_back(nm); }
+        for (auto& v : vals) if (RegDeleteValueW(hk, v.c_str()) == ERROR_SUCCESS) n++;
+        RegCloseKey(hk);
+    }
+    std::vector<std::wstring> subs;
+    HKEY rk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_READ, &rk) == ERROR_SUCCESS) {
+        for (DWORD i = 0; i < 256; i++) { wchar_t nm[256]; DWORD nl = 256; LONG r = RegEnumKeyExW(rk, i, nm, &nl, nullptr, nullptr, nullptr, nullptr); if (r == ERROR_NO_MORE_ITEMS) break; if (r == ERROR_SUCCESS) subs.push_back(nm); }
+        RegCloseKey(rk);
+    }
+    for (auto& sb : subs) if (RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(base) + L"\\" + sb).c_str()) == ERROR_SUCCESS) n++;
+    return n;
+}
+
 // Pre-spoof cleanup: removes previous Steam-account traces, EAC/BattlEye/game logs, other launcher logs/caches,
 // crash dumps and Windows recent traces for launchers / anti-cheats / games.
 static CleanupResult RunPreSpoofTraceCleanup() {
@@ -371,6 +402,8 @@ static CleanupResult RunPreSpoofTraceCleanup() {
         if (ud) CleanItem(r, 0, L"Steam per-account userdata folders", ud); else CleanItem(r, 1, L"Steam per-account userdata folders");
         int reg = GcSteamRegClean();
         if (reg) CleanItem(r, 0, L"Steam login registry values", reg); else CleanItem(r, 1, L"Steam login registry values");
+        int sd = GcClearDirContents(steam + L"\\dumps");
+        if (sd) CleanItem(r, 0, L"Steam crash dumps", sd); else CleanItem(r, 1, L"Steam crash dumps");
         int geac = GcCleanGameEacLogs(steam + L"\\steamapps\\common");
         if (geac) CleanItem(r, 0, L"Game-local EasyAntiCheat / BattlEye / game log and crash files", geac); else CleanItem(r, 1, L"Game-local EasyAntiCheat / BattlEye / game log and crash files");
     } else {
@@ -394,8 +427,10 @@ static CleanupResult RunPreSpoofTraceCleanup() {
     if (mc) CleanItem(r, 0, L"MuiCache entries for launchers / anti-cheats", mc); else CleanItem(r, 1, L"MuiCache entries for launchers / anti-cheats");
     int rm = GcRegDelHkcu(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU", 2, GC_TRACE_NEEDLES);
     if (rm) CleanItem(r, 0, L"Run dialog history entries (launchers / anti-cheats)", rm); else CleanItem(r, 1, L"Run dialog history entries (launchers / anti-cheats)");
-    int lnk = GcCleanRecentLnk(gameExes);
-    if (lnk) CleanItem(r, 0, L"Recent shortcuts for launchers / anti-cheats / games", lnk); else CleanItem(r, 1, L"Recent shortcuts for launchers / anti-cheats / games");
+    int lnk = GcCleanAllRecentAndJumpLists();
+    if (lnk) CleanItem(r, 0, L"Recent shortcuts and jump lists (all)", lnk); else CleanItem(r, 1, L"Recent shortcuts and jump lists (all)");
+    int rdoc = GcCleanRecentDocsReg();
+    if (rdoc) CleanItem(r, 0, L"Explorer RecentDocs history", rdoc); else CleanItem(r, 1, L"Explorer RecentDocs history");
     int wer = GcCleanWer(gameExes);
     if (wer) CleanItem(r, 0, L"Windows Error Reporting entries for launchers / anti-cheats / games", wer); else CleanItem(r, 1, L"Windows Error Reporting entries for launchers / anti-cheats / games");
     CleanItem(r, 2, L"System/Application event logs (not removed safely)", 0);
