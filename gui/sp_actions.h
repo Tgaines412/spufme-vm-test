@@ -239,16 +239,12 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 bool fwOk = false, fwWrite = false; uint64_t fwPhys = 0; std::wstring fwWhy;
                 {
                     DIAG(L"smbios fw lookup begin");
-                    uint64_t cand = 0; std::wstring wy;
-                    if (kl.FindKernelFirmwareTablePhys(kc.prof->rvaWmipPhys, cand, wy)) {
-                        std::vector<uint8_t> cur(origTbl.size());
-                        kl.PhysRead(cand, cur.data(), (uint32_t)cur.size());
-                        if (cur == origTbl) { fwOk = true; fwPhys = cand; }
-                        else fwWhy = L"table mismatch @" + HexW(cand);
-                    } else fwWhy = wy;
+                    uint64_t ep = 0; uint32_t el = 0; std::vector<uint8_t> et;
+                    if (kl.FindSmbiosTable(ep, el, et) && et.size() == origTbl.size() && et == origTbl) { fwOk = true; fwPhys = ep; fwWhy = L"entry point"; }
                     if (!fwOk) {
-                        uint64_t ep = 0; uint32_t el = 0; std::vector<uint8_t> et;
-                        if (kl.FindSmbiosTable(ep, el, et) && et.size() == origTbl.size() && et == origTbl) { fwOk = true; fwPhys = ep; fwWhy = L"entry point"; }
+                        uint64_t gp = 0;
+                        if (kl.FindSmbiosInGaps(origTbl, gp)) { fwOk = true; fwPhys = gp; fwWhy = L"reserved gap"; }
+                        else fwWhy = L"not found";
                     }
                     DIAG(L"smbios fw lookup ok=" + std::to_wstring(fwOk ? 1 : 0) + L" phys=" + HexW(fwPhys) + L" why=" + fwWhy);
                     if (fwOk) {
@@ -762,10 +758,16 @@ static int DoVerify(UiSink* ui) {
             ui->OnLog(L"kernel layer ready");
             bool got = false;
             size_t wantLen = prof.lastSmbTable.size() >= 0x1E ? prof.lastSmbTable.size() : prof.origTable.size();
-            // preferred: firmware table located through the loaded kernel image
+            // preferred: firmware table in reserved gaps below 4GB (holds the patched table after Apply)
             if (wantLen >= 0x1E && wantLen <= 0x2000) {
-                uint64_t fp = 0; std::wstring fw;
-                if (kl.FindKernelFirmwareTablePhys(kc.prof->rvaWmipPhys, fp, fw)) {
+                uint64_t fp = 0;
+                if (!prof.lastSmbTable.empty() && kl.FindSmbiosInGaps(prof.lastSmbTable, fp)) {
+                    std::vector<uint8_t> tbl(wantLen);
+                    kl.PhysRead(fp, tbl.data(), (uint32_t)wantLen);
+                    SmbVals v = ReadSmbVals(tbl);
+                    if (v.ok) { pv = v; phys = fp; tlen = (uint32_t)wantLen; physRead = true; got = true; }
+                }
+                if (!got && !prof.origTable.empty() && kl.FindSmbiosInGaps(prof.origTable, fp)) {
                     std::vector<uint8_t> tbl(wantLen);
                     kl.PhysRead(fp, tbl.data(), (uint32_t)wantLen);
                     SmbVals v = ReadSmbVals(tbl);

@@ -621,6 +621,33 @@ struct KernelLayer {
         return false;
     }
 
+    // Finds the SMBIOS table inside reserved (non-RAM) physical gaps below 4GB (UEFI machines without a
+    // legacy 0xF0000 entry point keep the firmware table there, e.g. just below 4GB).
+    bool FindSmbiosInGaps(const std::vector<uint8_t>& pat, uint64_t& physOut) {
+        physOut = 0;
+        if (pat.size() < 0x20 || pat.size() > 0x20000) return false;
+        if (!EnsureRanges()) return false;
+        const uint64_t LIM = 0x100000000ULL;
+        uint64_t cur = 0x1000;
+        std::vector<std::pair<uint64_t, uint64_t>> gaps;
+        for (auto& r : ranges) {
+            if (r.base >= LIM) continue;
+            uint64_t e = r.base + r.size; if (e > LIM) e = LIM;
+            if (r.base > cur) gaps.push_back({ cur, r.base - cur });
+            if (e > cur) cur = e;
+        }
+        if (cur < LIM) gaps.push_back({ cur, LIM - cur });
+        for (auto& g : gaps) {
+            if (g.second > (128ULL << 20) || g.second < pat.size()) continue;
+            std::vector<uint8_t> gb((size_t)g.second);
+            PhysRead(g.first, gb.data(), (uint32_t)gb.size());
+            for (size_t off = 0; off + pat.size() <= gb.size(); off += 16) {
+                if (gb[off] == pat[0] && memcmp(gb.data() + off, pat.data(), pat.size()) == 0) { physOut = g.first + off; return true; }
+            }
+        }
+        return false;
+    }
+
     // Locates the loaded kernel image in physical memory by its on-disk PE header and reads the firmware
     // SMBIOS table physical address from the image's data variable (validated by the caller against the table).
     bool FindKernelFirmwareTablePhys(uint64_t wmipRva, uint64_t& physOut, std::wstring& why) {
