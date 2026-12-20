@@ -77,6 +77,15 @@ jobs:
           RunExe "--boot" "$wt\boot1.out" | Out-Null
           OutStat "boot1" "$wt\boot1.out"
           Snap "a1"
+          # 1b) cleanup CLI: removes only our own traces; protected files must remain
+          RunExe "--cleanup" "$wt\cleanup1.out" | Out-Null
+          $cl = Get-Content "$wt\cleanup1.out" -Raw -ErrorAction SilentlyContinue
+          if (-not $cl) { $cl = '' }
+          Say ("CLEANUPRUN exit=$($script:lastExit) " + (($cl -replace '\r?\n', ' | ').Trim()))
+          Say ("cleanup_summary_line=" + [bool]($cl -match 'CLEANUP cleaned=\d+ absent=\d+ skipped=\d+'))
+          Say ("cleanup_skipped_entries=" + [bool]($cl -match 'skipped \(not removed safely\)'))
+          Say ("cleanup_profile_intact=" + (Test-Path 'C:\ProgramData\WinDiagHost\profile.bin'))
+          Say ("cleanup_trace_intact=" + (Test-Path 'C:\ProgramData\WinDiagHost\trace.log'))
           Say ("CMP realism_cpu orig==a1 " + ((Cmp 'orig' 'a1' @('cpuName','cpuMfg')) -eq ''))
           Say ("CMP realism_rammp orig==a1 " + ((Cmp 'orig' 'a1' @('rammp')) -eq ''))
           Say ("CMP changed_ids orig!=a1 [" + (Cmp 'orig' 'a1' $idKeys) + "]")

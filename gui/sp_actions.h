@@ -6,6 +6,7 @@
 #include "sp_kernel.h"
 #include "sp_gpu.h"
 #include "sp_wmi.h"
+#include "sp_cleanup.h"
 
 enum LayerId { L_UUID = 0, L_SERS, L_DISK, L_VOL, L_MOUNT, L_MAC, L_REG, L_EXTRA, L_GPU, L_USB, L_TPM, L_KASLR, L_PHYSMAP, L_COUNT };
 enum LStatus { ST_PENDING = 0, ST_PASS, ST_FAIL, ST_NA };
@@ -24,6 +25,7 @@ struct UiSink {
     virtual void OnLog(const std::wstring& line) = 0;
     virtual void OnSummary(const std::wstring& text) = 0;
     virtual void OnBanner(bool show) = 0;
+    virtual void OnChecklist(const std::wstring& text) { (void)text; }
 };
 
 struct HeadlessSink : UiSink {
@@ -40,6 +42,13 @@ struct HeadlessSink : UiSink {
     void OnLog(const std::wstring& line) override { Out(L"LOG " + line); }
     void OnSummary(const std::wstring& text) override { Out(L"SUMMARY " + text); }
     void OnBanner(bool show) override { if (show) Out(L"BANNER kernel layer unavailable"); }
+    void OnChecklist(const std::wstring& text) override {
+        std::wstring cur;
+        for (size_t i = 0; i <= text.size(); i++) {
+            if (i == text.size() || text[i] == L'\n') { if (!cur.empty() && cur.back() == L'\r') cur.pop_back(); if (!cur.empty()) Out(L"CHECK " + cur); cur.clear(); }
+            else cur.push_back(text[i]);
+        }
+    }
 };
 
 struct SmbTargetSets {
@@ -89,6 +98,12 @@ static void BuildRunTargets(const Prof& prof, SmbTargetSets& tg) {
 static bool EnsureProfile(Prof& pr, bool& created) {
     created = false;
     if (LoadProfile(pr)) {
+        if (!pr.chwKnown) {
+            // <=1.28 profile: ComputerHardwareId was never touched by older builds, so the current value is the original
+            pr.origChwPresent = RegGetStr(kRegSysInfo, L"ComputerHardwareId", pr.origChw);
+            pr.chwKnown = true;
+            SaveProfile(pr);
+        }
         if (!pr.targets.valid) { EnsureTargets(pr); SaveProfile(pr); }
         return true;
     }
@@ -109,6 +124,8 @@ static bool EnsureProfile(Prof& pr, bool& created) {
     pr.origDp4Present = RegGetBin(kRegPi, L"DigitalProductId4", pr.origDigitalProductId4);
     for (auto& d : kWinNameDefs) { std::wstring v; if (RegGetStr(d.path.c_str(), d.name.c_str(), v)) pr.origNames.push_back({ d.path, d.name, v }); }
     pr.edids = EnumEdids();
+    pr.origChwPresent = RegGetStr(kRegSysInfo, L"ComputerHardwareId", pr.origChw);
+    pr.chwKnown = true;
     pr.version = 3;
     EnsureTargets(pr);
     CreateSecureDataDir();
@@ -647,7 +664,18 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
                 if (!SetStrWithFix(nv.path.c_str(), nv.name.c_str(), lastName, &e) || !RegGetStr(nv.path.c_str(), nv.name.c_str(), got) || got != lastName) { wNames = false; e9 = e; }
             }
         }
-        bool pass = r1 && r2 && r3 && r4 && r5 && wSus && wDp && wDp4 && wNames;
+        bool r6 = true; std::wstring chwNew;
+        if (prof.chwKnown && prof.origChwPresent) {
+            if (prof.chwTarget.empty()) {
+                std::wstring t = U2W(RandomizeLike(W2U(prof.origChw)));
+                for (int k = 0; k < 8 && t == prof.origChw; k++) t = U2W(RandomizeLike(W2U(prof.origChw)));
+                prof.chwTarget = t;
+            }
+            chwNew = prof.chwTarget;
+            DWORD eChw = 0; r6 = SetStrWithFix(kRegSysInfo, L"ComputerHardwareId", chwNew, &eChw);
+            std::wstring back; r6 = r6 && RegGetStr(kRegSysInfo, L"ComputerHardwareId", back) && back == chwNew;
+        }
+        bool pass = r1 && r2 && r3 && r4 && r5 && r6 && wSus && wDp && wDp4 && wNames;
         std::wstring d = L"Registry ID    : MachineGuid " + prof.origMachineGuid + L" \u2192 " + tg.machineGuid +
             L" | ProductId " + prof.origProductId + L" \u2192 " + tg.productId +
             L" | HwProfileGuid " + prof.origHwProfileGuid + L" \u2192 " + tg.hwProfileGuid +
@@ -657,6 +685,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         if (prof.origDpPresent) d += L" | DigitalProductId \u2192 random (" + std::to_wstring(prof.origDigitalProductId.size()) + L" B)";
         if (prof.origDp4Present) d += L" | DigitalProductId4 \u2192 random";
         if (!prof.origNames.empty()) d += L" | ComputerName " + prof.origNames[0].val + L" \u2192 " + lastName;
+        if (prof.chwKnown && prof.origChwPresent) d += L" | ComputerHardwareId " + prof.origChw + L" \u2192 " + chwNew;
         if (pass) { setL(L_REG, ST_PASS, L"MachineGuid " + tg.machineGuid.substr(0, 8) + L"\u2026"); ui->OnDetail(d); }
         else {
             std::wstring g1, g2, g3, g4, g5;
@@ -766,6 +795,13 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     SaveProfile(prof);
     DIAG(L"apply done");
 
+    CleanupResult clr; bool interactiveRun = !bootMode && deskLog;
+    if (interactiveRun) {
+        clr = RunPostSpoofCleanup(false);
+        for (auto& l : clr.lines) { ui->OnLog(L"cleanup: " + l); ui->OnDetail(L"Cleanup        : " + l); }
+        Trace(L"cleanup cleaned=%d absent=%d skipped=%d", clr.cleaned, clr.absent, clr.skipped);
+    }
+
     if (!bootMode) {
         if (BootTaskInstalled()) { RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 15000); ui->OnLog(L"boot task active \u2014 automatic reset disabled"); }
         else { bool rok = InstallResetTask(); ui->OnLog(rok ? L"automatic reset on restart scheduled" : L"could not schedule automatic reset"); }
@@ -774,8 +810,20 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     int pass = 0, fail = 0, na = 0;
     for (int i = 0; i < L_COUNT; i++) { if (st[i] == ST_PASS) pass++; else if (st[i] == ST_FAIL) fail++; else if (st[i] == ST_NA) na++; else { st[i] = ST_FAIL; fail++; ui->OnLayer(i, ST_FAIL, L"not applied"); } }
     res.failed = fail; res.pass = pass; res.na = na;
-    ui->OnSummary(fail == 0 ? L"All layers PASS" : (std::to_wstring(fail) + L" layers failed \u2014 see details"));
+    std::wstring sumTxt = (fail == 0) ? std::wstring(L"All layers PASS") : (std::to_wstring(fail) + L" layers failed \u2014 see details");
+    if (interactiveRun && fail == 0) sumTxt += L" \u2014 " + clr.ShortLine();
+    ui->OnSummary(sumTxt);
     ui->OnLog(L"spoof complete: " + std::to_wstring(pass) + L" passed, " + std::to_wstring(fail) + L" failed, " + std::to_wstring(na) + L" not applicable");
+    if (interactiveRun && fail == 0) {
+        wchar_t act[200];
+        swprintf(act, 200, L"Spoof active: %d passed, %d failed, %d N/A  \u00B7  Cleanup: %d cleaned, %d not present, %d skipped", pass, fail, na, clr.cleaned, clr.absent, clr.skipped);
+        std::wstring ck = L"POST-SPOOF CHECKLIST\r\n";
+        ck += std::wstring(L"  \u2022 ") + act + L"\r\n";
+        ck += L"  \u2022 USE A NEW GAME ACCOUNT \u2014 a banned account stays banned\r\n";
+        ck += L"  \u2022 TURN YOUR VPN ON BEFORE LAUNCHING\r\n";
+        ck += L"  \u2022 Do not launch during Apply \u00B7 Verify any time \u00B7 Install Boot Task to keep the spoof after restart";
+        ui->OnChecklist(ck);
+    }
     Trace(L"apply end pass=%d fail=%d na=%d", pass, fail, na);
     if (res.kernelUnavailable) ui->OnLog(L"spoof applied partially \u2014 kernel layer unavailable");
     return res;
@@ -959,11 +1007,13 @@ static int DoVerify(UiSink* ui) {
         { std::vector<uint8_t> gd; if (prof.lastDpPresent) dpOk = RegGetBin(kRegPi, L"DigitalProductId", gd) && gd == prof.lastDigitalProductId; }
         { std::vector<uint8_t> gd; if (prof.lastDp4Present) dp4Ok = RegGetBin(kRegPi, L"DigitalProductId4", gd) && gd == prof.lastDigitalProductId4; }
         if (!prof.lastComputerName.empty()) { for (auto& nv : prof.origNames) { std::wstring g; if (!RegGetStr(nv.path.c_str(), nv.name.c_str(), g) || g != prof.lastComputerName) nameOk = false; } }
-        bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid && susOk && dpOk && dp4Ok && nameOk;
+        bool chwOk = true;
+        { std::wstring gc; if (prof.chwKnown && prof.origChwPresent) chwOk = RegGetStr(kRegSysInfo, L"ComputerHardwareId", gc) && gc == prof.chwTarget; }
+        bool pass = applied && g1 == prof.lastMachineGuid && g2 == prof.lastProductId && g3 == prof.lastHwProfileGuid && g4 == prof.lastMachineId && g5 == prof.lastAdapterUuid && chwOk && susOk && dpOk && dp4Ok && nameOk;
         st[L_REG] = pass ? ST_PASS : ST_FAIL;
         prv[L_REG] = pass ? L"MachineGuid " + prof.lastMachineGuid.substr(0, 8) + L"\u2026" : L"mismatch";
         det[L_REG] = L"Registry ID    : MachineGuid '" + g1 + L"' expected '" + prof.lastMachineGuid + L"' | ProductId '" + g2 + L"' expected '" + prof.lastProductId +
-            L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'";
+            L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'" + ((prof.chwKnown && prof.origChwPresent) ? (L" | ComputerHardwareId expected '" + prof.chwTarget + L"' " + (chwOk ? L"(spoofed)" : L"(mismatch)")) : L"");
     }
     // TPM (v1.27: hiding is opt-in, default = left enabled)
     {
@@ -1055,6 +1105,7 @@ static int DoRevert(UiSink* ui) {
     if (!prof.origProductId.empty()) chkStr(L"ProductId", kRegPi, L"ProductId", prof.origProductId);
     if (!prof.origHwProfileGuid.empty()) chkStr(L"HwProfileGuid", kRegHp, L"HwProfileGuid", prof.origHwProfileGuid);
     if (!prof.origMachineId.empty()) chkStr(L"MachineId", kRegMi, L"MachineId", prof.origMachineId);
+    if (prof.origChwPresent) chkStr(L"ComputerHardwareId", kRegSysInfo, L"ComputerHardwareId", prof.origChw);
     if (prof.origTpmPresent) {
         DWORD cur = 0; bool had = RegGetDword(kRegTpm, L"Start", cur);
         if (had && cur == prof.origTpmStart) ui->OnDetail(L"Restore TPM.Start: already " + std::to_wstring(prof.origTpmStart) + L"  (nothing to restore)");
@@ -1175,6 +1226,7 @@ static RotateResult DoRotateIdentity(UiSink* ui, bool reapply, bool interactive 
     }
     if (haveProf && LoadProfileFile(kProfPath, prof)) {
         prof.targets = TargetSet{};                      // clear identity; orig* untouched
+        prof.chwTarget.clear();
         // keep lastSmbTable: it is the table still present in firmware/RAM this session, so the next Apply can
         // recognise and overwrite it with the new identity (after a reboot the firmware table is the original again)
         prof.version = 3;

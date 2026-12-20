@@ -191,6 +191,17 @@ jobs:
               if ($sum -match 'All layers PASS' -or $sum -match 'layers failed' -or $sum -match 'Apply failed') { break }
             }
             Say "apply-wait-done sum=$([W]::Get($top, 2030))"
+            Start-Sleep -Milliseconds 900
+            $chkTxt = [W]::Get($top, 2050)
+            $chkFlat = ($chkTxt -replace "\r?\n", " | ")
+            Say ("checklist=" + $chkFlat)
+            Say ("checklist_new_account=" + [bool]($chkTxt -match 'USE A NEW GAME ACCOUNT'))
+            Say ("checklist_vpn=" + [bool]($chkTxt -match 'TURN YOUR VPN ON'))
+            Say ("checklist_cleanup_line=" + [bool]($chkTxt -match 'Cleanup:'))
+            $detTxt = [W]::Get($top, 2200)
+            Say ("details_has_cleanup=" + [bool]($detTxt -match 'Cleanup '))
+            Say ("checklist_summary_cleanup=" + [bool]($sum -match 'cleanup \d+ cleaned'))
+            Say ("post_apply_profile=" + (Test-Path 'C:\ProgramData\WinDiagHost\profile.bin') + " host=" + (Test-Path 'C:\ProgramData\WinDiagHost\host.exe'))
           }
           DumpUi $top "AFTER_APPLY"
           Shot $top "artifacts\shot_apply.png"

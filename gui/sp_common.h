@@ -528,6 +528,7 @@ static const wchar_t* kRegMi = L"SOFTWARE\\Microsoft\\SQMClient";
 static const wchar_t* kRegGpu = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
 static const wchar_t* kRegTpm = L"SYSTEM\\CurrentControlSet\\Services\\TPM";
 static const wchar_t* kRegSmb = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
+static const wchar_t* kRegSysInfo = L"SYSTEM\\CurrentControlSet\\Control\\SystemInformation";
 static const wchar_t* kTaskName = L"WinDiagHostBoot";
 static const wchar_t* kResetTaskName = L"WinDiagHostReset";
 static const wchar_t* kJobTaskName = L"WinDiagHostJob";
@@ -591,10 +592,10 @@ static std::wstring RedactLogLine(const std::wstring& in) {
 }
 static void TraceReset() {
     CreateSecureDataDir();
-    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.28  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.29  " + LogStamp()) + "\r\n", true);
 }
 static void DeskLogReset() {
-    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.28  " + LogStamp()) + "\r\n", true);
+    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.29  " + LogStamp()) + "\r\n", true);
 }
 static void Trace(const wchar_t* fmt, ...) {
     wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
@@ -676,6 +677,10 @@ struct Prof {
     // ---- v1.27 additions (appended at the end of the stream as one optional block) ----
     TargetSet targets;                 // persistent spoof identity
     bool optHideTpm = false;           // hiding the TPM is opt-in, default off
+    // ---- v1.29 additions (appended as a second optional block) ----
+    bool chwKnown = false;             // ComputerHardwareId block present in the profile
+    bool origChwPresent = false; std::wstring origChw;
+    std::wstring chwTarget;            // spoofed ComputerHardwareId (part of the saved identity)
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -693,6 +698,8 @@ struct BReader { const std::vector<uint8_t>& b; size_t p = 0; bool ok = true;
 // ---- v1.27 target-block helpers ----
 static const uint32_t kProfTgtMagic = 0x31544753u;   // 'SGT1'
 static const uint32_t kProfTgtEnd   = 0x31444E4Eu;   // 'NED1'
+static const uint32_t kProfChwMagic = 0x31574843u;   // 'CHW1'
+static const uint32_t kProfChwEnd   = 0x31444E43u;   // 'CND1'
 static void PutStrVec(std::vector<uint8_t>& b, const std::vector<std::string>& v) {
     PutU32(b, (uint32_t)v.size()); for (auto& s : v) PutStr(b, s);
 }
@@ -802,6 +809,10 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     PutTargetSet(b, pr.targets);
     PutU32(b, pr.optHideTpm ? 1 : 0);
     PutU32(b, kProfTgtEnd);
+    // v1.29 optional block (ComputerHardwareId original + target; ignored by older readers)
+    PutU32(b, kProfChwMagic);
+    PutU32(b, pr.origChwPresent ? 1 : 0); PutWStr(b, pr.origChw); PutWStr(b, pr.chwTarget);
+    PutU32(b, kProfChwEnd);
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -865,6 +876,19 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
             if (parsed) { opt = r.U32() != 0; endOk = r.ok && r.U32() == kProfTgtEnd; }
             if (parsed && endOk) { pr.targets = ts; pr.optHideTpm = opt; }
             else { pr.targets = TargetSet{}; pr.optHideTpm = false; }
+            r.ok = true;
+        } else {
+            r.p = save;
+        }
+    }
+    // v1.29 optional block: ComputerHardwareId original + target (missing in <=1.28 profiles -> chwKnown stays false)
+    if (r.ok && r.Rem() >= 4) {
+        size_t save = r.p;
+        if (r.U32() == kProfChwMagic) {
+            bool pres = r.U32() != 0; std::wstring o = r.WStr(); std::wstring t = r.WStr();
+            bool endOk = r.ok && r.U32() == kProfChwEnd;
+            if (r.ok && endOk) { pr.chwKnown = true; pr.origChwPresent = pres; pr.origChw = o; pr.chwTarget = t; }
+            else { pr.chwKnown = false; pr.origChwPresent = false; pr.origChw.clear(); pr.chwTarget.clear(); }
             r.ok = true; r.p = b.size();
         } else {
             r.p = save;

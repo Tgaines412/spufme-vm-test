@@ -15,6 +15,7 @@
 #define ID_LOG 1007
 #define ID_ACK 1008
 #define ID_NEWID 1009
+#define ID_CHECK 2050
 #define ID_TITLE 2001
 #define ID_SUBTITLE 2002
 #define ID_PILL0 2010
@@ -34,6 +35,7 @@
 #define WM_APP_BOOTSTATE (WM_APP + 6)
 #define WM_APP_DONE (WM_APP + 7)
 #define WM_APP_OFFER_REPAIR (WM_APP + 8)
+#define WM_APP_CHECK (WM_APP + 9)
 
 // ---------------- colors ----------------
 static const COLORREF C_BG = RGB(13, 15, 20);
@@ -60,6 +62,8 @@ static const COLORREF C_EDIT_FG = RGB(201, 209, 217);
 static const COLORREF C_LINK = RGB(125, 170, 255);
 static const COLORREF C_PANEL = RGB(19, 23, 30);
 static const COLORREF C_PANEL_BORDER = RGB(48, 57, 72);
+static const COLORREF C_CHECK_BG = RGB(15, 40, 27);
+static const COLORREF C_CHECK_FG = RGB(206, 244, 216);
 
 static const wchar_t* kBannerText = L"Setup incomplete or kernel layer unavailable \u2014 follow the steps above and check Details before launching a game.";
 static bool VbsOn();
@@ -85,10 +89,10 @@ static HWND g_hwnd = nullptr;
 static int g_dpi = 96;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
-static HFONT g_fTitle, g_fSub, g_fPill, g_fBtn, g_fBtnBig, g_fBtnSmall, g_fSummary, g_fRowBadge, g_fRowName, g_fRowVal, g_fEdit, g_fPanel;
-static HBRUSH g_brBg, g_brRow, g_brRowFlash, g_brEdit, g_brBanner, g_brPanel;
+static HFONT g_fTitle, g_fSub, g_fPill, g_fBtn, g_fBtnBig, g_fBtnSmall, g_fSummary, g_fRowBadge, g_fRowName, g_fRowVal, g_fEdit, g_fPanel, g_fCheck;
+static HBRUSH g_brBg, g_brRow, g_brRowFlash, g_brEdit, g_brBanner, g_brPanel, g_brCheck;
 
-static HWND g_title, g_sub, g_pill[4], g_banner, g_summary, g_panel, g_btnAck;
+static HWND g_title, g_sub, g_pill[4], g_banner, g_check, g_summary, g_panel, g_btnAck;
 static HWND g_btnApply, g_btnVerify, g_btnRevert, g_btnNewId, g_btnBoot, g_btnExit, g_btnDetails, g_btnLog;
 static HWND g_editDetails, g_editLog;
 static HWND g_rowBadge[L_COUNT], g_rowName[L_COUNT], g_rowPrev[L_COUNT];
@@ -110,6 +114,7 @@ static bool g_ack = false, g_runStarted = false;
 static COLORREF g_summaryColor = C_MUTED;
 static std::wstring g_summaryText;
 static int g_pendTick = 0;
+static bool g_checkVis = false; static std::wstring g_checkText; static bool g_trayOn = false;
 
 // ---------------- small helpers ----------------
 static COLORREF BadgeColor(int st) {
@@ -140,7 +145,7 @@ static void CreateFonts() {
     if (g_fTitle) DeleteObject(g_fTitle); if (g_fSub) DeleteObject(g_fSub); if (g_fPill) DeleteObject(g_fPill);
     if (g_fBtn) DeleteObject(g_fBtn); if (g_fBtnBig) DeleteObject(g_fBtnBig); if (g_fBtnSmall) DeleteObject(g_fBtnSmall);
     if (g_fSummary) DeleteObject(g_fSummary); if (g_fRowBadge) DeleteObject(g_fRowBadge); if (g_fRowName) DeleteObject(g_fRowName);
-    if (g_fRowVal) DeleteObject(g_fRowVal); if (g_fEdit) DeleteObject(g_fEdit); if (g_fPanel) DeleteObject(g_fPanel);
+    if (g_fRowVal) DeleteObject(g_fRowVal); if (g_fEdit) DeleteObject(g_fEdit); if (g_fPanel) DeleteObject(g_fPanel); if (g_fCheck) DeleteObject(g_fCheck);
     g_fTitle = MakeFont(24, FW_SEMIBOLD, L"Segoe UI");
     g_fSub = MakeFont(11, FW_NORMAL, L"Segoe UI");
     g_fPill = MakeFont(11, FW_SEMIBOLD, L"Segoe UI Symbol");
@@ -153,10 +158,11 @@ static void CreateFonts() {
     g_fRowVal = MakeFont(10, FW_NORMAL, L"Segoe UI");
     g_fEdit = MakeFont(10, FW_NORMAL, L"Consolas");
     g_fPanel = MakeFont(10, FW_NORMAL, L"Segoe UI");
+    g_fCheck = MakeFont(11, FW_SEMIBOLD, L"Segoe UI");
 }
 static void CreateBrushes() {
     g_brBg = CreateSolidBrush(C_BG); g_brRow = CreateSolidBrush(C_ROW); g_brRowFlash = CreateSolidBrush(C_ROW_FLASH);
-    g_brEdit = CreateSolidBrush(C_EDIT_BG); g_brBanner = CreateSolidBrush(C_BANNER_BG); g_brPanel = CreateSolidBrush(C_PANEL);
+    g_brEdit = CreateSolidBrush(C_EDIT_BG); g_brBanner = CreateSolidBrush(C_BANNER_BG); g_brPanel = CreateSolidBrush(C_PANEL); g_brCheck = CreateSolidBrush(C_CHECK_BG);
 }
 static void ApplyFonts() {
     SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fTitle, TRUE);
@@ -164,6 +170,7 @@ static void ApplyFonts() {
     for (int i = 0; i < 4; i++) SendMessageW(g_pill[i], WM_SETFONT, (WPARAM)g_fPill, TRUE);
     SendMessageW(g_banner, WM_SETFONT, (WPARAM)g_fPill, TRUE);
     SendMessageW(g_panel, WM_SETFONT, (WPARAM)g_fPanel, TRUE);
+    SendMessageW(g_check, WM_SETFONT, (WPARAM)g_fCheck, TRUE);
     SendMessageW(g_btnAck, WM_SETFONT, (WPARAM)g_fBtn, TRUE);
     SendMessageW(g_summary, WM_SETFONT, (WPARAM)g_fSummary, TRUE);
     SendMessageW(g_btnApply, WM_SETFONT, (WPARAM)g_fBtnBig, TRUE);
@@ -192,12 +199,14 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.28", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.29", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[4] = { L"Admin \u2717", L"System Policy \u2717", L"Smart App Control \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     ShowWindow(g_banner, SW_HIDE);
     g_panel = MkStatic(hwnd, ID_PANEL, kPanelText, SS_LEFT | SS_NOPREFIX | WS_BORDER);
+    g_check = MkStatic(hwnd, ID_CHECK, L"", SS_LEFT | SS_NOPREFIX | WS_BORDER);
+    ShowWindow(g_check, SW_HIDE);
     g_btnAck = MkButton(hwnd, ID_ACK, L"I have read the steps and closed games / anti-cheat");
     g_btnApply = MkButton(hwnd, ID_APPLY, L"Apply Spoof");
     g_btnVerify = MkButton(hwnd, ID_VERIFY, L"Verify");
@@ -237,6 +246,13 @@ static void Layout() {
         ShowWindow(g_banner, SW_SHOWNA);
         y += S(30) + S(10);
     } else ShowWindow(g_banner, SW_HIDE);
+    bool showCheck = g_checkVis && !g_checkText.empty();
+    if (showCheck) {
+        int chkH = S(88);
+        MoveWindow(g_check, pad, y, W - 2 * pad, chkH, TRUE);
+        ShowWindow(g_check, SW_SHOWNA);
+        y += chkH + S(6);
+    } else ShowWindow(g_check, SW_HIDE);
     MoveWindow(g_panel, pad, y, W - 2 * pad, S(128), TRUE);
     y += S(128) + S(6);
     MoveWindow(g_btnAck, pad, y, W - 2 * pad, S(30), TRUE);
@@ -288,6 +304,28 @@ static void Layout() {
         ShowWindow(g_editLog, SW_HIDE);
     }
     InvalidateRect(g_hwnd, nullptr, TRUE);
+}
+
+static void HideChecklist() {
+    if (!g_checkVis && g_checkText.empty()) return;
+    g_checkVis = false; g_checkText.clear();
+    if (g_check) { SetWindowTextW(g_check, L""); ShowWindow(g_check, SW_HIDE); }
+    Layout();
+}
+
+static void ShowSpoofToast() {
+    NOTIFYICONDATAW nid{}; nid.cbSize = sizeof(nid); nid.hWnd = g_hwnd; nid.uID = 0x571;
+    nid.uFlags = NIF_ICON | NIF_INFO; nid.hIcon = LoadIconW(nullptr, IDI_INFORMATION);
+    lstrcpynW(nid.szTip, L"Spufme", 64);
+    lstrcpynW(nid.szInfoTitle, L"Spufme \u2014 spoof complete", 64);
+    lstrcpynW(nid.szInfo, L"Use a NEW game account \u00B7 Turn VPN ON before launching", 256);
+    nid.dwInfoFlags = NIIF_INFO;
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) { g_trayOn = true; nid.uFlags = NIF_INFO; Shell_NotifyIconW(NIM_MODIFY, &nid); SetTimer(g_hwnd, 2, 10000, nullptr); }
+}
+static void RemoveSpoofToast() {
+    if (!g_trayOn) return;
+    NOTIFYICONDATAW nid{}; nid.cbSize = sizeof(nid); nid.hWnd = g_hwnd; nid.uID = 0x571;
+    Shell_NotifyIconW(NIM_DELETE, &nid); g_trayOn = false; if (g_hwnd) KillTimer(g_hwnd, 2);
 }
 
 // ---------------- preflight ----------------
@@ -531,6 +569,14 @@ struct GuiSink : UiSink {
         auto* s = new std::wstring(text); PostMessageW(g_hwnd, WM_APP_SUMMARY, 0, (LPARAM)s);
     }
     void OnBanner(bool show) override { PostMessageW(g_hwnd, WM_APP_BANNER, show ? 1 : 0, 0); }
+    void OnChecklist(const std::wstring& text) override {
+        std::wstring cur;
+        for (size_t i = 0; i <= text.size(); i++) {
+            if (i == text.size() || text[i] == L'\n') { if (!cur.empty() && cur.back() == L'\r') cur.pop_back(); if (!cur.empty()) DeskLog(L"CHECK   " + cur); cur.clear(); }
+            else cur.push_back(text[i]);
+        }
+        auto* s = new std::wstring(text); PostMessageW(g_hwnd, WM_APP_CHECK, 0, (LPARAM)s);
+    }
 };
 static GuiSink g_sink;
 
@@ -621,6 +667,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (h == g_banner) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BANNER_BG); SetTextColor(dc, C_BANNER_FG); return (LRESULT)g_brBanner; }
         if (h == g_panel) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_PANEL); SetTextColor(dc, C_TEXT); return (LRESULT)g_brPanel; }
+        if (h == g_check) { SetBkMode(dc, OPAQUE); SetBkColor(dc, C_CHECK_BG); SetTextColor(dc, C_CHECK_FG); return (LRESULT)g_brCheck; }
         SetBkMode(dc, OPAQUE); SetBkColor(dc, C_BG);
         if (h == g_title) { SetTextColor(dc, C_TEXT); return (LRESULT)g_brBg; }
         if (h == g_sub) { SetTextColor(dc, C_MUTED); return (LRESULT)g_brBg; }
@@ -679,13 +726,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (HIWORD(wParam) == BN_CLICKED) {
             int id = LOWORD(wParam);
             if (id == ID_ACK) { if (!g_busy) { g_ack = !g_ack; InvalidateRect(g_btnAck, nullptr, TRUE); UpdateButtons(); if (!g_runStarted) SetSummary(IdleSummary()); } }
-            else if (id == ID_APPLY) { if (!g_busy && g_pf.Pass() && g_ack) { g_runStarted = true; ResetRowsPending(); g_bannerKernel = false; SetSummary(L"Applying spoof\u2026"); StartWorker(ApplyThreadProc, nullptr); } }
-            else if (id == ID_VERIFY) { if (!g_busy) StartWorker(VerifyThreadProc, nullptr); }
-            else if (id == ID_REVERT) { if (!g_busy) StartWorker(RevertThreadProc, nullptr); }
+            else if (id == ID_APPLY) { if (!g_busy && g_pf.Pass() && g_ack) { HideChecklist(); g_runStarted = true; ResetRowsPending(); g_bannerKernel = false; SetSummary(L"Applying spoof\u2026"); StartWorker(ApplyThreadProc, nullptr); } }
+            else if (id == ID_VERIFY) { if (!g_busy) { HideChecklist(); StartWorker(VerifyThreadProc, nullptr); } }
+            else if (id == ID_REVERT) { if (!g_busy) { HideChecklist(); StartWorker(RevertThreadProc, nullptr); } }
             else if (id == ID_NEWID) {
                 if (!g_busy && g_pf.Pass() && g_ack) {
                     if (MessageBoxW(hwnd, L"Generate a new hardware identity?\r\n\r\nIf a spoof is active, the current values are restored first and the new identity is then applied. The previous identity cannot be recovered.", L"Spufme \u2014 rotate identity", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
-                        g_runStarted = true; ResetRowsPending(); g_bannerKernel = false;
+                        HideChecklist(); g_runStarted = true; ResetRowsPending(); g_bannerKernel = false;
                         SetSummary(L"Rotating identity\u2026");
                         StartWorker(RotateThreadProc, nullptr);
                     }
@@ -699,6 +746,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_TIMER: {
+        if (wParam == 2) { RemoveSpoofToast(); return 0; }
         if (wParam == 1) {
             if (g_firstTick) { g_firstTick = false; g_bootInstalled = BootTaskInstalled(); PostMessageW(hwnd, WM_APP_BOOTSTATE, g_bootInstalled ? 1 : 0, 0); }
             g_pendTick++;
@@ -750,6 +798,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         InvalidateRect(g_btnBoot, nullptr, TRUE);
         return 0;
     }
+    case WM_APP_CHECK: {
+        std::wstring* s = (std::wstring*)lParam;
+        if (s) { g_checkText = *s; delete s; }
+        g_checkVis = !g_checkText.empty();
+        if (g_check) SetWindowTextW(g_check, g_checkText.c_str());
+        bool fg = (GetForegroundWindow() == hwnd);
+        Layout();
+        if (g_checkVis && !fg) ShowSpoofToast();
+        return 0;
+    }
     case WM_APP_DONE: {
         DoneMsg* d = (DoneMsg*)lParam; int kind = 0; bool ku = false; DWORD code = 0;
         if (d) { kind = d->kind; ku = d->kernelUnavailable; code = d->code; delete d; }
@@ -783,6 +841,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        RemoveSpoofToast();
         KillTimer(hwnd, 1);
         PostQuitMessage(0);
         return 0;
@@ -811,6 +870,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool sivProbe = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--sivprobe") == 0;
     bool drvTest = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--drvtest") == 0;
     bool auditCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--audit") == 0;
+    bool cleanupCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--cleanup") == 0;
     bool rotate = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--rotate") == 0;
     bool rotateApply = rotate && argc >= 3 && argv[2] && _wcsicmp(argv[2], L"--apply") == 0;
     bool tpmHide = argc >= 3 && argv[1] && _wcsicmp(argv[1], L"--tpm-hide") == 0;
@@ -828,6 +888,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         bool ok = SaveProfile(pr);
         hs.Out(std::wstring(L"tpm hide ") + (tpmOn ? L"enabled" : L"disabled") + (ok ? L"" : L" (save failed)"));
         return ok ? 0 : 2;
+    }
+    if (cleanupCli) {
+        CleanupResult r = RunPostSpoofCleanup(false);
+        std::wstring o = L"spufme cleanup\r\n";
+        for (auto& l : r.lines) o += L"  " + l + L"\r\n";
+        o += r.SummaryLine() + L"\r\n";
+        std::string s = W2U(o); HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
+        if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+        return 0;
     }
     if (auditCli) return RunAuditCli();
     if (drvTest) return RunDrvTestCli(drvPath, drvDev);
