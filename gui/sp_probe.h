@@ -1,4 +1,4 @@
-// sp_probe.h — diagnostic CLI: page-table page mappability + VA translation test via EPROCESS CR3.
+// sp_probe.h — diagnostic CLI: scan for a kernel PML4 page (translates kbase to MZ) and test VA translation.
 #pragma once
 #include "sp_kernel.h"
 #include <winsock2.h>
@@ -34,7 +34,9 @@ static uint64_t PTranslate(KernelLayer& kl, uint64_t cr3, uint64_t va, std::wstr
         if (lvl == 2 && (e & 0x80)) return (e & 0x000FFFFFFFE00000ULL) | (va & 0x1FFFFFULL);
         table = e & 0x000FFFFFFFFFF000ULL;
     }
-    return 0;
+    uint32_t idx = (uint32_t)((va >> 12) & 0x1FF); uint64_t e = 0;
+    if (!kl.PhysRead(table + idx * 8, &e, 8) || !(e & 1)) { why = L"leaf"; return 0; }
+    return (e & 0x000FFFFFFFFFF000ULL) | (va & 0xFFF);
 }
 
 static int RunSivProbeCli() {
@@ -50,57 +52,42 @@ static int RunSivProbeCli() {
     uint64_t kbase = kl.ntBase;
     ProbePost(L"resolve ok=" + std::to_wstring(rb ? 1 : 0) + L" base=" + HexW(kbase));
     kl.EnsureRanges();
-
-    // 1) firmware SMBIOS table via loaded-kernel PE variable
-    {
-        uint64_t fp = 0; std::wstring fw;
-        bool ok = kl.FindKernelFirmwareTablePhys(kc.prof->rvaWmipPhys, fp, fw);
-        ProbePost(L"fwvar ok=" + std::to_wstring(ok ? 1 : 0) + L" phys=" + HexW(fp) + L" why=" + fw);
-        if (ok) {
-            std::vector<uint8_t> rr, rt; bool rok = ReadRsmbRaw(rr, &rt);
-            std::vector<uint8_t> tbl(rt.size() ? rt.size() : 0x800);
-            kl.PhysRead(fp, tbl.data(), (uint32_t)tbl.size());
-            ProbePost(L"fwvar table type1=" + std::to_wstring(WalkSmbios(tbl).type1) + L" sameAsRsmb=" + std::to_wstring((rok && rt.size() == tbl.size() && memcmp(rt.data(), tbl.data(), rt.size()) == 0) ? 1 : 0));
-        }
-    }
-    // 2) EPROCESS scan for System -> CR3 page mappability + VA translation
-    int cands = 0, named = 0, sysFound = 0;
-    uint64_t sysCr3 = 0; std::string sysName;
-    kl.ForEachUsedRegion(0x700, [&](uint64_t blockPos, uint64_t blockLen, const uint8_t* data, uint32_t rd) {
-        if (sysFound) return;
-        if (rd < 0x700) return;
-        for (uint64_t off = 0; off < blockLen && off + 0x700 <= rd; off++) {
-            if (data[off] != 'P' || data[off + 1] != 'r' || data[off + 2] != 'o' || data[off + 3] != 'c') continue;
-            cands++;
-            const uint8_t* w = data + off + 0x10;   // EPROCESS base assumed at tag+0x10
-            char nm[16] = {}; memcpy(nm, w + 0x5A8, 15);
-            bool printable = true; for (int k = 0; k < 15 && nm[k]; k++) if ((unsigned char)nm[k] < 0x20 || (unsigned char)nm[k] > 0x7E) { printable = false; break; }
-            if (!printable) continue;
-            named++;
-            if (strncmp(nm, "System", 6) == 0) {
-                uint64_t cr3 = 0; memcpy(&cr3, w + 0x28, 8); cr3 &= 0x000FFFFFFFFFF000ULL;
-                if (cr3) { sysFound = 1; sysCr3 = cr3; sysName = nm; return; }
-            }
+    uint64_t kbIdx = (kbase >> 39) & 0x1FF;
+    int tried = 0, found = 0; uint64_t foundCr3 = 0, wmipVal = 0, slab = 0;
+    LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
+    kl.ForEachUsedRegion(0, [&](uint64_t blockPos, uint64_t blockLen, const uint8_t* data, uint32_t rd) {
+        if (found) return;
+        for (uint32_t p = 0; p + 0x1000 <= rd; p += 0x1000) {
+            const uint64_t* ent = (const uint64_t*)(data + p);
+            uint64_t e = ent[kbIdx];
+            if (!(e & 1) || (e & 0x80)) continue;
+            uint64_t nxt = e & 0x000FFFFFFFFFF000ULL;
+            if ((nxt & 0xFFF) || nxt >= 0x8000000000ULL) continue;
+            int zeroUser = 0; for (int i = 0; i < 256; i++) if (!ent[i]) zeroUser++;
+            if (zeroUser < 240) continue;
+            tried++;
+            uint64_t cr3 = blockPos + p;
+            std::wstring w;
+            uint64_t kpa = PTranslate(kl, cr3, kbase, w);
+            uint16_t mz = 0; kl.PhysRead(kpa, &mz, 2);
+            if (mz != 0x5A4D) continue;
+            uint64_t vpa = PTranslate(kl, cr3, kbase + kc.prof->rvaWmipPhys, w);
+            uint64_t var = 0; kl.PhysRead(vpa, &var, 8);
+            uint64_t lpa = PTranslate(kl, cr3, kbase + kc.prof->rvaWmipLen, w);
+            uint32_t len = 0; kl.PhysRead(lpa, &len, 4);
+            uint64_t mpa = PTranslate(kl, cr3, kbase + kc.prof->rvaPsLoadedModuleList, w);
+            uint64_t flink = 0; kl.PhysRead(mpa, &flink, 8);
+            if (var && var < 0x8000000000ULL && len >= 0x30 && len <= 0x10000) { found = 1; foundCr3 = cr3; wmipVal = var; slab = len; return; }
         }
     });
-    ProbePost(L"eproc cands=" + std::to_wstring(cands) + L" named=" + std::to_wstring(named) + L" sysFound=" + std::to_wstring(sysFound) + L" cr3=" + HexW(sysCr3));
-    if (sysCr3) {
-        std::vector<uint8_t> pg(0x1000, 0);
-        DWORD ret = 0; SetLastError(0);
-        BOOL ok13 = DeviceIoControl(kl.dev, 0x13, &sysCr3, 8, pg.data(), 0x1000, &ret, nullptr);
-        DWORD e13 = ok13 ? 0 : GetLastError();
-        uint64_t e0 = 0; memcpy(&e0, pg.data(), 8);
-        DWORD ret10 = 0; SetLastError(0); std::vector<uint8_t> pg10(0x1000, 0);
-        BOOL ok10 = DeviceIoControl(kl.dev, 0x10, &sysCr3, 8, pg10.data(), 0x1000, &ret10, nullptr);
-        DWORD e10 = ok10 ? 0 : GetLastError();
-        uint64_t e0b = 0; memcpy(&e0b, pg10.data(), 8);
-        ProbePost(L"cr3page 13ok=" + std::to_wstring(ok13 ? 1 : 0) + L" e13=" + std::to_wstring(e13) + L" e0=" + HexW(e0) + L" 10ok=" + std::to_wstring(ok10 ? 1 : 0) + L" e10=" + std::to_wstring(e10) + L" e0b=" + HexW(e0b));
-        std::wstring w2;
-        uint64_t kpa = PTranslate(kl, sysCr3, kbase, w2);
-        uint16_t mz = 0; kl.PhysRead(kpa, &mz, 2);
-        uint64_t vpa = PTranslate(kl, sysCr3, kbase + kc.prof->rvaWmipPhys, w2);
-        uint64_t var = 0; kl.PhysRead(vpa, &var, 8);
-        ProbePost(L"translate kpa=" + HexW(kpa) + L" mz=" + HexW(mz) + L" wmipVar=" + HexW(var) + L" why=" + w2);
+    QueryPerformanceCounter(&t1);
+    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    ProbePost(L"pml4scan tried=" + std::to_wstring(tried) + L" found=" + std::to_wstring(found) + L" cr3=" + HexW(foundCr3) + L" wmipVar=" + HexW(wmipVal) + L" len=" + std::to_wstring(slab) + L" ms=" + std::to_wstring((long long)ms));
+    if (found) {
+        std::vector<uint8_t> tbl(slab);
+        kl.PhysRead(wmipVal, tbl.data(), (uint32_t)slab);
+        std::vector<uint8_t> rr, rt; bool rok = ReadRsmbRaw(rr, &rt);
+        ProbePost(L"fwtable type1=" + std::to_wstring(WalkSmbios(tbl).type1) + L" sameAsRsmb=" + std::to_wstring((rok && rt.size() == tbl.size() && memcmp(rt.data(), tbl.data(), tbl.size()) == 0) ? 1 : 0));
     }
     kl.Unload();
     ProbePost(L"probe end ok");
