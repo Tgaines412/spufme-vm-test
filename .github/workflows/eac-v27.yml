@@ -3,6 +3,7 @@ name: spufme-eac-v27
 on:
   push:
     paths:
+      - 'gui/spufme.exe'
       - '.github/workflows/eac-v27.yml'
   workflow_dispatch:
 jobs:

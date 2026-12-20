@@ -176,11 +176,11 @@ static void RefreshWmiSnap(WmiSnap& w, const std::string* wantUuid, const std::s
 // ======================= APPLY =======================
 struct ApplyResult { int failed = 0; int pass = 0; int na = 0; bool kernelUnavailable = false; uint32_t code = 0; };
 
-static ApplyResult DoApply(UiSink* ui, bool bootMode) {
+static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     ApplyResult res;
     DIAG(L"apply begin");
     TraceReset();
-    if (!bootMode) DeskLogReset();
+    if (!bootMode && deskLog) DeskLogReset();
     Trace(L"apply start boot=%d", bootMode ? 1 : 0);
     ui->OnBanner(false);
     ui->OnDetail(L"", true);
@@ -368,7 +368,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             } else { setL(L_PHYSMAP, ST_FAIL, L"table unavailable"); ui->OnDetail(L"Physical Map   : table unavailable"); }
         } else { setL(L_PHYSMAP, ST_FAIL, L"unresolved"); ui->OnDetail(L"Physical Map   : unavailable (kernel base unresolved)"); }
         // disk serials: scan physical RAM for the identity text, write in place, confirm through the storage query
-        int disksSeen = 0, disksOk = 0, disksFail = 0; std::wstring diskWhy;
+        int disksSeen = 0, disksOk = 0, disksFail = 0, disksShort = 0; std::wstring diskWhy;
         if (kaslrOk) {
             for (int di = 0; di < 8; di++) {
                 Trace(L"disk probe %d", di);
@@ -377,6 +377,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 if (h == INVALID_HANDLE_VALUE) { DIAG(L"disk " + std::to_wstring(di) + L" open failed err=" + std::to_wstring(GetLastError())); continue; }
                 std::string serial = TrimSp(DiskSerialProp(h)); CloseHandle(h);
                 if (serial.empty()) { DIAG(L"disk " + std::to_wstring(di) + L" serial empty"); continue; }
+                if (serial.size() < 4) { DIAG(L"disk " + std::to_wstring(di) + L" serial too short len=" + std::to_wstring(serial.size())); disksShort++; continue; }
                 disksSeen++;
                 std::wstring origW = U2W(serial);
                 std::vector<uint8_t> origX(serial.size());
@@ -450,8 +451,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         if (kaslrOk) {
             Trace(L"disk row update (seen=%d ok=%d fail=%d)", disksSeen, disksOk, disksFail);
             if (disksSeen == 0) {
-                setL(L_DISK, ST_NA, L"no disk serial exposed");
-                ui->OnDetail(L"Disk Serial    : not exposed by this system");
+                if (disksShort > 0) { setL(L_DISK, ST_NA, L"serial too short to spoof"); ui->OnDetail(L"Disk Serial    : " + std::to_wstring(disksShort) + L" drive(s) report a serial shorter than 4 characters \u2014 skipped"); }
+                else { setL(L_DISK, ST_NA, L"no disk serial exposed"); ui->OnDetail(L"Disk Serial    : not exposed by this system"); }
             } else if (disksFail == 0) {
                 setL(L_DISK, ST_PASS, Ellipsis(diskTg[0].spoof, 30));
                 std::wstring d = L"Disk Serial    : ";
@@ -1157,7 +1158,7 @@ static int DoRevert(UiSink* ui) {
 struct RotateResult { int failed = 0; bool rotated = false; bool appliedNew = false; bool kernelUnavailable = false; };
 
 // v1.27: explicit identity rotation. Originals (orig*) are never touched; only the spoof target set is cleared.
-static RotateResult DoRotateIdentity(UiSink* ui, bool reapply) {
+static RotateResult DoRotateIdentity(UiSink* ui, bool reapply, bool interactive = true) {
     RotateResult rr;
     ui->OnLog(L"identity rotation requested");
     Prof prof;
@@ -1182,7 +1183,7 @@ static RotateResult DoRotateIdentity(UiSink* ui, bool reapply) {
         ui->OnLog(wasApplied ? L"old identity reverted \u2014 generating a new identity" : L"identity targets cleared \u2014 the next Apply generates a new identity");
     }
     if (reapply) {
-        ApplyResult ar = DoApply(ui, false);
+        ApplyResult ar = DoApply(ui, false, interactive);
         rr.appliedNew = true; rr.failed = ar.failed; rr.kernelUnavailable = ar.kernelUnavailable;
         if (hadBoot) { if (InstallBootTask()) ui->OnLog(L"boot task reinstalled"); else ui->OnLog(L"boot task reinstall failed"); }
     } else {

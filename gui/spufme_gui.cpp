@@ -843,7 +843,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     if (boot) return RunHeadless();
     if (rotate) {
         HeadlessSink hs; hs.Out(L"spufme rotate identity");
-        RotateResult rr = DoRotateIdentity(&hs, rotateApply);
+        RotateResult rr = DoRotateIdentity(&hs, rotateApply, false);
         return rr.failed == 0 ? 0 : 2;
     }
     if (restoreOnce) return RunRestoreOnce();
