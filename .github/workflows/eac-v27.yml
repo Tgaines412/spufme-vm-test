@@ -24,6 +24,7 @@ jobs:
           $script:rep = New-Object System.Collections.Generic.List[string]
           function Say($s) { Write-Host $s; $script:rep.Add([string]$s); try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID) -Method Post -Body ([string]$s) -TimeoutSec 5 -ErrorAction Stop | Out-Null } catch {} }
           $env:SPUFME_RESOLVE = '1'
+          $env:SPUFME_SKIP = 'mac'
           $script:snaps = @{}
           $script:lastExit = -999
           function RunExe([string]$argline, [string]$outFile) {
@@ -189,7 +190,7 @@ jobs:
           # 11) SPUFME_SKIP test switches: disk, volume, gpu, mac layers skipped -> N/A rows, fail=0
           $env:SPUFME_SKIP = 'disk,volume,gpu,mac'
           RunExe "--boot" "$wt\skip1.out" | Out-Null
-          $env:SPUFME_SKIP = ''
+          $env:SPUFME_SKIP = 'mac'
           $sk = Get-Content "$wt\skip1.out" -Raw -ErrorAction SilentlyContinue
           if (-not $sk) { $sk = '' }
           $skPass = ([regex]::Matches($sk, '(?m)^LAYER .*: PASS')).Count

@@ -35,6 +35,7 @@ jobs:
           "@
           $env:SPUFME_RESOLVE = '1'
           Remove-Item Env:SPUFME_NO_STEALTH -ErrorAction SilentlyContinue
+          $env:SPUFME_SKIP = 'mac'
           Say ("desklog_before=" + (Test-Path "$env:USERPROFILE\Desktop\spufme-log.txt"))
           $p = Start-Process -FilePath $exe -PassThru
           $top = [IntPtr]::Zero

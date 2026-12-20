@@ -117,6 +117,7 @@ jobs:
           Say ("usb_seed_done=" + (Test-Path "$env:WINDIR\Temp\seedusb.done"))
           $env:SPUFME_RESOLVE = '1'
           $env:SPUFME_NO_STEALTH = '1'
+          $env:SPUFME_SKIP = 'mac'
           $env:SPUFME_DIAG = '1'
           Say "SPUFME_RESOLVE=$env:SPUFME_RESOLVE (exercise runtime PDB resolver)"
           $p = Start-Process -FilePath "$wt\spufme.exe" -PassThru

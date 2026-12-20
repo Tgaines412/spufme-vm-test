@@ -128,8 +128,10 @@ static std::wstring MacToW(const uint8_t m[6]) { wchar_t b[24]; swprintf(b, 24, 
 struct MacAdapter { std::wstring guid, desc, name; uint8_t cur[6] = {}, perm[6] = {}; bool havePerm = false; };
 static bool MacDescVirtual(const std::wstring& d) {
     std::wstring lo; for (auto c : d) lo.push_back((wchar_t)towlower(c));
-    for (const wchar_t* n : { L"virtual", L"hyper-v", L"vmware", L"virtualbox", L"vbox", L"tap-", L"wintun", L"loopback", L"pseudo",
-                              L"wan miniport", L"tunnel", L"bluetooth", L"npcap", L"kernel debug", L"teredo", L"isatap", L"6to4", L"mellanox" })
+    for (const wchar_t* n : { L"virtual", L"hyper-v", L"hyperv", L"vmware", L"virtualbox", L"vbox", L"tap-", L"wintun", L"loopback", L"pseudo",
+                              L"wan miniport", L"tunnel", L"bluetooth", L"npcap", L"kernel debug", L"teredo", L"isatap", L"6to4", L"mellanox",
+                              L"virtio", L"vmbus", L"vmxnet", L"xen", L"qemu", L"kvm", L"red hat", L"amazon", L"aws", L"ena ", L"elastic network",
+                              L"google", L"gve", L"sriov", L"multiplexor", L"lbfo", L"microsoft network adapter", L"vswitch", L" nat " })
         if (lo.find(n) != std::wstring::npos) return true;
     return false;
 }
