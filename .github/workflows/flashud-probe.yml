@@ -40,6 +40,10 @@ jobs:
           %ManufacturerName%=Standard,NTamd64
           [Standard.NTamd64]
           %DeviceName%=Install, ROOT\FlashUDTest
+          [SourceDisksNames]
+          1=%DiskName%,,,
+          [SourceDisksFiles]
+          flashud.sys=1,,
           [DestinationDirs]
           Drivers=12
           [Install]
@@ -57,6 +61,7 @@ jobs:
           ProviderName="Probe"
           ManufacturerName="Probe"
           DeviceName="FlashUD Probe"
+          DiskName="FlashUD Probe Disk"
           ServiceName="FlashUD Probe"
           "@ | Set-Content -Path $inf -Encoding Unicode
           $code = @'
