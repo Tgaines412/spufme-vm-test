@@ -15,6 +15,7 @@ static const wchar_t* kLayerNames[L_COUNT] = {
 };
 static bool BootTaskInstalled();
 static bool InstallResetTask();
+static bool InstallBootTask();
 
 struct UiSink {
     virtual ~UiSink() {}
@@ -45,24 +46,52 @@ struct SmbTargetSets {
     SmbTargets smb;
     std::string uuidStr;
     std::wstring machineGuid, productId, hwProfileGuid, machineId, adapterUuid;
-    std::vector<std::wstring> macs;
+    std::wstring susClientId, computerName;
+    std::vector<uint8_t> digitalProductId, digitalProductId4;
 };
-static void MakeRunTargets(const Prof& prof, SmbTargetSets& tg) {
-    MakeSmbTargets(prof.origTable, tg.smb);
-    tg.uuidStr = GuidStr(tg.smb.uuid);
-    tg.machineGuid = RandomGUID(false, HasLowerW(prof.origMachineGuid));
-    tg.productId = U2W(RandomizeLike(W2U(prof.origProductId)));
-    tg.hwProfileGuid = RandomGUID(prof.origHwProfileGuid.size() && prof.origHwProfileGuid[0] == L'{', HasLowerW(prof.origHwProfileGuid));
-    tg.machineId = RandomGUID(prof.origMachineId.size() && prof.origMachineId[0] == L'{', HasLowerW(prof.origMachineId));
-    if (!prof.origAdapterUuid.empty()) tg.adapterUuid = U2W(RandomizeLike(W2U(prof.origAdapterUuid)));
-    else tg.adapterUuid = RandomGUID(false, false);
-    tg.macs.resize(prof.nics.size());
-    for (size_t i = 0; i < prof.nics.size(); i++) tg.macs[i] = RandMac();
+
+// v1.27: mint the persistent spoof identity once (new profile, <=1.26 profile without a target block,
+// or after Rotate Identity). Never touches prof.orig*.
+static void EnsureTargets(Prof& prof) {
+    TargetSet& t = prof.targets;
+    if (t.valid) return;
+    t = TargetSet{};
+    MakeSmbTargets(prof.origTable, t.smb);
+    t.machineGuid   = RandomGUID(false, HasLowerW(prof.origMachineGuid));
+    t.productId     = U2W(RandomizeLike(W2U(prof.origProductId)));
+    t.hwProfileGuid = RandomGUID(!prof.origHwProfileGuid.empty() && prof.origHwProfileGuid[0] == L'{', HasLowerW(prof.origHwProfileGuid));
+    t.machineId     = RandomGUID(!prof.origMachineId.empty() && prof.origMachineId[0] == L'{', HasLowerW(prof.origMachineId));
+    t.adapterUuid   = prof.origAdapterUuid.empty() ? RandomGUID(false, false) : U2W(RandomizeLike(W2U(prof.origAdapterUuid)));
+    if (prof.origSusClientIdPresent)
+        t.susClientId = RandomGUID(!prof.origSusClientId.empty() && prof.origSusClientId[0] == L'{', HasLowerW(prof.origSusClientId));
+    if (prof.origDpPresent)  { t.digitalProductId  = prof.origDigitalProductId;  if (!t.digitalProductId.empty())  RandFill(t.digitalProductId.data(),  t.digitalProductId.size()); }
+    if (prof.origDp4Present) { t.digitalProductId4 = prof.origDigitalProductId4; if (!t.digitalProductId4.empty()) RandFill(t.digitalProductId4.data(), t.digitalProductId4.size()); }
+    if (!prof.origNames.empty()) t.computerName = RandomizeNameLike(prof.origNames[0].val);
+    t.diskSer.assign(8, std::string());
+    t.edidSpoof.resize(prof.edids.size());
+    for (size_t i = 0; i < prof.edids.size(); i++) t.edidSpoof[i] = PatchEdid(prof.edids[i].orig);
+    t.mintedStamp = (uint64_t)time(nullptr);
+    t.valid = true;
+    prof.version = 3;
+}
+
+// v1.27: materialize this run's targets from the persisted set. No RNG here.
+static void BuildRunTargets(const Prof& prof, SmbTargetSets& tg) {
+    const TargetSet& t = prof.targets;
+    tg.smb = t.smb;
+    tg.uuidStr = GuidStr(t.smb.uuid);
+    tg.machineGuid = t.machineGuid; tg.productId = t.productId; tg.hwProfileGuid = t.hwProfileGuid;
+    tg.machineId = t.machineId; tg.adapterUuid = t.adapterUuid;
+    tg.susClientId = t.susClientId; tg.computerName = t.computerName;
+    tg.digitalProductId = t.digitalProductId; tg.digitalProductId4 = t.digitalProductId4;
 }
 
 static bool EnsureProfile(Prof& pr, bool& created) {
     created = false;
-    if (LoadProfile(pr)) return true;
+    if (LoadProfile(pr)) {
+        if (!pr.targets.valid) { EnsureTargets(pr); SaveProfile(pr); }
+        return true;
+    }
     pr = Prof{};
     RegGetStr(kRegMg, L"MachineGuid", pr.origMachineGuid);
     RegGetStr(kRegPi, L"ProductId", pr.origProductId);
@@ -75,13 +104,14 @@ static bool EnsureProfile(Prof& pr, bool& created) {
     if (ReadRsmbRaw(pr.origRsmb, &table)) pr.origTable = table;
     pr.nics = EnumNicKeys(true);
     for (auto& n : pr.nics) n.spoofMac.clear();
-    // v20: Windows IDs, computer names, monitor EDIDs
     pr.origSusClientIdPresent = RegGetStr(kRegWu, L"SusClientId", pr.origSusClientId);
     pr.origDpPresent = RegGetBin(kRegPi, L"DigitalProductId", pr.origDigitalProductId);
     pr.origDp4Present = RegGetBin(kRegPi, L"DigitalProductId4", pr.origDigitalProductId4);
     for (auto& d : kWinNameDefs) { std::wstring v; if (RegGetStr(d.path.c_str(), d.name.c_str(), v)) pr.origNames.push_back({ d.path, d.name, v }); }
     pr.edids = EnumEdids();
-    CreateDirectoryW(kDataDir, nullptr);
+    pr.version = 3;
+    EnsureTargets(pr);
+    CreateSecureDataDir();
     if (!SaveProfile(pr)) return false;
     created = true;
     return true;
@@ -149,12 +179,14 @@ struct ApplyResult { int failed = 0; int pass = 0; int na = 0; bool kernelUnavai
 static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     ApplyResult res;
     DIAG(L"apply begin");
+    TraceReset();
+    if (!bootMode) DeskLogReset();
+    Trace(L"apply start boot=%d", bootMode ? 1 : 0);
     ui->OnBanner(false);
     ui->OnDetail(L"", true);
     for (int i = 0; i < L_COUNT; i++) ui->OnLayer(i, ST_PENDING, L"pending");
     ui->OnSummary(L"Applying spoof\u2026");
     ui->OnLog(L"starting spoof");
-    TraceReset(); Trace(L"apply start");
 
     Prof prof; bool created = false;
     LStatus st[L_COUNT]; std::wstring pv[L_COUNT];
@@ -169,7 +201,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     ui->OnLog(created ? L"original values saved to protected profile" : L"protected profile loaded");
     DIAG(L"profile ready created=" + std::to_wstring(created ? 1 : 0) + L" origTbl=" + std::to_wstring(prof.origTable.size()));
 
-    SmbTargetSets tg; MakeRunTargets(prof, tg);
+    SmbTargetSets tg; BuildRunTargets(prof, tg);
     SmbVals origVals = ReadSmbVals(prof.origTable);
 
     bool kaslrOk = false, kaslrAttempted = false;
@@ -216,7 +248,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         Trace(L"kaslr begin");
         kaslrOk = kl.ResolveBase(kc.prof); kbase = kl.ntBase;
         DIAG(L"kaslr ok=" + std::to_wstring(kaslrOk ? 1 : 0) + L" base=" + HexW(kbase));
-        Trace(L"kaslr ok=%d base=0x%llX", kaslrOk ? 1 : 0, (unsigned long long)kbase);
+        Trace(L"kaslr ok=%d", kaslrOk ? 1 : 0);
         if (kaslrOk) {
             ui->OnLog(L"kernel layer ready");
             setL(L_KASLR, ST_PASS, HexW(kbase));
@@ -312,14 +344,21 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 std::vector<uint8_t> origX(serial.size());
                 for (size_t k = 0; k < serial.size(); k++) origX[k] = (uint8_t)(serial[k] ^ (uint8_t)(0x5A + k * 17));
                 auto unxorSerial = [&]() { std::vector<uint8_t> o(origX.size()); for (size_t k = 0; k < origX.size(); k++) o[k] = (uint8_t)(origX[k] ^ (uint8_t)(0x5A + k * 17)); return o; };
-                std::string spoof = RandomizeLike(serial);
-                for (int t = 0; t < 8 && spoof == serial; t++) spoof = RandomizeLike(serial);
+                if (prof.targets.diskSer.size() < 8) prof.targets.diskSer.resize(8);
+                std::string& want = prof.targets.diskSer[(size_t)di];
+                bool already = false;
+                std::string spoof;
+                if (!want.empty() && want == serial) { already = true; spoof = want; }
+                else if (!want.empty() && want.size() == serial.size() && want != serial) { spoof = want; }
+                else { spoof = serial; for (int t = 0; t < 8 && spoof == serial; t++) spoof = RandomizeLike(serial); want = spoof; }
+                if (already) for (auto& d : prof.lastDisks) if (d.index == (uint32_t)di) origW = d.orig;
                 std::wstring why;
                 std::vector<uint64_t> hits, written;
                 bool ok = false;
-                Trace(L"disk %d patch begin (serial='%ls' len=%u)", di, origW.c_str(), (unsigned)serial.size());
+                Trace(L"disk %d patch begin (len=%u)", di, (unsigned)serial.size());
                 DIAG(L"disk " + std::to_wstring(di) + L" begin serial=" + origW);
                 if (spoof.size() != serial.size() || spoof == serial) { why = L"serial shape unsupported"; }
+                else if (already) { ok = true; }
                 else {
                     std::vector<uint8_t> pat(serial.begin(), serial.end());
                     SecureZeroMemory(&serial[0], serial.size()); serial.clear();
@@ -354,12 +393,12 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                             else {
                                 std::vector<uint8_t> ob = unxorSerial();
                                 for (uint64_t hp : written) kl.PhysWrite(hp, ob.data(), (uint32_t)ob.size());
-                                why = L"requery='" + U2W(after) + L"'";
+                                why = L"requery mismatch";
                             }
                         }
                     }
                 }
-                Trace(L"disk %d patch done ok=%d spoof='%s' hits=%u why=%ls", di, ok ? 1 : 0, spoof.c_str(), (unsigned)hits.size(), why.c_str());
+                Trace(L"disk %d patch done ok=%d hits=%u why=%ls", di, ok ? 1 : 0, (unsigned)hits.size(), why.c_str());
                 if (ok) {
                     disksOk++; diskTg.push_back({ (uint32_t)di, origW, U2W(spoof) });
                     ui->OnLog(L"disk serial patched (drive " + std::to_wstring(di) + L")");
@@ -402,11 +441,16 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     seen++;
                     uint32_t o = 0, sp = 0; std::wstring why;
                     DIAG(std::wstring(L"vol ") + L + L" begin");
-                    bool ok = kl.PatchVolumeSerial(L, o, sp, why);
+                    VolTgt* tgt = nullptr;
+                    for (auto& v : prof.targets.vols) if (v.drive.size() == 1 && v.drive[0] == L) { tgt = &v; break; }
+                    uint32_t want = tgt ? tgt->spoof : 0;
+                    bool ok = kl.PatchVolumeSerial(L, o, sp, why, want);
                     DIAG(std::wstring(L"vol ") + L + L" done ok=" + std::to_wstring(ok ? 1 : 0));
-                    Trace(L"vol %c patch done ok=%d orig=0x%08X spoof=0x%08X why=%ls", L, ok ? 1 : 0, o, sp, why.c_str());
+                    Trace(L"vol %c patch done ok=%d why=%ls", L, ok ? 1 : 0, why.c_str());
                     if (ok) {
-                        okN++; volTg.push_back({ std::wstring(1, L), o, sp });
+                        if (!tgt) prof.targets.vols.push_back({ std::wstring(1, L), o, sp });
+                        else { if (want != o) tgt->orig = o; tgt->spoof = sp; }
+                        okN++; volTg.push_back({ std::wstring(1, L), (tgt && want == o) ? tgt->orig : o, sp });
                         wchar_t b[96]; swprintf(b, 96, L"%c: 0x%08X \u2192 0x%08X", L, o, sp);
                         if (okN > 1) dd += L" | "; dd += b;
                     } else {
@@ -427,13 +471,13 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             std::vector<GpuTgt> gt; int gok = 0, gfail = 0, gna = 0; std::wstring gdet, gwhy;
             bool gran = false;
             DIAG(L"gpu begin");
-            if (kaslrOk) gran = DoGpuApply(kl, gt, gok, gfail, gna, gdet, gwhy);
+            if (kaslrOk) gran = DoGpuApply(kl, gt, gok, gfail, gna, gdet, gwhy, &prof.targets.gpus);
             DIAG(L"gpu done ok=" + std::to_wstring(gok) + L" fail=" + std::to_wstring(gfail) + L" na=" + std::to_wstring(gna));
             Trace(L"gpu done ok=%d fail=%d na=%d ran=%d", gok, gfail, gna, gran ? 1 : 0);
             if (!kaslrOk) { setL(L_GPU, ST_FAIL, L"kernel base unresolved"); ui->OnDetail(L"GPU Adapter ID : unavailable (kernel base unresolved)"); }
-            else if (gna && gok == 0 && gfail == 0) { prof.gpus.clear(); setL(L_GPU, ST_NA, L"no hardware GPU adapter"); ui->OnDetail(L"GPU Adapter ID : " + gdet); }
-            else if (gran && gfail == 0 && gok > 0) { prof.gpus = gt; setL(L_GPU, ST_PASS, std::to_wstring(gok) + L" adapter(s)"); ui->OnDetail(L"GPU Adapter ID : " + gdet + L"  (device IDs verified via query; registry/Enum PCI unchanged; clears on restart)"); ui->OnLog(L"GPU adapter IDs updated"); }
-            else { prof.gpus = gt; setL(L_GPU, ST_FAIL, std::to_wstring(gfail) + L" adapter(s) failed"); ui->OnDetail(L"GPU Adapter ID : " + (gdet.empty() ? L"(none changed)" : gdet) + (gwhy.empty() ? L"" : L"  (" + gwhy + L")")); if (gok > 0) ui->OnLog(L"GPU adapter IDs partially updated"); }
+            else if (gna && gok == 0 && gfail == 0) { prof.gpus.clear(); prof.targets.gpus.clear(); setL(L_GPU, ST_NA, L"no hardware GPU adapter"); ui->OnDetail(L"GPU Adapter ID : " + gdet); }
+            else if (gran && gfail == 0 && gok > 0) { prof.gpus = gt; prof.targets.gpus = gt; setL(L_GPU, ST_PASS, std::to_wstring(gok) + L" adapter(s)"); ui->OnDetail(L"GPU Adapter ID : " + gdet + L"  (device IDs verified via query; registry/Enum PCI unchanged; clears on restart)"); ui->OnLog(L"GPU adapter IDs updated"); }
+            else { prof.gpus = gt; if (gok > 0 || gfail == 0) prof.targets.gpus = gt; setL(L_GPU, ST_FAIL, std::to_wstring(gfail) + L" adapter(s) failed"); ui->OnDetail(L"GPU Adapter ID : " + (gdet.empty() ? L"(none changed)" : gdet) + (gwhy.empty() ? L"" : L"  (" + gwhy + L")")); if (gok > 0) ui->OnLog(L"GPU adapter IDs partially updated"); }
         }
         Trace(L"gpu end");
         Trace(L"unload begin");
@@ -456,7 +500,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     DIAG(L"wmi refresh begin");
     WmiSnap w;
     RefreshWmiSnap(w, &tg.uuidStr, &tg.smb.t1ser, &tg.smb.t2ser);
-    Trace(L"wmi refresh end wmiUuid=%s", w.uuid.c_str());
+    Trace(L"wmi refresh end open=%d", w.open ? 1 : 0);
     DIAG(L"wmi refresh end");
     ui->OnLog(L"system management cache refreshed");
     std::vector<uint8_t> rr, rt; bool rsmbOk = ReadRsmbRaw(rr, &rt); SmbVals rv = rsmbOk ? ReadSmbVals(rt) : SmbVals{};
@@ -517,65 +561,27 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         }
     }
 
-    // ---------- MAC address ----------
+    // ---------- MAC address (v1.27: not spoofed; see plan section 4) ----------
     Trace(L"mac begin");
     DIAG(L"mac begin");
     {
-        std::vector<std::wstring> keys;
-        auto liveBefore = EnumLiveNics();
         if (prof.nics.empty()) {
             setL(L_MAC, ST_NA, L"no adapter found");
             ui->OnDetail(L"MAC Address    : no adapter found");
         } else {
-            bool regOk = true;
-            for (size_t i = 0; i < prof.nics.size(); i++) {
-                prof.nics[i].spoofMac = tg.macs[i];
-                std::wstring path = std::wstring(kNicBase) + L"\\" + prof.nics[i].key;
-                bool ok = RegSetStr(path.c_str(), L"NetworkAddress", prof.nics[i].spoofMac);
-                std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
-                if (!ok || !rb || _wcsicmp(NormMac(got).c_str(), NormMac(prof.nics[i].spoofMac).c_str()) != 0) regOk = false;
-                keys.push_back(prof.nics[i].key);
+            // Heal overrides written by <=1.26 (remove NetworkAddress, or restore its pre-Spufme value).
+            std::vector<std::wstring> heal;
+            for (auto& n : prof.nics) {
+                std::wstring path = std::wstring(kNicBase) + L"\\" + n.key, got;
+                bool have = RegGetStr(path.c_str(), L"NetworkAddress", got);
+                bool wantOrig = n.hadNetAddr && !n.netAddr.empty();
+                if (wantOrig) { if (!have || _wcsicmp(got.c_str(), n.netAddr.c_str()) != 0) { if (SetStrWithFix(path.c_str(), L"NetworkAddress", n.netAddr)) heal.push_back(n.key); } }
+                else if (have) { if (DelValWithFix(path.c_str(), L"NetworkAddress")) heal.push_back(n.key); }
             }
-            auto liveAllMatch = [&](std::vector<std::wstring>* missing) {
-                bool all = true; if (missing) missing->clear();
-                std::vector<LiveNic> lv = EnumLiveNics();
-                for (auto& n : prof.nics) {
-                    bool m = false;
-                    for (auto& a : lv) if (!n.guid.empty() && _wcsicmp(n.guid.c_str(), a.guid.c_str()) == 0 && _wcsicmp(NormMac(a.mac).c_str(), NormMac(n.spoofMac).c_str()) == 0) { m = true; break; }
-                    if (!m) { all = false; if (missing) missing->push_back(n.key); }
-                }
-                return all;
-            };
-            DIAG(L"mac registry set regOk=" + std::to_wstring(regOk ? 1 : 0) + L" nics=" + std::to_wstring(prof.nics.size()));
-            bool liveMatch = liveAllMatch(nullptr);
-            for (int round = 0; round < 2 && !liveMatch; round++) {
-                std::vector<std::wstring> missing;
-                liveAllMatch(&missing);
-                if (missing.empty()) break;
-                DIAG(L"mac restart round " + std::to_wstring(round) + L" missing=" + std::to_wstring(missing.size()));
-                RestartAdaptersForKeys(missing, round == 0 ? 800 : 600, 12000);
-                int attempts = round == 0 ? 12 : 14;
-                for (int attempt = 0; attempt < attempts && !liveMatch; attempt++) {
-                    Sleep(300);
-                    liveMatch = liveAllMatch(nullptr);
-                }
-                DIAG(L"mac round " + std::to_wstring(round) + L" liveMatch=" + std::to_wstring(liveMatch ? 1 : 0));
-            }
-            DIAG(L"mac done liveMatch=" + std::to_wstring(liveMatch ? 1 : 0));
-            std::vector<LiveNic> live = EnumLiveNics();
-            bool pass = regOk && liveMatch;
-            std::wstring d = L"MAC Address    : ";
-            for (size_t i = 0; i < prof.nics.size(); i++) {
-                if (i) d += L" | ";
-                std::wstring origMac = L"(unknown)";
-                for (auto& b : liveBefore) if (!prof.nics[i].guid.empty() && _wcsicmp(b.guid.c_str(), prof.nics[i].guid.c_str()) == 0) origMac = NormMac(b.mac);
-                std::wstring liveMac = L"(not live)";
-                for (auto& a : live) if (!prof.nics[i].guid.empty() && _wcsicmp(a.guid.c_str(), prof.nics[i].guid.c_str()) == 0) liveMac = NormMac(a.mac) + (a.name.empty() ? L"" : L" [" + a.name + L"]");
-                d += prof.nics[i].desc + L": " + origMac + L" \u2192 " + prof.nics[i].spoofMac + L" (live " + liveMac + L")";
-            }
-            if (pass) { setL(L_MAC, ST_PASS, prof.nics[0].spoofMac); ui->OnDetail(d + L"  (registry + live verified)"); }
-            else { setL(L_MAC, ST_FAIL, liveMatch ? L"registry write failed" : L"not active (live=old)"); ui->OnDetail(d + L"  (registry=" + std::wstring(regOk ? L"ok" : L"fail") + L" live=" + std::wstring(liveMatch ? L"ok" : L"old") + L")"); }
-            ui->OnLog(L"network address updated");
+            DIAG(L"mac heal nics=" + std::to_wstring(prof.nics.size()) + L" healed=" + std::to_wstring(heal.size()));
+            if (!heal.empty()) { RestartAdaptersForKeys(heal, 3000); ui->OnLog(L"cleared a leftover network address override"); }
+            setL(L_MAC, ST_NA, L"not changed (hardware address)");
+            ui->OnDetail(L"MAC Address    : not changed \u2014 the adapter keeps its hardware address");
         }
     }
 
@@ -592,14 +598,11 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         // --- Windows session IDs: SusClientId, DigitalProductId(4), ComputerName / Hostname ---
         DWORD e6 = 0, e7 = 0, e8 = 0, e9 = 0;
         bool wSus = true, wDp = true, wDp4 = true, wNames = true;
-        if (prof.origSusClientIdPresent) {
-            lastSus = RandomGUID(prof.origSusClientId.size() && prof.origSusClientId[0] == L'{', HasLowerW(prof.origSusClientId));
-            wSus = SetStrWithFix(kRegWu, L"SusClientId", lastSus, &e6);
-        }
-        if (prof.origDpPresent) { lastDp = prof.origDigitalProductId; RandFill(lastDp.data(), lastDp.size()); wDp = SetBinWithFix(kRegPi, L"DigitalProductId", lastDp, &e7); }
-        if (prof.origDp4Present) { lastDp4 = prof.origDigitalProductId4; RandFill(lastDp4.data(), lastDp4.size()); wDp4 = SetBinWithFix(kRegPi, L"DigitalProductId4", lastDp4, &e8); }
+        if (prof.origSusClientIdPresent) { lastSus = tg.susClientId; wSus = SetStrWithFix(kRegWu, L"SusClientId", lastSus, &e6); }
+        if (prof.origDpPresent)          { lastDp  = tg.digitalProductId;  wDp  = SetBinWithFix(kRegPi, L"DigitalProductId", lastDp, &e7); }
+        if (prof.origDp4Present)         { lastDp4 = tg.digitalProductId4; wDp4 = SetBinWithFix(kRegPi, L"DigitalProductId4", lastDp4, &e8); }
         if (!prof.origNames.empty()) {
-            lastName = RandomizeNameLike(prof.origNames[0].val);
+            lastName = tg.computerName;
             for (auto& nv : prof.origNames) {
                 std::wstring got; DWORD e = 0;
                 if (!SetStrWithFix(nv.path.c_str(), nv.name.c_str(), lastName, &e) || !RegGetStr(nv.path.c_str(), nv.name.c_str(), got) || got != lastName) { wNames = false; e9 = e; }
@@ -641,7 +644,13 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             for (size_t i = 0; i < prof.edids.size(); i++) {
                 const auto& eo = prof.edids[i];
                 std::vector<uint8_t> now; bool have = RegGetBin(eo.keyRel.c_str(), L"EDID", now) && now.size() >= 128;
-                std::vector<uint8_t> patched = PatchEdid(eo.orig);
+                std::vector<uint8_t> patched;
+                if (i < prof.targets.edidSpoof.size() && prof.targets.edidSpoof[i].size() == eo.orig.size()) patched = prof.targets.edidSpoof[i];
+                else {
+                    patched = PatchEdid(eo.orig);
+                    if (prof.targets.edidSpoof.size() < prof.edids.size()) prof.targets.edidSpoof.resize(prof.edids.size());
+                    prof.targets.edidSpoof[i] = patched;
+                }
                 DWORD e = 0; bool w = have && SetBinWithFix(eo.keyRel.c_str(), L"EDID", patched, &e);
                 std::vector<uint8_t> back; bool rb = RegGetBin(eo.keyRel.c_str(), L"EDID", back) && back == patched;
                 if (w && rb) okN++; else failN++;
@@ -677,15 +686,22 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
 
     Trace(L"registry end; tpm begin");
     DIAG(L"tpm begin");
-    // ---------- TPM presence ----------
+    // ---------- TPM presence (v1.27: hiding is opt-in, default = leave the TPM alone) ----------
     {
-        if (prof.origTpmPresent) {
+        if (!prof.origTpmPresent) {
+            setL(L_TPM, ST_NA, L"not present");
+            ui->OnDetail(L"TPM Presence   : not present on this system");
+        } else if (!prof.optHideTpm) {
+            DWORD cur = 0xFFFFFFFF; bool have = RegGetDword(kRegTpm, L"Start", cur);
+            if (have && cur != prof.origTpmStart && prof.origTpmStart != 0) {
+                RegSetDword(kRegTpm, L"Start", prof.origTpmStart); RegGetDword(kRegTpm, L"Start", cur);
+            }
+            setL(L_TPM, ST_NA, L"left enabled (opt-in)");
+            ui->OnDetail(L"TPM Presence   : left enabled (Start " + std::to_wstring(have ? cur : prof.origTpmStart) + L", not hidden)");
+        } else {
             bool ok = RegSetDword(kRegTpm, L"Start", 0); DWORD got = 1; bool rb = RegGetDword(kRegTpm, L"Start", got);
             if (ok && rb && got == 0) { setL(L_TPM, ST_PASS, L"hidden (Start=0)"); ui->OnDetail(L"TPM Presence   : Start " + std::to_wstring(prof.origTpmStart) + L" \u2192 0"); }
             else { setL(L_TPM, ST_FAIL, L"could not disable"); ui->OnDetail(L"TPM Presence   : Start " + std::to_wstring(prof.origTpmStart) + L" \u2192 0 (write verify failed, readback=" + std::to_wstring(got) + L")"); }
-        } else {
-            setL(L_TPM, ST_NA, L"not present");
-            ui->OnDetail(L"TPM Presence   : not present on this system");
         }
     }
 
@@ -698,19 +714,21 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
     prof.lastVols = volTg;
     prof.lastMachineGuid = tg.machineGuid; prof.lastProductId = tg.productId; prof.lastHwProfileGuid = tg.hwProfileGuid;
     prof.lastMachineId = tg.machineId; prof.lastAdapterUuid = tg.adapterUuid;
-    prof.lastTpmDisabled = prof.origTpmPresent;
+    prof.lastTpmDisabled = prof.origTpmPresent && prof.optHideTpm;
     prof.lastSusPresent = prof.origSusClientIdPresent; prof.lastSusClientId = lastSus;
     prof.lastDpPresent = prof.origDpPresent; prof.lastDigitalProductId = lastDp;
     prof.lastDp4Present = prof.origDp4Present; prof.lastDigitalProductId4 = lastDp4;
     prof.lastComputerName = lastName;
     prof.lastSmbTable = physTableOk ? patchedTable : std::vector<uint8_t>{};
     prof.lastStamp = (uint64_t)time(nullptr);
+    prof.targets.valid = true;
+    prof.version = 3;
     DIAG(L"save profile");
     SaveProfile(prof);
     DIAG(L"apply done");
 
     if (!bootMode) {
-        if (BootTaskInstalled()) { RunHidden(L"schtasks.exe /Delete /TN SpufmeReset /F", 15000); ui->OnLog(L"boot task active \u2014 automatic reset disabled"); }
+        if (BootTaskInstalled()) { RunHidden(L"schtasks.exe /Delete /TN " + std::wstring(kResetTaskName) + L" /F", 15000); ui->OnLog(L"boot task active \u2014 automatic reset disabled"); }
         else { bool rok = InstallResetTask(); ui->OnLog(rok ? L"automatic reset on restart scheduled" : L"could not schedule automatic reset"); }
     }
 
@@ -877,30 +895,18 @@ static int DoVerify(UiSink* ui) {
             det[L_VOL] = d;
         }
     }
-    // MAC
+    // MAC (v1.27: layer no longer spoofs; only a leftover <=1.26 registry override is reported)
     {
-        if (prof.nics.empty()) {
-            st[L_MAC] = ST_NA; prv[L_MAC] = L"no adapter found"; det[L_MAC] = L"MAC Address    : no adapter found";
-        } else {
-            auto live = EnumLiveNics();
-            bool regAll = true, liveMatchAny = false; std::wstring d = L"MAC Address    : ";
-            for (size_t i = 0; i < prof.nics.size(); i++) {
-                auto& n = prof.nics[i];
-                std::wstring path = std::wstring(kNicBase) + L"\\" + n.key;
-                std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
-                bool regEq = rb && _wcsicmp(NormMac(got).c_str(), NormMac(n.spoofMac).c_str()) == 0;
-                if (!regEq) regAll = false;
-                std::wstring liveMac = L"(not live)";
-                for (auto& a : live) if (!n.guid.empty() && _wcsicmp(a.guid.c_str(), n.guid.c_str()) == 0) {
-                    liveMac = NormMac(a.mac);
-                    if (_wcsicmp(liveMac.c_str(), NormMac(n.spoofMac).c_str()) == 0) liveMatchAny = true;
-                }
-                if (i) d += L" | ";
-                d += n.desc + L": registry '" + got + L"' expected '" + n.spoofMac + L"' live " + liveMac;
+        if (prof.nics.empty()) { st[L_MAC] = ST_NA; prv[L_MAC] = L"no adapter found"; det[L_MAC] = L"MAC Address    : no adapter found"; }
+        else {
+            bool leftover = false; std::wstring d = L"MAC Address    : not spoofed (hardware address is kept)";
+            for (auto& n : prof.nics) {
+                std::wstring path = std::wstring(kNicBase) + L"\\" + n.key, got;
+                bool have = RegGetStr(path.c_str(), L"NetworkAddress", got);
+                if (have && !(n.hadNetAddr && _wcsicmp(got.c_str(), n.netAddr.c_str()) == 0)) { leftover = true; d += L" | " + n.desc + L": leftover override present \u2014 run Apply or Revert"; }
             }
-            bool pass = applied && regAll && liveMatchAny;
-            st[L_MAC] = pass ? ST_PASS : ST_FAIL;
-            prv[L_MAC] = pass ? prof.nics[0].spoofMac : L"not active";
+            if (applied && leftover) { st[L_MAC] = ST_FAIL; prv[L_MAC] = L"leftover override"; }
+            else { st[L_MAC] = ST_NA; prv[L_MAC] = L"not changed (hardware)"; }
             det[L_MAC] = d;
         }
     }
@@ -920,15 +926,22 @@ static int DoVerify(UiSink* ui) {
         det[L_REG] = L"Registry ID    : MachineGuid '" + g1 + L"' expected '" + prof.lastMachineGuid + L"' | ProductId '" + g2 + L"' expected '" + prof.lastProductId +
             L"' | HwProfileGuid '" + g3 + L"' expected '" + prof.lastHwProfileGuid + L"' | MachineId '" + g4 + L"' expected '" + prof.lastMachineId + L"' | GPU AdapterUUID '" + g5 + L"' expected '" + prof.lastAdapterUuid + L"'";
     }
-    // TPM
+    // TPM (v1.27: hiding is opt-in, default = left enabled)
     {
         if (!prof.origTpmPresent) { st[L_TPM] = ST_NA; prv[L_TPM] = L"not present"; det[L_TPM] = L"TPM Presence   : not present on this system"; }
         else {
             DWORD got = 0xFFFFFFFF; bool rb = RegGetDword(kRegTpm, L"Start", got);
-            bool pass = applied && rb && got == 0;
-            st[L_TPM] = pass ? ST_PASS : ST_FAIL;
-            prv[L_TPM] = pass ? L"hidden (Start=0)" : L"visible";
-            det[L_TPM] = L"TPM Presence   : Start readback " + std::to_wstring(rb ? got : 0xFFFFFFFF) + L" expected 0 (original " + std::to_wstring(prof.origTpmStart) + L")";
+            if (!prof.optHideTpm) {
+                bool visible = rb && got != 0;
+                st[L_TPM] = (applied && !visible) ? ST_FAIL : ST_NA;
+                prv[L_TPM] = visible ? L"not hidden (opt-in)" : L"hidden (unexpected)";
+                det[L_TPM] = L"TPM Presence   : Start readback " + std::to_wstring(rb ? got : 0xFFFFFFFF) + L" (hiding is opt-in; " + std::wstring(visible ? L"left enabled)" : L"Start=0 unexpected \u2014 run Apply or Revert)");
+            } else {
+                bool pass = applied && rb && got == 0;
+                st[L_TPM] = pass ? ST_PASS : ST_FAIL;
+                prv[L_TPM] = pass ? L"hidden (Start=0)" : L"visible";
+                det[L_TPM] = L"TPM Presence   : Start readback " + std::to_wstring(rb ? got : 0xFFFFFFFF) + L" expected 0 (original " + std::to_wstring(prof.origTpmStart) + L")";
+            }
         }
     }
     // Display / Monitor ID
@@ -938,7 +951,7 @@ static int DoVerify(UiSink* ui) {
             bool all = true; std::wstring d = L"Display / Monitor ID : ";
             for (size_t i = 0; i < prof.edids.size(); i++) {
                 const auto& eo = prof.edids[i]; std::vector<uint8_t> now; bool have = RegGetBin(eo.keyRel.c_str(), L"EDID", now) && now.size() >= 128;
-                bool ch = have && EdidSerial(now) != EdidSerial(eo.orig) && EdidChecksumOk(now);
+                bool ch = have && EdidChecksumOk(now) && ((i < prof.targets.edidSpoof.size() && prof.targets.edidSpoof[i] == now) || EdidSerial(now) != EdidSerial(eo.orig));
                 if (!ch) all = false;
                 if (i) d += L" | ";
                 wchar_t b1[32], b2[32]; swprintf(b1, 32, L"0x%08X", EdidSerial(eo.orig)); swprintf(b2, 32, L"0x%08X", have ? EdidSerial(now) : 0u);
@@ -1004,9 +1017,13 @@ static int DoRevert(UiSink* ui) {
     if (!prof.origHwProfileGuid.empty()) chkStr(L"HwProfileGuid", kRegHp, L"HwProfileGuid", prof.origHwProfileGuid);
     if (!prof.origMachineId.empty()) chkStr(L"MachineId", kRegMi, L"MachineId", prof.origMachineId);
     if (prof.origTpmPresent) {
-        bool ok = RegSetDword(kRegTpm, L"Start", prof.origTpmStart); DWORD got = 0; bool rb = RegGetDword(kRegTpm, L"Start", got);
-        bool good = ok && rb && got == prof.origTpmStart; good ? pass++ : fail++;
-        ui->OnDetail(L"Restore TPM.Start: \u2192 " + std::to_wstring(prof.origTpmStart) + L"  (" + (good ? L"restored" : L"failed") + L")");
+        DWORD cur = 0; bool had = RegGetDword(kRegTpm, L"Start", cur);
+        if (had && cur == prof.origTpmStart) ui->OnDetail(L"Restore TPM.Start: already " + std::to_wstring(prof.origTpmStart) + L"  (nothing to restore)");
+        else {
+            bool ok = RegSetDword(kRegTpm, L"Start", prof.origTpmStart); DWORD got = 0; bool rb = RegGetDword(kRegTpm, L"Start", got);
+            bool good = ok && rb && got == prof.origTpmStart; good ? pass++ : fail++;
+            ui->OnDetail(L"Restore TPM.Start: \u2192 " + std::to_wstring(prof.origTpmStart) + L"  (" + (good ? L"restored" : L"failed") + L")");
+        }
     } else ui->OnDetail(L"Restore TPM.Start: original absent \u2014 skipped");
     if (prof.origAdapterUuidPresent) chkStr(L"GPU.AdapterUUID", kRegGpu, L"AdapterUUID", prof.origAdapterUuid);
     else {
@@ -1019,20 +1036,25 @@ static int DoRevert(UiSink* ui) {
     std::vector<std::wstring> touched;
     for (auto& n : prof.nics) {
         std::wstring path = std::wstring(kNicBase) + L"\\" + n.key;
+        std::wstring got; bool present = RegGetStr(path.c_str(), L"NetworkAddress", got);
         bool good = false;
         if (n.hadNetAddr) {
-            DWORD e = 0; bool ok = SetStrWithFix(path.c_str(), L"NetworkAddress", n.netAddr, &e); std::wstring got; bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
-            good = ok && rb && got == n.netAddr;
-            ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress \u2192 '" + n.netAddr + L"'  (" + (good ? L"restored" : L"failed") + L")");
+            bool isOrig = present && _wcsicmp(got.c_str(), n.netAddr.c_str()) == 0;
+            if (isOrig) { good = true; ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress already original"); }
+            else {
+                DWORD e = 0; bool ok = SetStrWithFix(path.c_str(), L"NetworkAddress", n.netAddr, &e); bool rb = RegGetStr(path.c_str(), L"NetworkAddress", got);
+                good = ok && rb && got == n.netAddr;
+                ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress restored  (" + (good ? L"restored" : L"failed") + L")");
+                if (present || !good) touched.push_back(n.key);
+            }
         } else {
-            std::wstring got; bool present = RegGetStr(path.c_str(), L"NetworkAddress", got);
             bool okDel = present ? DelValWithFix(path.c_str(), L"NetworkAddress") : true;
             bool still = RegGetStr(path.c_str(), L"NetworkAddress", got);
             good = okDel && !still;
             ui->OnDetail(L"Restore NIC " + n.desc + L": NetworkAddress \u2192 (absent originally)  (" + std::wstring(good ? L"restored" : L"failed") + L")");
+            if (present) touched.push_back(n.key);
         }
         good ? pass++ : fail++;
-        touched.push_back(n.key);
     }
     if (!prof.origSmbiosReg.empty()) {
         bool ok = RegSetBin(kRegSmb, L"SMBiosData", prof.origSmbiosReg);
@@ -1094,18 +1116,55 @@ static int DoRevert(UiSink* ui) {
     return fail;
 }
 
+struct RotateResult { int failed = 0; bool rotated = false; bool appliedNew = false; bool kernelUnavailable = false; };
+
+// v1.27: explicit identity rotation. Originals (orig*) are never touched; only the spoof target set is cleared.
+static RotateResult DoRotateIdentity(UiSink* ui, bool reapply) {
+    RotateResult rr;
+    ui->OnLog(L"identity rotation requested");
+    Prof prof;
+    bool haveProf = LoadProfileFile(kProfPath, prof);
+    bool wasApplied = haveProf && prof.applied;
+    bool hadBoot = BootTaskInstalled();
+    if (wasApplied) {
+        int rf = DoRevert(ui);
+        if (rf != 0) {
+            ui->OnLog(L"rotation aborted \u2014 revert did not complete (identity kept)");
+            if (hadBoot) InstallBootTask();
+            rr.failed = rf; return rr;
+        }
+    }
+    if (haveProf && LoadProfileFile(kProfPath, prof)) {
+        prof.targets = TargetSet{};
+        prof.lastSmbTable.clear();
+        prof.version = 3;
+        SaveProfile(prof);
+        rr.rotated = true;
+        ui->OnLog(wasApplied ? L"old identity reverted \u2014 generating a new identity" : L"identity targets cleared \u2014 the next Apply generates a new identity");
+    }
+    if (reapply) {
+        ApplyResult ar = DoApply(ui, false);
+        rr.appliedNew = true; rr.failed = ar.failed; rr.kernelUnavailable = ar.kernelUnavailable;
+        if (hadBoot) { if (InstallBootTask()) ui->OnLog(L"boot task reinstalled"); else ui->OnLog(L"boot task reinstall failed"); }
+    } else {
+        ui->OnSummary(L"Identity rotated \u2014 click Apply Spoof");
+    }
+    return rr;
+}
+
 static bool InstallResetTask() {
-    CreateDirectoryW(kDataDir, nullptr);
+    CreateSecureDataDir();
     wchar_t exe[MAX_PATH] = L""; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring dstExe = std::wstring(kDataDir) + L"\\spufme.exe";
+    std::wstring dstExe = kHostExe;
     if (_wcsicmp(exe, dstExe.c_str()) != 0) { if (!CopyFileW(exe, dstExe.c_str(), FALSE)) return false; }
+    DeleteFileW((std::wstring(kDataDir) + L"\\reset.log").c_str());
     std::wstring dstCmd = std::wstring(kDataDir) + L"\\reset.cmd";
-    std::string cmd = W2U(L"@echo off\r\n\"" + dstExe + L"\" --restore-once > \"" + std::wstring(kDataDir) + L"\\reset.log\" 2>&1\r\n");
+    std::string cmd = W2U(L"@echo off\r\n\"" + dstExe + L"\" --restore-once > NUL 2>&1\r\n");
     FILE* f = _wfopen(dstCmd.c_str(), L"wb"); if (!f) return false; fwrite(cmd.data(), 1, cmd.size(), f); fclose(f);
     std::wstring create = L"schtasks.exe /Create /TN " + std::wstring(kResetTaskName) + L" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"cmd.exe /c " + dstCmd + L"\" /F";
     return RunHidden(create, 30000) && RunHidden(L"schtasks.exe /Query /TN " + std::wstring(kResetTaskName), 15000);
 }
-// headless: restore all saved originals (run once at next boot by SpufmeReset), then delete the task itself
+// headless: restore all saved originals (run once at next boot by the reset task), then delete the task itself
 static int RunRestoreOnce() {
     HeadlessSink hs;
     hs.Out(L"spufme automatic reset");
@@ -1114,16 +1173,15 @@ static int RunRestoreOnce() {
     return 0;
 }
 static bool InstallBootTask() {
-    CreateDirectoryW(kDataDir, nullptr);
+    CreateSecureDataDir();
     Prof prof; bool created = false;
     if (!EnsureProfile(prof, created)) return false;
     wchar_t exe[MAX_PATH] = L""; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring dstExe = std::wstring(kDataDir) + L"\\spufme.exe";
+    std::wstring dstExe = kHostExe;
     if (_wcsicmp(exe, dstExe.c_str()) != 0) { if (!CopyFileW(exe, dstExe.c_str(), FALSE)) return false; }
-    std::wstring dstProf = std::wstring(kDataDir) + L"\\profile.bin";
-    if (_wcsicmp(kProfPath, dstProf.c_str()) != 0) { if (!CopyFileW(kProfPath, dstProf.c_str(), FALSE)) return false; }
+    DeleteFileW((std::wstring(kDataDir) + L"\\boot.log").c_str());
     std::wstring dstCmd = std::wstring(kDataDir) + L"\\boot.cmd";
-    std::string cmd = W2U(L"@echo off\r\n\"" + dstExe + L"\" --boot > \"" + std::wstring(kDataDir) + L"\\boot.log\" 2>&1\r\n");
+    std::string cmd = W2U(L"@echo off\r\n\"" + dstExe + L"\" --boot > NUL 2>&1\r\n");
     FILE* f = _wfopen(dstCmd.c_str(), L"wb"); if (!f) return false; fwrite(cmd.data(), 1, cmd.size(), f); fclose(f);
     std::wstring create = L"schtasks.exe /Create /TN " + std::wstring(kTaskName) + L" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"cmd.exe /c " + dstCmd + L"\" /F";
     bool sc = RunHidden(create, 30000);

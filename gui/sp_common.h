@@ -18,6 +18,7 @@
 #include <ipifcons.h>
 #include <tlhelp32.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <shlobj.h>
 #include <cstdio>
 #include <cstdarg>
@@ -93,21 +94,11 @@ static std::wstring LogStamp() {
     swprintf(b, 64, L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     return b;
 }
-static void TraceReset() {
-    CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
-    std::string head = W2U(L"spufme log  build 1.26  " + LogStamp() + L"\r\n");
-    WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", head, true);
-    WriteThroughFile(DesktopLogPath(), head, true);
-}
-static void Trace(const wchar_t* fmt, ...) {
-    wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
-    std::string u = W2U(std::wstring(buf) + L"\r\n");
-    WriteThroughFile(L"C:\\ProgramData\\Spufme\\trace.log", u, false);
-    WriteThroughFile(DesktopLogPath(), u, false);
-}
-static void DeskLog(const std::wstring& line) {
-    WriteThroughFile(DesktopLogPath(), W2U(line) + "\r\n", false);
-}
+// logging sinks are defined after the SHA-256 helper and data paths below (redacted output)
+static void TraceReset();
+static void DeskLogReset();
+static void Trace(const wchar_t* fmt, ...);
+static void DeskLog(const std::wstring& line);
 
 // ---------------- RNG ----------------
 static bool RandFill(void* p, size_t n) {
@@ -229,7 +220,6 @@ static bool RegKeyExists(const wchar_t* path) {
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
     RegCloseKey(hk); return true;
 }
-static const wchar_t* kResetTaskName = L"SpufmeReset";
 static const wchar_t* kRegWu = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate";
 struct NameVal { std::wstring path, name, val; };
 struct EdidOrig { std::wstring keyRel; std::vector<uint8_t> orig; };
@@ -538,9 +528,82 @@ static const wchar_t* kRegMi = L"SOFTWARE\\Microsoft\\SQMClient";
 static const wchar_t* kRegGpu = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
 static const wchar_t* kRegTpm = L"SYSTEM\\CurrentControlSet\\Services\\TPM";
 static const wchar_t* kRegSmb = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
-static const wchar_t* kTaskName = L"SpufmeBoot";
-static const wchar_t* kDataDir = L"C:\\ProgramData\\Spufme";
-static const wchar_t* kProfPath = L"C:\\ProgramData\\Spufme\\profile.bin";
+static const wchar_t* kTaskName = L"WinDiagHostBoot";
+static const wchar_t* kResetTaskName = L"WinDiagHostReset";
+static const wchar_t* kJobTaskName = L"WinDiagHostJob";
+static const wchar_t* kDataDir = L"C:\\ProgramData\\WinDiagHost";
+static const wchar_t* kProfPath = L"C:\\ProgramData\\WinDiagHost\\profile.bin";
+static const wchar_t* kHostExe = L"C:\\ProgramData\\WinDiagHost\\host.exe";
+static const wchar_t* kLegacyDir = L"C:\\ProgramData\\Spufme";
+
+static void CreateSecureDataDir() {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) { CreateDirectoryW(kDataDir, nullptr); return; }
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), sd, FALSE };
+    if (GetFileAttributesW(kDataDir) == INVALID_FILE_ATTRIBUTES) CreateDirectoryW(kDataDir, &sa);
+    else {
+        PACL dacl = nullptr; BOOL present = FALSE, deflt = FALSE;
+        if (GetSecurityDescriptorDacl(sd, &present, &dacl, &deflt) && present)
+            SetNamedSecurityInfoW((LPWSTR)kDataDir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+    }
+    LocalFree(sd);
+}
+
+// ---------------- logging (redacted sinks: UI keeps full values, disk never does) ----------------
+static bool LooksLikeIdToken(const std::wstring& rawTok) {
+    std::wstring t;
+    for (wchar_t c : rawTok) if (c != L'{' && c != L'}' && c != L'-' && c != L'_') t.push_back(c);
+    if (t.size() >= 2 && t[0] == L'0' && (t[1] == L'x' || t[1] == L'X')) t = t.substr(2);
+    size_t n = t.size(); if (n < 2) return false;
+    bool allDec = true, allHex = true, hasDigit = false, hasAlpha = false;
+    for (wchar_t c : t) {
+        bool d = c >= L'0' && c <= L'9', a = (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+        if (d) hasDigit = true; if (a) hasAlpha = true;
+        if (!d) allDec = false;
+        if (!(d || (c >= L'A' && c <= L'F') || (c >= L'a' && c <= L'f'))) allHex = false;
+    }
+    if (allDec) return n >= 8;
+    if (allHex) return n >= 6;
+    if (!hasDigit || !hasAlpha || n < 6) return false;
+    std::wstring lo; for (wchar_t c : t) lo.push_back((wchar_t)towlower(c));
+    static const wchar_t* keep[] = { L"win32_bios", L"win32_baseboard", L"win32_networkadapter", L"win32_computersystemproduct",
+        L"smbiosdata", L"digitalproductid", L"lsacfgflags", L"reboot2", nullptr };
+    for (int i = 0; keep[i]; i++) if (lo == keep[i]) return false;
+    if (lo.rfind(L"physicaldrive", 0) == 0) return false;
+    return true;
+}
+static std::wstring MaskIdToken(const std::wstring& t) {
+    std::string u = UpperA(W2U(t)); uint8_t h[32] = {};
+    if (!Sha256(u.data(), u.size(), h)) return L"[id]";
+    wchar_t b[24]; swprintf(b, 24, L"[id:%02X%02X%02X]", h[0], h[1], h[2]); return b;
+}
+static std::wstring RedactLogLine(const std::wstring& in) {
+    std::wstring out; out.reserve(in.size());
+    auto isTok = [](wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || c == L'_' || c == L'-' || c == L'{' || c == L'}'; };
+    for (size_t i = 0; i < in.size();) {
+        if (!isTok(in[i])) { out.push_back(in[i++]); continue; }
+        size_t j = i; while (j < in.size() && isTok(in[j])) j++;
+        std::wstring tok = in.substr(i, j - i);
+        out += LooksLikeIdToken(tok) ? MaskIdToken(tok) : tok;
+        i = j;
+    }
+    return out;
+}
+static void TraceReset() {
+    CreateSecureDataDir();
+    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(L"spufme trace  build 1.27  " + LogStamp()) + "\r\n", true);
+}
+static void DeskLogReset() {
+    WriteThroughFile(DesktopLogPath(), W2U(L"Spufme run  build 1.27  " + LogStamp()) + "\r\n", true);
+}
+static void Trace(const wchar_t* fmt, ...) {
+    wchar_t buf[1024]; va_list ap; va_start(ap, fmt); vswprintf(buf, 1000, fmt, ap); va_end(ap);
+    CreateSecureDataDir();
+    WriteThroughFile(std::wstring(kDataDir) + L"\\trace.log", W2U(RedactLogLine(buf)) + "\r\n", false);
+}
+static void DeskLog(const std::wstring& line) {
+    WriteThroughFile(DesktopLogPath(), W2U(RedactLogLine(line)) + "\r\n", false);
+}
 
 struct DiskTgt { uint32_t index = 0; std::wstring orig, spoof; };
 struct VolTgt { std::wstring drive; uint32_t orig = 0, spoof = 0; };
@@ -551,8 +614,36 @@ struct GpuTgt {
     uint32_t nSubVendor = 0, nSubSystem = 0, nRevision = 0, hits = 0; bool dxgiChanged = false;
 };
 struct CpuSmbExtra { std::wstring mfg, ver, asset, part; };
+
+// sp_common.h - moved above Prof (SMBIOS spoof targets)
+
+struct SmbTargets {
+    uint8_t uuid[16] = {};
+    std::string t1ser, t1sku, t2ser, t4ser;
+    std::string t4mfg, t4ver, t4asset, t4part;
+    std::string t3ser, t3asset;
+    std::vector<std::string> memMfg, memSer, memAsset, memPart;
+};
+
+// v1.27: the persistent spoof identity. Minted once by EnsureTargets() and reused by every
+// Apply / --boot run until Rotate Identity clears it. Contains no original identifiers.
+struct TargetSet {
+    bool valid = false;
+    uint64_t mintedStamp = 0;
+    SmbTargets smb;
+    std::wstring machineGuid, productId, hwProfileGuid, machineId, adapterUuid;
+    std::wstring susClientId;
+    std::vector<uint8_t> digitalProductId;
+    std::vector<uint8_t> digitalProductId4;
+    std::wstring computerName;
+    std::vector<std::string> diskSer;
+    std::vector<VolTgt> vols;
+    std::vector<GpuTgt> gpus;
+    std::vector<std::vector<uint8_t>> edidSpoof;
+};
+
 struct Prof {
-    uint32_t version = 2;
+    uint32_t version = 3;
     std::wstring origMachineGuid, origProductId, origHwProfileGuid, origMachineId, origAdapterUuid;
     bool origAdapterUuidPresent = false;
     bool origTpmPresent = false; uint32_t origTpmStart = 0;
@@ -582,6 +673,9 @@ struct Prof {
     std::vector<GpuTgt> gpus;
     std::wstring lastT4Mfg, lastT4Ver, lastT4Asset, lastT4Part;
     std::vector<uint8_t> lastSmbTable;            // patched SMBIOS table written by the last Apply (verify marker)
+    // ---- v1.27 additions (appended at the end of the stream as one optional block) ----
+    TargetSet targets;                 // persistent spoof identity
+    bool optHideTpm = false;           // hiding the TPM is opt-in, default off
 };
 static void PutU32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 static void PutU64(std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -596,6 +690,72 @@ struct BReader { const std::vector<uint8_t>& b; size_t p = 0; bool ok = true;
     std::string Str() { uint32_t n = U32(); if (!ok || p + n > b.size()) { ok = false; return std::string(); } std::string s((const char*)(b.data() + p), n); p += n; return s; }
     std::vector<uint8_t> Bytes() { uint32_t n = U32(); if (!ok || p + n > b.size()) { ok = false; return {}; } std::vector<uint8_t> v(b.begin() + p, b.begin() + p + n); p += n; return v; }
 };
+// ---- v1.27 target-block helpers ----
+static const uint32_t kProfTgtMagic = 0x31544753u;   // 'SGT1'
+static const uint32_t kProfTgtEnd   = 0x31444E4Eu;   // 'NED1'
+static void PutStrVec(std::vector<uint8_t>& b, const std::vector<std::string>& v) {
+    PutU32(b, (uint32_t)v.size()); for (auto& s : v) PutStr(b, s);
+}
+static std::vector<std::string> GetStrVec(BReader& r) {
+    std::vector<std::string> v; uint32_t n = r.U32();
+    if (n > 4096) { r.ok = false; return v; }
+    for (uint32_t i = 0; i < n && r.ok; i++) v.push_back(r.Str());
+    return v;
+}
+static void PutGpuTgt(std::vector<uint8_t>& b, const GpuTgt& g) {
+    PutWStr(b, g.name);
+    PutU32(b, g.bus); PutU32(b, g.vendor); PutU32(b, g.device); PutU32(b, g.subVendor); PutU32(b, g.subSystem); PutU32(b, g.revision);
+    PutU32(b, g.nSubVendor); PutU32(b, g.nSubSystem); PutU32(b, g.nRevision); PutU32(b, g.hits); PutU32(b, g.dxgiChanged ? 1 : 0);
+}
+static GpuTgt GetGpuTgt(BReader& r) {
+    GpuTgt g; g.name = r.WStr();
+    g.bus = r.U32(); g.vendor = r.U32(); g.device = r.U32(); g.subVendor = r.U32(); g.subSystem = r.U32(); g.revision = r.U32();
+    g.nSubVendor = r.U32(); g.nSubSystem = r.U32(); g.nRevision = r.U32(); g.hits = r.U32(); g.dxgiChanged = r.U32() != 0;
+    return g;
+}
+static void PutSmbTargets(std::vector<uint8_t>& b, const SmbTargets& t) {
+    PutBytes(b, std::vector<uint8_t>(t.uuid, t.uuid + 16));
+    PutStr(b, t.t1ser); PutStr(b, t.t1sku); PutStr(b, t.t2ser); PutStr(b, t.t4ser);
+    PutStr(b, t.t4mfg); PutStr(b, t.t4ver); PutStr(b, t.t4asset); PutStr(b, t.t4part);
+    PutStr(b, t.t3ser); PutStr(b, t.t3asset);
+    PutStrVec(b, t.memMfg); PutStrVec(b, t.memSer); PutStrVec(b, t.memAsset); PutStrVec(b, t.memPart);
+}
+static SmbTargets GetSmbTargets(BReader& r) {
+    SmbTargets t; std::vector<uint8_t> u = r.Bytes();
+    if (u.size() == 16) memcpy(t.uuid, u.data(), 16); else r.ok = false;
+    t.t1ser = r.Str(); t.t1sku = r.Str(); t.t2ser = r.Str(); t.t4ser = r.Str();
+    t.t4mfg = r.Str(); t.t4ver = r.Str(); t.t4asset = r.Str(); t.t4part = r.Str();
+    t.t3ser = r.Str(); t.t3asset = r.Str();
+    t.memMfg = GetStrVec(r); t.memSer = GetStrVec(r); t.memAsset = GetStrVec(r); t.memPart = GetStrVec(r);
+    return t;
+}
+static void PutTargetSet(std::vector<uint8_t>& b, const TargetSet& t) {
+    PutU32(b, t.valid ? 1 : 0); PutU64(b, t.mintedStamp);
+    PutSmbTargets(b, t.smb);
+    PutWStr(b, t.machineGuid); PutWStr(b, t.productId); PutWStr(b, t.hwProfileGuid); PutWStr(b, t.machineId); PutWStr(b, t.adapterUuid);
+    PutWStr(b, t.susClientId); PutBytes(b, t.digitalProductId); PutBytes(b, t.digitalProductId4); PutWStr(b, t.computerName);
+    PutU32(b, (uint32_t)t.diskSer.size()); for (auto& s : t.diskSer) PutStr(b, s);
+    PutU32(b, (uint32_t)t.vols.size());    for (auto& v : t.vols) { PutWStr(b, v.drive); PutU32(b, v.orig); PutU32(b, v.spoof); }
+    PutU32(b, (uint32_t)t.gpus.size());    for (auto& g : t.gpus) PutGpuTgt(b, g);
+    PutU32(b, (uint32_t)t.edidSpoof.size()); for (auto& e : t.edidSpoof) PutBytes(b, e);
+}
+static bool GetTargetSet(BReader& r, TargetSet& t) {
+    t = TargetSet{};
+    t.valid = r.U32() != 0; t.mintedStamp = r.U64();
+    t.smb = GetSmbTargets(r);
+    t.machineGuid = r.WStr(); t.productId = r.WStr(); t.hwProfileGuid = r.WStr(); t.machineId = r.WStr(); t.adapterUuid = r.WStr();
+    t.susClientId = r.WStr(); t.digitalProductId = r.Bytes(); t.digitalProductId4 = r.Bytes(); t.computerName = r.WStr();
+    uint32_t nd = r.U32(); if (nd > 64) { r.ok = false; return false; }
+    for (uint32_t i = 0; i < nd && r.ok; i++) t.diskSer.push_back(r.Str());
+    uint32_t nv = r.U32(); if (nv > 64) { r.ok = false; return false; }
+    for (uint32_t i = 0; i < nv && r.ok; i++) { VolTgt v; v.drive = r.WStr(); v.orig = r.U32(); v.spoof = r.U32(); t.vols.push_back(v); }
+    uint32_t ng = r.U32(); if (ng > 16) { r.ok = false; return false; }
+    for (uint32_t i = 0; i < ng && r.ok; i++) t.gpus.push_back(GetGpuTgt(r));
+    uint32_t ne = r.U32(); if (ne > 64) { r.ok = false; return false; }
+    for (uint32_t i = 0; i < ne && r.ok; i++) t.edidSpoof.push_back(r.Bytes());
+    return r.ok;
+}
+
 static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     std::vector<uint8_t> b; b.push_back('S'); b.push_back('P'); b.push_back('F'); b.push_back('2');
     PutU32(b, pr.version);
@@ -637,6 +797,11 @@ static std::vector<uint8_t> SerializeProf(const Prof& pr) {
     }
     PutWStr(b, pr.lastT4Mfg); PutWStr(b, pr.lastT4Ver); PutWStr(b, pr.lastT4Asset); PutWStr(b, pr.lastT4Part);
     PutBytes(b, pr.lastSmbTable);
+    // v1.27 optional block (appended; <=1.26 readers stop after lastSmbTable and ignore trailing bytes)
+    PutU32(b, kProfTgtMagic);
+    PutTargetSet(b, pr.targets);
+    PutU32(b, pr.optHideTpm ? 1 : 0);
+    PutU32(b, kProfTgtEnd);
     return b;
 }
 static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
@@ -689,6 +854,22 @@ static bool DeserializeProf(const std::vector<uint8_t>& b, Prof& pr) {
     if (r.ok && r.Rem() < 4) return true;
     pr.lastT4Mfg = r.WStr(); pr.lastT4Ver = r.WStr(); pr.lastT4Asset = r.WStr(); pr.lastT4Part = r.WStr();
     if (r.ok && r.Rem() >= 4) pr.lastSmbTable = r.Bytes();
+    // v1.27 optional block. Any problem inside it must NOT invalidate the originals: leave targets
+    // invalid (they are re-minted on next use) and finish the parse successfully.
+    if (r.ok && r.Rem() >= 4) {
+        size_t save = r.p;
+        if (r.U32() == kProfTgtMagic) {
+            TargetSet ts;
+            bool parsed = GetTargetSet(r, ts) && r.ok;
+            bool opt = false; bool endOk = false;
+            if (parsed) { opt = r.U32() != 0; endOk = r.ok && r.U32() == kProfTgtEnd; }
+            if (parsed && endOk) { pr.targets = ts; pr.optHideTpm = opt; }
+            else { pr.targets = TargetSet{}; pr.optHideTpm = false; }
+            r.ok = true; r.p = b.size();
+        } else {
+            r.p = save;
+        }
+    }
     return r.ok;
 }
 static bool DpapiCrypt(bool protect, const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
@@ -717,7 +898,7 @@ static bool FileWriteAll(const std::wstring& path, const std::vector<uint8_t>& v
 static bool SaveProfile(const Prof& pr) {
     std::vector<uint8_t> raw = SerializeProf(pr), enc;
     if (!DpapiCrypt(true, raw, enc)) return false;
-    CreateDirectoryW(kDataDir, nullptr);
+    CreateSecureDataDir();
     bool ok = FileWriteAll(kProfPath, enc);
     SecureZeroMemory(raw.data(), raw.size());
     return ok;
@@ -822,13 +1003,6 @@ static bool ReadRsmbRaw(std::vector<uint8_t>& raw, std::vector<uint8_t>* table =
     }
     return true;
 }
-struct SmbTargets {
-    uint8_t uuid[16] = {};
-    std::string t1ser, t1sku, t2ser, t4ser;
-    std::string t4mfg, t4ver, t4asset, t4part;
-    std::string t3ser, t3asset;
-    std::vector<std::string> memMfg, memSer, memAsset, memPart;
-};
 // Two SMBIOS fields referencing the same string-table entry must get one shared replacement, otherwise
 // the later write overwrites the earlier one and verification can never match both fields.
 static void DedupeSharedTargets(const std::vector<uint8_t>& t, int off, std::vector<std::pair<uint8_t, std::string*>> flds) {
@@ -843,19 +1017,44 @@ static void DedupeSharedTargets(const std::vector<uint8_t>& t, int off, std::vec
         }
     }
 }
+// Firmware / DIMM placeholder strings. Compared after TrimSp + UpperA.
+static bool IsSmbPlaceholder(const std::string& in) {
+    std::string t = UpperA(TrimSp(in));
+    if (t.empty()) return true;
+    static const char* kPh[] = {
+        "TO BE FILLED BY O.E.M.", "TO BE FILLED BY O.E.M", "TO BE FILLED BY OEM", "TO BE FILLED IN BY O.E.M.",
+        "FILLED BY O.E.M.", "DEFAULT STRING", "DEFAULTSTRING", "NOT SPECIFIED", "NOT AVAILABLE", "NOT APPLICABLE",
+        "NONE SPECIFIED", "N/A", "NONE", "NA", "OEM", "O.E.M.", "OEM.", "UNKNOWN",
+        "SYSTEM SERIAL NUMBER", "SYSTEM ASSET TAG", "SYSTEM PRODUCT NAME", "SYSTEM VERSION", "SYSTEM MANUFACTURER",
+        "BASE BOARD SERIAL NUMBER", "BASEBOARD SERIAL NUMBER", "CHASSIS SERIAL NUMBER", "SERIAL NUMBER",
+        "ASSET TAG", "NO ASSET TAG", "NO ASSET",
+        "0123456789", "123456789", "12345678", "00000000", "0000000000000000", "-", "--", "0", "1", nullptr };
+    for (int i = 0; kPh[i]; i++) if (t == kPh[i]) return true;
+    bool same = true; for (char c : t) if (c != t[0]) { same = false; break; }
+    return same;
+}
+static std::string SmbIdTarget(const std::string& orig) {
+    if (orig.empty() || IsSmbPlaceholder(orig)) return orig;
+    std::string out = orig;
+    for (int t = 0; t < 8 && out == orig; t++) out = RandomizeLike(orig);
+    return out;
+}
 static void MakeSmbTargets(const std::vector<uint8_t>& origTable, SmbTargets& tg) {
     RandFill(tg.uuid, 16);
     tg.uuid[7] = (uint8_t)((tg.uuid[7] & 0x0F) | 0x40);  // version 4 (SMBIOS little-endian d3 high byte)
     tg.uuid[8] = (uint8_t)((tg.uuid[8] & 0x3F) | 0x80);  // RFC 4122 variant
     SmbVals v = ReadSmbVals(origTable);
     if (!v.ok) return;
-    auto rz = [](const std::string& in) { return in.empty() ? std::string() : RandomizeLike(in); };
-    tg.t1ser = rz(v.t1ser); tg.t1sku = rz(v.t1sku); tg.t2ser = rz(v.t2ser); tg.t4ser = rz(v.t4ser);
-    tg.t4mfg = rz(v.t4mfg); tg.t4ver = rz(v.t4ver); tg.t4asset = rz(v.t4asset); tg.t4part = rz(v.t4part);
-    tg.t3ser = rz(v.t3ser); tg.t3asset = rz(v.t3asset);
+    tg.t1ser = SmbIdTarget(v.t1ser); tg.t1sku = SmbIdTarget(v.t1sku); tg.t2ser = SmbIdTarget(v.t2ser);
+    tg.t4ser = SmbIdTarget(v.t4ser); tg.t4asset = SmbIdTarget(v.t4asset);
+    tg.t3ser = SmbIdTarget(v.t3ser); tg.t3asset = SmbIdTarget(v.t3asset);
+    // vendor / model / version / part strings are NOT identifiers: keep them real so they agree with
+    // CPUID (brand/vendor), SPD and DIMM vendor data (the target copy is still verified by ApplySmbTargets)
+    tg.t4mfg = v.t4mfg; tg.t4ver = v.t4ver; tg.t4part = v.t4part;
+    tg.memMfg = v.memMfg; tg.memPart = v.memPart;
     for (size_t i = 0; i < v.memSer.size(); i++) {
-        tg.memMfg.push_back(rz(v.memMfg[i])); tg.memSer.push_back(rz(v.memSer[i]));
-        tg.memAsset.push_back(rz(v.memAsset[i])); tg.memPart.push_back(rz(v.memPart[i]));
+        tg.memSer.push_back(SmbIdTarget(v.memSer[i]));
+        tg.memAsset.push_back(SmbIdTarget(v.memAsset[i]));
     }
     SmbInfo si = WalkSmbios(origTable);
     DedupeSharedTargets(origTable, si.type1, { { 0x07, &tg.t1ser }, { 0x19, &tg.t1sku } });

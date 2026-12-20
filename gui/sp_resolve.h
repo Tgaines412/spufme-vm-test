@@ -241,7 +241,7 @@ static bool PdbEnsureCached(const std::wstring& cacheDir, const PeDebug& pe, std
 static bool ResolveDynamicProfile(KernelCompat& kc, const std::wstring& cacheDir, KernelProfile& out, std::wstring& log) {
     wchar_t wd[MAX_PATH] = L""; UINT n = GetSystemWindowsDirectoryW(wd, MAX_PATH);
     std::wstring base = n ? std::wstring(wd, n) : L"C:\\Windows";
-    CreateDirectoryW(L"C:\\ProgramData\\Spufme", nullptr);
+    CreateDirectoryW(kDataDir, nullptr);
     CreateDirectoryW(cacheDir.c_str(), nullptr);
     PeDebug nt, mss, sp, cp;
     if (!ReadPeDebugInfo(base + L"\\System32\\ntoskrnl.exe", nt)) { log = L"ntoskrnl debug info unreadable"; return false; }

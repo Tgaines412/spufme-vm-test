@@ -66,7 +66,7 @@ static KernelCompat CheckKernelCompat() {
         if (dynKey.empty() || dynKey != k.ntVer) {
             std::wstring log;
             KernelProfile tmp{};
-            bool ok = ResolveDynamicProfile(k, L"C:\\ProgramData\\Spufme\\cache", tmp, log);
+            bool ok = ResolveDynamicProfile(k, std::wstring(kDataDir) + L"\\cache", tmp, log);
             Trace(L"resolve dynamic: %ls", log.c_str());
             if (ok) {
                 sNt = k.ntVer; sMss = k.mssVer; sSp = k.storportVer; sCp = k.classpnpVer;
@@ -579,7 +579,7 @@ struct KernelLayer {
     bool ResolveBase(const KernelProfile* kp) {
         if (dev == INVALID_HANDLE_VALUE || !kp) return false;
         uint64_t lstar = ReadMsr(0xC0000082);
-        Trace(L"kaslr: lstar=0x%llX", (unsigned long long)lstar);
+        Trace(L"kaslr: lstar read ok=%d", lstar >= 0xFFFF800000000000ULL ? 1 : 0);
         if (lstar < 0xFFFF800000000000ULL) return false;
         uint64_t cands[2]; int nc = 0;
         uint64_t c1 = lstar - kp->rvaKiSystemCall64;
@@ -683,14 +683,15 @@ struct KernelLayer {
 
     // Volume serial: finds the VPB record(s) carrying the current serial in physical RAM, writes a new one,
     // and confirms it through GetVolumeInformation (restores on mismatch).
-    bool PatchVolumeSerial(wchar_t letter, uint32_t& origOut, uint32_t& spoofOut, std::wstring& why) {
+    bool PatchVolumeSerial(wchar_t letter, uint32_t& origOut, uint32_t& spoofOut, std::wstring& why, uint32_t want = 0) {
         why.clear();
         wchar_t root[8]; swprintf(root, 8, L"%c:\\", letter);
         DWORD cur = 0;
         if (!GetVolumeInformationW(root, nullptr, 0, &cur, nullptr, nullptr, nullptr, 0)) { why = L"query failed"; return false; }
         origOut = cur;
-        uint32_t ns = cur;
-        for (int t = 0; t < 16 && ns == cur; t++) { uint8_t r[4]; RandFill(r, 4); memcpy(&ns, r, 4); if (ns == 0) ns = 1; }
+        if (want != 0 && want == cur) { spoofOut = want; why = L"already"; return true; }   // re-Apply in the same session
+        uint32_t ns = want;
+        if (ns == 0) { ns = cur; for (int t = 0; t < 16 && ns == cur; t++) { uint8_t r[4]; RandFill(r, 4); memcpy(&ns, r, 4); if (ns == 0) ns = 1; } }
         if (!EnsureRanges()) { why = L"no memory map"; return false; }
         std::vector<uint64_t> cand;   // addresses of the serial dword inside VPB-like records
         bool tooMany = false;

@@ -3,7 +3,6 @@
 #pragma once
 #include "sp_common.h"
 
-static const wchar_t* kJobTaskName = L"SpufmeJob";
 static const wchar_t* kMountedPath = L"SYSTEM\\MountedDevices";
 static const wchar_t* kUsbStorRoot = L"SYSTEM\\CurrentControlSet\\Enum\\USBSTOR";
 static const wchar_t* kUsbRoot = L"SYSTEM\\CurrentControlSet\\Enum\\USB";
@@ -70,8 +69,8 @@ static bool ExecRegOpDirect(const RegOp& op) {
 }
 static std::wstring SelfExePath() { wchar_t b[MAX_PATH] = L""; GetModuleFileNameW(nullptr, b, MAX_PATH); return b; }
 static bool EnsureSysCopy() {
-    CreateDirectoryW(kDataDir, nullptr);
-    std::wstring dst = std::wstring(kDataDir) + L"\\spufme.exe";
+    CreateSecureDataDir();
+    std::wstring dst = kHostExe;
     if (_wcsicmp(SelfExePath().c_str(), dst.c_str()) == 0) return true;
     return CopyFileW(SelfExePath().c_str(), dst.c_str(), FALSE) != 0;
 }
@@ -93,7 +92,7 @@ static bool ExecRegOpsSystem(const std::vector<RegOp>& ops, std::wstring& summar
     }
     if (!FileWriteAll(dir + L"\\sysjob.txt", std::vector<uint8_t>(job.begin(), job.end()))) { summary = L"job write failed"; return false; }
     DeleteFileW((dir + L"\\sysjob.done").c_str()); DeleteFileW((dir + L"\\sysjob.result").c_str());
-    std::string cmd = W2U(L"@echo off\r\n\"" + dir + L"\\spufme.exe\" --sysjob > \"" + dir + L"\\sysjob.log\" 2>&1\r\n");
+    std::string cmd = W2U(L"@echo off\r\n\"" + std::wstring(kHostExe) + L"\" --sysjob > \"" + dir + L"\\sysjob.log\" 2>&1\r\n");
     if (!FileWriteAll(dir + L"\\sysjob.cmd", std::vector<uint8_t>(cmd.begin(), cmd.end()))) { summary = L"cmd write failed"; return false; }
     std::wstring create = L"schtasks.exe /Create /TN " + std::wstring(kJobTaskName) + L" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"cmd.exe /c " + dir + L"\\sysjob.cmd\" /F";
     bool okc = RunHidden(create, 30000);

@@ -106,7 +106,8 @@ static void RestorePhysHits(KernelLayer& kl, const std::vector<PhysHit>& hits) {
     for (auto& h : hits) { std::vector<uint8_t> o = PhysXor(h.orig); PhysWriteAlias(kl, h.phys, o.data(), (uint32_t)o.size()); }
 }
 // Returns true when every detected hardware GPU was successfully patched and verified.
-static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int& failN, int& naN, std::wstring& detail, std::wstring& whyOut) {
+static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int& failN, int& naN, std::wstring& detail, std::wstring& whyOut,
+                       const std::vector<GpuTgt>* known = nullptr) {
     out.clear(); detail.clear(); whyOut.clear();
     std::vector<GpuAdapter> gs; EnumGpuAdapters(gs);
     std::vector<GpuAdapter> tg; for (auto& g : gs) if (!g.software) tg.push_back(g);
@@ -114,12 +115,27 @@ static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int&
     for (auto& g : tg) {
         if (!g.kmtOk) { failN++; whyOut += L" " + g.name + L": device ID query failed"; continue; }
         GpuTuple o = g.kmt, n = o;
-        static const uint32_t partners[] = { 0x1043, 0x1458, 0x1462, 0x19DA, 0x3842, 0x1569, 0x1B4C, 0x1DA2, 0x148C, 0x1682 };
-        uint8_t rb[8]; RandFill(rb, 8);
-        n.subVendor = partners[rb[0] % 10]; if (n.subVendor == o.subVendor) n.subVendor = partners[(rb[0] + 3) % 10]; if (n.subVendor == o.subVendor) n.subVendor = 0x1458;
-        n.subSystem = ((uint32_t)rb[1] << 8 | rb[2]) & 0xFFFF;
-        if (n.subSystem == 0 || n.subSystem == o.subSystem) n.subSystem = (n.subSystem ^ 0x5A5A) & 0xFFFF; if (n.subSystem == 0) n.subSystem = 0x2C71;
-        n.revision = (uint32_t)(rb[3] % 200) + 0x20; if ((n.revision & 0xFF) == (o.revision & 0xFF)) n.revision = (n.revision + 0x11) & 0xFF;
+        const GpuTgt* reuse = nullptr; bool already = false;
+        if (known) for (auto& k : *known) {
+            if (k.vendor != o.vendor || k.device != o.device) continue;
+            if (o.subVendor == k.nSubVendor && o.subSystem == k.nSubSystem && (o.revision & 0xFF) == (k.nRevision & 0xFF)) { reuse = &k; already = true; break; }  // same-session re-Apply
+            if (o.subVendor == k.subVendor && o.subSystem == k.subSystem && (o.revision & 0xFF) == (k.revision & 0xFF)) { reuse = &k; break; }                    // persisted target
+        }
+        if (already && reuse) {   // tuple already carries the spoofed values in this session
+            okN++; GpuTgt t = *reuse; t.name = g.name; t.hits = 0; out.push_back(t);
+            wchar_t b[420]; swprintf(b, 420, L"%ls: SUBSYS_%04X%04X&REV_%02X already applied", g.name.c_str(), reuse->nSubVendor, reuse->nSubSystem, reuse->nRevision & 0xFF);
+            if (!detail.empty()) detail += L" | "; detail += b;
+            continue;
+        }
+        if (reuse) { n.subVendor = reuse->nSubVendor; n.subSystem = reuse->nSubSystem; n.revision = reuse->nRevision; }
+        else {
+            static const uint32_t partners[] = { 0x1043, 0x1458, 0x1462, 0x19DA, 0x3842, 0x1569, 0x1B4C, 0x1DA2, 0x148C, 0x1682 };
+            uint8_t rb[8]; RandFill(rb, 8);
+            n.subVendor = partners[rb[0] % 10]; if (n.subVendor == o.subVendor) n.subVendor = partners[(rb[0] + 3) % 10]; if (n.subVendor == o.subVendor) n.subVendor = 0x1458;
+            n.subSystem = ((uint32_t)rb[1] << 8 | rb[2]) & 0xFFFF;
+            if (n.subSystem == 0 || n.subSystem == o.subSystem) n.subSystem = (n.subSystem ^ 0x5A5A) & 0xFFFF; if (n.subSystem == 0) n.subSystem = 0x2C71;
+            n.revision = (uint32_t)(rb[3] % 200) + 0x20; if ((n.revision & 0xFF) == (o.revision & 0xFF)) n.revision = (n.revision + 0x11) & 0xFF;
+        }
         std::vector<uint8_t> pat(24), npat(24);
         uint32_t oa[6] = { o.bus, o.vendor, o.device, o.subVendor, o.subSystem, o.revision };
         uint32_t na[6] = { n.bus, n.vendor, n.device, n.subVendor, n.subSystem, n.revision };
