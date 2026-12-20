@@ -57,7 +57,7 @@ jobs:
           $ex = [Runtime.InteropServices.Marshal]::ReadInt32($buf, 12)
           Post "flashud_probe StartService ok=$ok err=$se state=$st winexit=$ex"
           [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
-          $dev = [Fl]::CreateFile("\\.\FLASHUD", 0xC0000000, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+          $dev = [Fl]::CreateFile("\\.\FLASHUD", [uint32]3221225472, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
           $oe = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
           $isOpen = ($dev.ToInt64() -ne -1)
           Post "flashud_probe open FLASHUD ok=$isOpen err=$oe"
