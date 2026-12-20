@@ -84,17 +84,26 @@ static int RunGpuInfoCli() {
 }
 
 // ---------------- physical memory scan + write (Phase 2, data-only GPU patch) ----------------
+// Note: "orig" is stored XOR-obfuscated so our own in-memory backup copies never match the scan pattern
+// (and therefore are never patched). Use PhysUnxor() before writing them back.
 struct PhysHit { uint64_t phys = 0; std::vector<uint8_t> orig; };
+static std::vector<uint8_t> PhysXor(const std::vector<uint8_t>& v, uint8_t k = 0xA5) {
+    std::vector<uint8_t> o(v.size()); for (size_t i = 0; i < v.size(); i++) o[i] = (uint8_t)(v[i] ^ (uint8_t)(k + i * 7)); return o;
+}
 static bool PhysWriteAlias(KernelLayer& kl, uint64_t phys, const uint8_t* data, uint32_t len) {
     return kl.PhysWriteVerify(phys, data, len);
 }
 static bool ScanPhysForPattern(KernelLayer& kl, const std::vector<uint8_t>& pat, std::vector<PhysHit>& hits, std::wstring& why, size_t maxHits = 24) {
     hits.clear(); why.clear();
     if (pat.size() != 24) { why = L"bad pattern"; return false; }
+    std::vector<uint8_t> patX = PhysXor(pat);
     std::vector<uint64_t> addrs;
     if (!kl.ScanPhys(pat, addrs, maxHits, why)) return false;
-    for (uint64_t a : addrs) { PhysHit h; h.phys = a; h.orig = pat; hits.push_back(h); }
+    for (uint64_t a : addrs) { PhysHit h; h.phys = a; h.orig = patX; hits.push_back(h); }
     return !hits.empty();
+}
+static void RestorePhysHits(KernelLayer& kl, const std::vector<PhysHit>& hits) {
+    for (auto& h : hits) { std::vector<uint8_t> o = PhysXor(h.orig); PhysWriteAlias(kl, h.phys, o.data(), (uint32_t)o.size()); }
 }
 // Returns true when every detected hardware GPU was successfully patched and verified.
 static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int& failN, int& naN, std::wstring& detail, std::wstring& whyOut) {
@@ -118,13 +127,13 @@ static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int&
         std::vector<PhysHit> hits; std::wstring why;
         if (!ScanPhysForPattern(kl, pat, hits, why)) { failN++; whyOut += L" " + g.name + L": " + why; continue; }
         bool wok = true; for (auto& h : hits) if (!PhysWriteAlias(kl, h.phys, npat.data(), 24)) { wok = false; break; }
-        if (!wok) { for (auto& h : hits) PhysWriteAlias(kl, h.phys, h.orig.data(), 24); failN++; whyOut += L" " + g.name + L": physical write failed"; continue; }
+        if (!wok) { RestorePhysHits(kl, hits); failN++; whyOut += L" " + g.name + L": physical write failed"; continue; }
         GpuTuple v{}; uint8_t vg[16]; bool vgOk = false; LUID luid; memcpy(&luid, g.luid, 8);
         bool vok = GpuKmtForLuid(luid, v, vg, vgOk) && v.bus == n.bus && v.vendor == n.vendor && v.device == n.device &&
                    v.subVendor == n.subVendor && v.subSystem == n.subSystem && (v.revision & 0xFF) == (n.revision & 0xFF);
         bool dxgiChg = false;
         { std::vector<GpuAdapter> now; EnumGpuAdapters(now); for (auto& a : now) if (a.index == g.index) { uint32_t expSub = ((n.subSystem & 0xFFFF) << 16) | (n.subVendor & 0xFFFF); dxgiChg = (a.subsys == expSub && (a.revision & 0xFFFF) == (n.revision & 0xFFFF)); } }
-        if (!vok) { for (auto& h : hits) PhysWriteAlias(kl, h.phys, h.orig.data(), 24); failN++; whyOut += L" " + g.name + L": readback mismatch (restored)"; continue; }
+        if (!vok) { RestorePhysHits(kl, hits); failN++; whyOut += L" " + g.name + L": readback mismatch (restored)"; continue; }
         okN++;
         GpuTgt t; t.name = g.name; t.bus = o.bus; t.vendor = o.vendor; t.device = o.device; t.subVendor = o.subVendor; t.subSystem = o.subSystem; t.revision = o.revision;
         t.nSubVendor = n.subVendor; t.nSubSystem = n.subSystem; t.nRevision = n.revision; t.hits = (uint32_t)hits.size(); t.dxgiChanged = dxgiChg;
@@ -165,6 +174,7 @@ static int RunPhysTestCli() {
     if (!buf) { kl.Unload(); res = L"PHYSTEST alloc_failed"; emit(); return 1; }
     std::vector<uint8_t> pat(24), npat(24); RandFill(pat.data(), 24); npat = pat;
     npat[0] ^= 0x5A; npat[8] ^= 0xA5; npat[16] ^= 0x3C;
+    std::vector<uint8_t> patX = PhysXor(pat);
     memcpy(buf + 0x800, pat.data(), 24);
     std::vector<PhysHit> hits; std::wstring why;
     bool ok = ScanPhysForPattern(kl, pat, hits, why);
@@ -172,8 +182,9 @@ static int RunPhysTestCli() {
     if (ok) {
         for (auto& h : hits) PhysWriteAlias(kl, h.phys, npat.data(), 24);
         changed = memcmp(buf + 0x800, npat.data(), 24) == 0;
-        for (auto& h : hits) PhysWriteAlias(kl, h.phys, h.orig.data(), 24);
-        restored = memcmp(buf + 0x800, pat.data(), 24) == 0;
+        RestorePhysHits(kl, hits);
+        std::vector<uint8_t> orig = PhysXor(patX);
+        restored = memcmp(buf + 0x800, orig.data(), 24) == 0;
     }
     res = L"PHYSTEST scan_ok=" + std::to_wstring(ok ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" changed=" + std::to_wstring(changed ? 1 : 0) + L" restored=" + std::to_wstring(restored ? 1 : 0) + L" why=" + why;
     kl.Unload(); VirtualFree(buf, 0, MEM_RELEASE); emit();

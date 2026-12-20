@@ -783,8 +783,10 @@ static bool HexToBytes(const std::string& h, std::vector<uint8_t>& out) {
     return true;
 }
 static std::string SmbStr(const std::vector<uint8_t>& t, int off, uint8_t idxField) {
-    if (off < 0) return "";
-    const uint8_t* p = t.data() + off; size_t l = 0, o = SmbStrOff(t, off + p[1], p[idxField], l);
+    if (off < 0 || (size_t)off + 2 > t.size()) return "";
+    const uint8_t* p = t.data() + off;
+    if (idxField >= p[1]) return "";                 // field not present in this structure length
+    size_t l = 0, o = SmbStrOff(t, off + p[1], p[idxField], l);
     if (o == (size_t)-1) return "";
     return std::string((const char*)t.data() + o, l);
 }
@@ -796,8 +798,9 @@ static SmbVals ReadSmbVals(const std::vector<uint8_t>& t) {
         v.t1ser = SmbStr(t, si.type1, 0x07); v.t1sku = SmbStr(t, si.type1, 0x19);
     }
     v.t2ser = SmbStr(t, si.type2, 0x07);
-    v.t4ser = SmbStr(t, si.type4, 0x1F); v.t4asset = SmbStr(t, si.type4, 0x20); v.t4part = SmbStr(t, si.type4, 0x21);
-    v.t4ver = SmbStr(t, si.type4, 0x0F); v.t4mfg = SmbStr(t, si.type4, 0x06);
+    // Type 4 (Processor Information) per SMBIOS spec: mfg 0x07, version 0x10, serial 0x20, asset 0x21, part 0x22
+    v.t4ser = SmbStr(t, si.type4, 0x20); v.t4asset = SmbStr(t, si.type4, 0x21); v.t4part = SmbStr(t, si.type4, 0x22);
+    v.t4ver = SmbStr(t, si.type4, 0x10); v.t4mfg = SmbStr(t, si.type4, 0x07);
     if (si.type3 >= 0) { v.t3ser = SmbStr(t, si.type3, 0x07); v.t3asset = SmbStr(t, si.type3, 0x08); }
     for (int off : si.type17) {
         v.memMfg.push_back(SmbStr(t, off, 0x17));
@@ -826,6 +829,20 @@ struct SmbTargets {
     std::string t3ser, t3asset;
     std::vector<std::string> memMfg, memSer, memAsset, memPart;
 };
+// Two SMBIOS fields referencing the same string-table entry must get one shared replacement, otherwise
+// the later write overwrites the earlier one and verification can never match both fields.
+static void DedupeSharedTargets(const std::vector<uint8_t>& t, int off, std::vector<std::pair<uint8_t, std::string*>> flds) {
+    if (off < 0 || (size_t)off + 2 > t.size()) return;
+    const uint8_t* p = t.data() + off; uint8_t slen = p[1];
+    for (size_t i = 0; i < flds.size(); i++) {
+        if (flds[i].first >= slen) continue;
+        uint8_t idx = p[flds[i].first]; if (!idx) continue;
+        for (size_t j = i + 1; j < flds.size(); j++) {
+            if (flds[j].first >= slen) continue;
+            if (p[flds[j].first] == idx) *flds[j].second = *flds[i].second;
+        }
+    }
+}
 static void MakeSmbTargets(const std::vector<uint8_t>& origTable, SmbTargets& tg) {
     RandFill(tg.uuid, 16);
     tg.uuid[7] = (uint8_t)((tg.uuid[7] & 0x0F) | 0x40);  // version 4 (SMBIOS little-endian d3 high byte)
@@ -840,6 +857,12 @@ static void MakeSmbTargets(const std::vector<uint8_t>& origTable, SmbTargets& tg
         tg.memMfg.push_back(rz(v.memMfg[i])); tg.memSer.push_back(rz(v.memSer[i]));
         tg.memAsset.push_back(rz(v.memAsset[i])); tg.memPart.push_back(rz(v.memPart[i]));
     }
+    SmbInfo si = WalkSmbios(origTable);
+    DedupeSharedTargets(origTable, si.type1, { { 0x07, &tg.t1ser }, { 0x19, &tg.t1sku } });
+    DedupeSharedTargets(origTable, si.type3, { { 0x07, &tg.t3ser }, { 0x08, &tg.t3asset } });
+    DedupeSharedTargets(origTable, si.type4, { { 0x07, &tg.t4mfg }, { 0x10, &tg.t4ver }, { 0x20, &tg.t4ser }, { 0x21, &tg.t4asset }, { 0x22, &tg.t4part } });
+    for (size_t i = 0; i < si.type17.size() && i < tg.memSer.size(); i++)
+        DedupeSharedTargets(origTable, si.type17[i], { { 0x17, &tg.memMfg[i] }, { 0x18, &tg.memSer[i] }, { 0x19, &tg.memAsset[i] }, { 0x1A, &tg.memPart[i] } });
 }
 struct SmbApplyRes { bool uuid = false, t1 = true, t1sku = true, t2 = true, t4 = true; int t3 = 0, t17 = 0; };
 // Write targets into a SMBIOS table copy (string lengths must match; replaced in place).
@@ -849,6 +872,7 @@ static SmbApplyRes ApplySmbTargets(std::vector<uint8_t>& t, const SmbTargets& tg
     memcpy(&t[si.type1 + 0x08], tg.uuid, 16); r.uuid = true;
     auto rep = [&](int off, uint8_t idxField, const std::string& want) -> bool {
         if (off < 0 || want.empty()) return true;           // nothing to write
+        if ((size_t)off + 2 > t.size() || idxField >= t[off + 1]) return true;   // field not present in this structure version
         uint8_t idx = t[off + idxField]; if (!idx) return false;
         size_t l = 0, o = SmbStrOff(t, off + t[off + 1], idx, l);
         if (o == (size_t)-1 || l != want.size()) return false;
@@ -857,7 +881,8 @@ static SmbApplyRes ApplySmbTargets(std::vector<uint8_t>& t, const SmbTargets& tg
     r.t1 = rep(si.type1, 0x07, tg.t1ser);
     r.t1sku = rep(si.type1, 0x19, tg.t1sku);
     r.t2 = rep(si.type2, 0x07, tg.t2ser);
-    r.t4 = rep(si.type4, 0x1F, tg.t4ser) & rep(si.type4, 0x20, tg.t4asset) & rep(si.type4, 0x21, tg.t4part) & rep(si.type4, 0x0F, tg.t4ver) & rep(si.type4, 0x06, tg.t4mfg);
+    // Type 4 per SMBIOS spec: mfg 0x07, version 0x10, serial 0x20, asset 0x21, part 0x22
+    r.t4 = rep(si.type4, 0x20, tg.t4ser) & rep(si.type4, 0x21, tg.t4asset) & rep(si.type4, 0x22, tg.t4part) & rep(si.type4, 0x10, tg.t4ver) & rep(si.type4, 0x07, tg.t4mfg);
     if (si.type3 >= 0) {
         if (rep(si.type3, 0x07, tg.t3ser)) r.t3++; if (rep(si.type3, 0x08, tg.t3asset)) r.t3++;
     }

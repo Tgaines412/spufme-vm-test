@@ -473,11 +473,11 @@ struct KernelLayer {
         return !ranges.empty();
     }
 
-    // Iterates usable 2MB physical blocks, skipping free/unmappable regions with a cheap probe read.
+    // Iterates usable 128KB physical blocks, skipping free/unmappable chunks with cheap probe reads.
     template <typename Fn>
     void ForEachUsedRegion(size_t overlap, Fn fn) {
         EnsureRanges();
-        const uint64_t REG = 0x200000;
+        const uint64_t REG = 0x20000;
         std::vector<uint8_t> probePage(0x1000);
         std::vector<uint8_t> buf;
         for (auto& r : ranges) {
@@ -492,7 +492,7 @@ struct KernelLayer {
                     uint64_t p1 = pos + 0x1000; if (p1 + 0x1000 > blockEnd) p1 = pos;
                     if (PhysReadTry(p1, probePage.data(), 0x1000)) use = true;
                     else {
-                        uint64_t p2 = pos + (blockLen > 0x100000 ? 0x100000 : 0);
+                        uint64_t p2 = pos + (blockLen > 0x10000 ? 0x10000 : 0);
                         if (p2 + 0x1000 <= blockEnd && p2 != p1 && PhysReadTry(p2, probePage.data(), 0x1000)) use = true;
                     }
                 }
@@ -617,6 +617,32 @@ struct KernelLayer {
             uint16_t tl = 0; uint32_t tp = 0; memcpy(&tl, &b[i + 0x10], 2); memcpy(&tp, &b[i + 0x12], 4);
             if (load(tp, tl)) return true;
         }
+        return false;
+    }
+
+    // Locates the loaded kernel image in physical memory by its on-disk PE header and reads the firmware
+    // SMBIOS table physical address from the image's data variable (validated by the caller against the table).
+    bool FindKernelFirmwareTablePhys(uint64_t wmipRva, uint64_t& physOut, std::wstring& why) {
+        physOut = 0; why.clear();
+        wchar_t wd[MAX_PATH] = L""; UINT n = GetSystemWindowsDirectoryW(wd, MAX_PATH);
+        std::wstring path = (n ? std::wstring(wd, n) : L"C:\\Windows") + L"\\System32\\ntoskrnl.exe";
+        std::vector<uint8_t> file;
+        if (!FileReadAll(path, file) || file.size() < 0x400) { why = L"disk image unreadable"; return false; }
+        uint32_t lf = 0; memcpy(&lf, file.data() + 0x3C, 4);
+        if (lf < 0x40 || (size_t)lf + 0x40 > file.size()) { why = L"bad disk PE"; return false; }
+        std::vector<uint8_t> pat(file.begin() + lf, file.begin() + lf + 0x40);
+        std::vector<uint64_t> hits; std::wstring w2;
+        if (!ScanPhys(pat, hits, 8, w2)) { why = L"kernel image not found (" + w2 + L")"; return false; }
+        for (uint64_t h : hits) {
+            if (h < lf) continue;
+            uint64_t imgPa = h - lf;
+            uint8_t hdr[0x40]; if (!PhysRead(imgPa + lf, hdr, 0x40)) continue;
+            if (memcmp(hdr, pat.data(), 0x40) != 0) continue;
+            uint64_t cand = 0; if (!PhysRead(imgPa + wmipRva, &cand, 8)) continue;
+            if (cand == 0 || (cand & 0xFFF) != 0 || cand >= (1ULL << 40)) continue;
+            physOut = cand; why = L"ok"; return true;
+        }
+        if (why.empty()) why = L"no kernel image candidate";
         return false;
     }
 

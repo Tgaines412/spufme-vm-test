@@ -225,49 +225,72 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             setL(L_KASLR, ST_FAIL, L"unresolved");
             ui->OnDetail(L"Kernel Base    : unresolved");
         }
-        // SMBIOS table: scan physical RAM for every copy of the original table bytes and patch each one in place
-        // (firmware table, system management cache, provider buffers)
+        // SMBIOS table: firmware table (located through the loaded kernel image) plus every RAM copy
+        // (system management cache / provider buffers / registry mirror) - patched and re-read.
         std::vector<uint8_t> patchedTbl; SmbApplyRes smbAr{};
+        auto xorBuf = [](const std::vector<uint8_t>& v, uint8_t k) { std::vector<uint8_t> o(v.size()); for (size_t i = 0; i < v.size(); i++) o[i] = (uint8_t)(v[i] ^ (uint8_t)(k + i * 29)); return o; };
         if (kaslrOk) {
             Trace(L"smbios table lookup begin");
+            std::vector<uint8_t> origTableX = xorBuf(prof.origTable, 0x5A), origRsmbX = xorBuf(prof.origRsmb, 0x3C), origSmbiosRegX = xorBuf(prof.origSmbiosReg, 0x96);
             std::vector<uint8_t> origTbl = prof.origTable;
             if (origTbl.empty()) { std::vector<uint8_t> raw; ReadRsmbRaw(raw, &origTbl); }
             if (origTbl.size() >= 0x1E && origTbl.size() <= 0x2000) {
                 patchedTbl = origTbl; smbAr = ApplySmbTargets(patchedTbl, tg.smb);
+                bool fwOk = false, fwWrite = false; uint64_t fwPhys = 0; std::wstring fwWhy;
+                {
+                    DIAG(L"smbios fw lookup begin");
+                    uint64_t cand = 0; std::wstring wy;
+                    if (kl.FindKernelFirmwareTablePhys(kc.prof->rvaWmipPhys, cand, wy)) {
+                        std::vector<uint8_t> cur(origTbl.size());
+                        kl.PhysRead(cand, cur.data(), (uint32_t)cur.size());
+                        if (cur == origTbl) { fwOk = true; fwPhys = cand; }
+                        else fwWhy = L"table mismatch @" + HexW(cand);
+                    } else fwWhy = wy;
+                    if (!fwOk) {
+                        uint64_t ep = 0; uint32_t el = 0; std::vector<uint8_t> et;
+                        if (kl.FindSmbiosTable(ep, el, et) && et.size() == origTbl.size() && et == origTbl) { fwOk = true; fwPhys = ep; fwWhy = L"entry point"; }
+                    }
+                    DIAG(L"smbios fw lookup ok=" + std::to_wstring(fwOk ? 1 : 0) + L" phys=" + HexW(fwPhys) + L" why=" + fwWhy);
+                    if (fwOk) {
+                        fwWrite = kl.PhysWriteVerify(fwPhys, patchedTbl.data(), (uint32_t)patchedTbl.size());
+                        Trace(L"smbios firmware table @0x%llX write=%d", (unsigned long long)fwPhys, fwWrite ? 1 : 0);
+                        DIAG(L"smbios fw write=" + std::to_wstring(fwWrite ? 1 : 0));
+                    }
+                }
                 std::vector<uint64_t> hits; std::wstring why;
                 DIAG(L"smbios scan begin len=" + std::to_wstring(origTbl.size()));
-                bool scanOk = kl.ScanPhys(origTbl, hits, 32, why);
+                bool scanOk = kl.ScanPhys(origTbl, hits, 48, why);
                 DIAG(L"smbios scan done ok=" + std::to_wstring(scanOk ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
                 Trace(L"smbios table scan ok=%d hits=%u why=%ls", scanOk ? 1 : 0, (unsigned)hits.size(), why.c_str());
+                int patchedN = 0; bool ramRdOk = false;
                 if (scanOk) {
-                    int patchedN = 0;
                     for (uint64_t hp : hits) {
                         bool w = kl.PhysWriteVerify(hp, patchedTbl.data(), (uint32_t)patchedTbl.size());
                         if (w) patchedN++;
                         Trace(L"  smbios copy @0x%llX write=%d", (unsigned long long)hp, w ? 1 : 0);
                     }
-                    bool rdOk = patchedN == (int)hits.size();
-                    if (rdOk) for (uint64_t hp : hits) {
+                    ramRdOk = patchedN == (int)hits.size();
+                    if (ramRdOk) for (uint64_t hp : hits) {
                         std::vector<uint8_t> rb(patchedTbl.size());
-                        if (!kl.PhysRead(hp, rb.data(), (uint32_t)rb.size()) || rb != patchedTbl) { rdOk = false; break; }
+                        if (!kl.PhysRead(hp, rb.data(), (uint32_t)rb.size()) || rb != patchedTbl) { ramRdOk = false; break; }
                     }
-                    physAddr = hits[0]; physLen = (uint32_t)origTbl.size();
-                    physTableOk = rdOk && patchedN > 0;
-                    physUuidOk = physTableOk && smbAr.uuid;
-                    physSerOk = physTableOk && smbAr.t1 && smbAr.t1sku && smbAr.t2 && smbAr.t4;
-                    mssUuidOk = physUuidOk;
-                    mssSerOk = physSerOk;
-                    if (physTableOk) patchedTable = patchedTbl;
-                    Trace(L"smbios copies patched=%d/%u reread=%d", patchedN, (unsigned)hits.size(), rdOk ? 1 : 0);
-                    DIAG(L"smbios writes done patched=" + std::to_wstring(patchedN) + L" rdOk=" + std::to_wstring(rdOk ? 1 : 0));
-                    if (physTableOk) {
-                        setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" B)");
-                        ui->OnDetail(L"Physical Map   : SMBIOS table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" bytes, " + std::to_wstring(hits.size()) + L" copy/copies, re-read match)");
-                    } else { setL(L_PHYSMAP, ST_FAIL, L"write verify failed"); ui->OnDetail(L"Physical Map   : write verify failed"); }
-                } else {
-                    std::wstring w = why.empty() ? L"table not found" : why;
-                    setL(L_PHYSMAP, ST_FAIL, w); ui->OnDetail(L"Physical Map   : " + w);
+                    Trace(L"smbios copies patched=%d/%u reread=%d", patchedN, (unsigned)hits.size(), ramRdOk ? 1 : 0);
+                    DIAG(L"smbios writes done patched=" + std::to_wstring(patchedN) + L"/" + std::to_wstring(hits.size()) + L" rdOk=" + std::to_wstring(ramRdOk ? 1 : 0));
                 }
+                physAddr = fwOk ? fwPhys : (hits.empty() ? 0 : hits[0]);
+                physLen = (uint32_t)origTbl.size();
+                physTableOk = (fwOk && fwWrite) || (patchedN > 0 && ramRdOk);
+                physUuidOk = physTableOk && smbAr.uuid;
+                physSerOk = physTableOk && smbAr.t1 && smbAr.t1sku && smbAr.t2 && smbAr.t4;
+                mssUuidOk = physUuidOk;
+                mssSerOk = physSerOk;
+                if (physTableOk) patchedTable = patchedTbl;
+                // our own in-memory blobs were among the patched copies: restore the clean originals
+                prof.origTable = xorBuf(origTableX, 0x5A); prof.origRsmb = xorBuf(origRsmbX, 0x3C); prof.origSmbiosReg = xorBuf(origSmbiosRegX, 0x96);
+                if (physTableOk) {
+                    setL(L_PHYSMAP, ST_PASS, L"table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" B)");
+                    ui->OnDetail(L"Physical Map   : SMBIOS table @ " + HexW(physAddr) + L" (" + std::to_wstring(origTbl.size()) + L" bytes, " + std::to_wstring(hits.size() + (fwOk ? 1 : 0)) + L" copy/copies, re-read match)");
+                } else { setL(L_PHYSMAP, ST_FAIL, L"write verify failed"); ui->OnDetail(L"Physical Map   : write verify failed"); }
             } else { setL(L_PHYSMAP, ST_FAIL, L"table unavailable"); ui->OnDetail(L"Physical Map   : table unavailable"); }
         } else { setL(L_PHYSMAP, ST_FAIL, L"unresolved"); ui->OnDetail(L"Physical Map   : unavailable (kernel base unresolved)"); }
         // disk serials: scan physical RAM for the identity text, write in place, confirm through the storage query
@@ -281,31 +304,41 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 std::string serial = TrimSp(DiskSerialProp(h)); CloseHandle(h);
                 if (serial.empty()) { DIAG(L"disk " + std::to_wstring(di) + L" serial empty"); continue; }
                 disksSeen++;
+                std::wstring origW = U2W(serial);
+                std::vector<uint8_t> origX(serial.size());
+                for (size_t k = 0; k < serial.size(); k++) origX[k] = (uint8_t)(serial[k] ^ (uint8_t)(0x5A + k * 17));
+                auto unxorSerial = [&]() { std::vector<uint8_t> o(origX.size()); for (size_t k = 0; k < origX.size(); k++) o[k] = (uint8_t)(origX[k] ^ (uint8_t)(0x5A + k * 17)); return o; };
                 std::string spoof = RandomizeLike(serial);
                 for (int t = 0; t < 8 && spoof == serial; t++) spoof = RandomizeLike(serial);
                 std::wstring why;
-                std::vector<uint64_t> hits;
+                std::vector<uint64_t> hits, written;
                 bool ok = false;
-                Trace(L"disk %d patch begin (serial='%s' len=%u)", di, serial.c_str(), (unsigned)serial.size());
-                DIAG(L"disk " + std::to_wstring(di) + L" begin serial=" + U2W(serial));
-                if (spoof.size() != serial.size()) { why = L"serial shape unsupported"; }
+                Trace(L"disk %d patch begin (serial='%ls' len=%u)", di, origW.c_str(), (unsigned)serial.size());
+                DIAG(L"disk " + std::to_wstring(di) + L" begin serial=" + origW);
+                if (spoof.size() != serial.size() || spoof == serial) { why = L"serial shape unsupported"; }
                 else {
                     std::vector<uint8_t> pat(serial.begin(), serial.end());
-                    bool dsOk = kl.ScanPhys(pat, hits, 64, why);
+                    SecureZeroMemory(&serial[0], serial.size()); serial.clear();
+                    bool dsOk = kl.ScanPhys(pat, hits, 96, why);
                     DIAG(L"disk " + std::to_wstring(di) + L" scan ok=" + std::to_wstring(dsOk ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
                     if (dsOk) {
                         bool wok = true;
-                        for (uint64_t hp : hits) if (!kl.PhysWriteVerify(hp, spoof.data(), (uint32_t)serial.size())) { wok = false; break; }
-                        DIAG(L"disk " + std::to_wstring(di) + L" write wok=" + std::to_wstring(wok ? 1 : 0));
+                        for (uint64_t hp : hits) {
+                            if (!kl.PhysWriteVerify(hp, spoof.data(), (uint32_t)spoof.size())) { wok = false; break; }
+                            written.push_back(hp);
+                        }
+                        DIAG(L"disk " + std::to_wstring(di) + L" write wok=" + std::to_wstring(wok ? 1 : 0) + L" written=" + std::to_wstring(written.size()));
                         if (!wok) {
-                            for (uint64_t hp : hits) kl.PhysWrite(hp, serial.data(), (uint32_t)serial.size());
+                            std::vector<uint8_t> ob = unxorSerial();
+                            for (uint64_t hp : written) kl.PhysWrite(hp, ob.data(), (uint32_t)ob.size());
                             why = L"physical write failed";
                         } else {
                             std::string after = TrimSp(DiskSerialAt(di));
                             DIAG(L"disk " + std::to_wstring(di) + L" requery=" + U2W(after));
                             if (after == spoof || (!NormSerial(after).empty() && NormSerial(after) == NormSerial(spoof))) ok = true;
                             else {
-                                for (uint64_t hp : hits) kl.PhysWrite(hp, serial.data(), (uint32_t)serial.size());
+                                std::vector<uint8_t> ob = unxorSerial();
+                                for (uint64_t hp : written) kl.PhysWrite(hp, ob.data(), (uint32_t)ob.size());
                                 why = L"requery='" + U2W(after) + L"'";
                             }
                         }
@@ -313,7 +346,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 }
                 Trace(L"disk %d patch done ok=%d spoof='%s' hits=%u why=%ls", di, ok ? 1 : 0, spoof.c_str(), (unsigned)hits.size(), why.c_str());
                 if (ok) {
-                    disksOk++; diskTg.push_back({ (uint32_t)di, U2W(serial), U2W(spoof) });
+                    disksOk++; diskTg.push_back({ (uint32_t)di, origW, U2W(spoof) });
                     ui->OnLog(L"disk serial patched (drive " + std::to_wstring(di) + L")");
                 } else {
                     disksFail++;
@@ -428,6 +461,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         bool wmiRawEq = w.rawOk && UpperA(TrimSp(w.raw.uuid)) == expUuidU;
         bool wmiEq = UpperA(TrimSp(w.uuid)) == expUuidU;
         bool pass = !res.kernelUnavailable && physUuidOk && mssUuidOk && regSmbOk && regUuidOk && rsmbEq && wmiRawEq && wmiEq;
+        DIAG(L"row uuid phys=" + std::to_wstring(physUuidOk ? 1 : 0) + L" regsmb=" + std::to_wstring(regSmbOk ? 1 : 0) + L" reguuid=" + std::to_wstring(regUuidOk ? 1 : 0) + L" rsmb=" + std::to_wstring(rsmbEq ? 1 : 0) + L" wmiraw=" + std::to_wstring(wmiRawEq ? 1 : 0) + L" wmi=" + std::to_wstring(wmiEq ? 1 : 0) + L" pass=" + std::to_wstring(pass ? 1 : 0));
         if (pass) {
             setL(L_UUID, ST_PASS, U2W(tg.uuidStr));
             ui->OnDetail(L"SMBIOS UUID    : " + U2W(origVals.uuid) + L" \u2192 " + U2W(tg.uuidStr) + L"  (physical, RSMB, WMI verified)");
@@ -444,6 +478,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
         bool wmiBios = tg.smb.t1ser.empty() || SerEq(w.bios, tg.smb.t1ser);
         bool wmiBb = tg.smb.t2ser.empty() || SerEq(w.bb, tg.smb.t2ser);
         bool pass = !res.kernelUnavailable && physSerOk && mssSerOk && regSmbOk && regSerOk && rsmbEq && wmiRawEq && wmiBios && wmiBb;
+        DIAG(L"row serials phys=" + std::to_wstring(physSerOk ? 1 : 0) + L" regsmb=" + std::to_wstring(regSmbOk ? 1 : 0) + L" regser=" + std::to_wstring(regSerOk ? 1 : 0) + L" rsmb=" + std::to_wstring(rsmbEq ? 1 : 0) + L" wmiraw=" + std::to_wstring(wmiRawEq ? 1 : 0) + L" wmibios=" + std::to_wstring(wmiBios ? 1 : 0) + L" wmibb=" + std::to_wstring(wmiBb ? 1 : 0) + L" pass=" + std::to_wstring(pass ? 1 : 0));
         std::wstring d = L"SMBIOS Serials : ";
         d += L"S1 " + U2W(origVals.t1ser) + L" \u2192 " + U2W(tg.smb.t1ser);
         d += L" | SKU " + U2W(origVals.t1sku) + L" \u2192 " + U2W(tg.smb.t1sku);
@@ -707,19 +742,29 @@ static int DoVerify(UiSink* ui) {
         if (kaslrOk) {
             ui->OnLog(L"kernel layer ready");
             bool got = false;
-            // preferred: locate a physical copy of the exact table written by the last Apply
-            if (prof.lastSmbTable.size() >= 0x1E) {
-                std::vector<uint64_t> hits; std::wstring why;
-                if (kl.ScanPhys(prof.lastSmbTable, hits, 16, why)) {
-                    std::vector<uint8_t> tbl(prof.lastSmbTable.size());
-                    if (kl.PhysRead(hits[0], tbl.data(), (uint32_t)tbl.size()) && tbl == prof.lastSmbTable) {
-                        pv = ReadSmbVals(tbl); phys = hits[0]; tlen = (uint32_t)tbl.size(); physRead = true; got = true;
-                    }
+            size_t wantLen = prof.lastSmbTable.size() >= 0x1E ? prof.lastSmbTable.size() : prof.origTable.size();
+            // preferred: firmware table located through the loaded kernel image
+            if (wantLen >= 0x1E && wantLen <= 0x2000) {
+                uint64_t fp = 0; std::wstring fw;
+                if (kl.FindKernelFirmwareTablePhys(kc.prof->rvaWmipPhys, fp, fw)) {
+                    std::vector<uint8_t> tbl(wantLen);
+                    kl.PhysRead(fp, tbl.data(), (uint32_t)wantLen);
+                    SmbVals v = ReadSmbVals(tbl);
+                    if (v.ok) { pv = v; phys = fp; tlen = (uint32_t)wantLen; physRead = true; got = true; }
                 }
             }
             if (!got) {
                 uint64_t ph = 0; uint32_t len = 0; std::vector<uint8_t> tbl;
-                if (kl.FindSmbiosTable(ph, len, tbl)) { pv = ReadSmbVals(tbl); phys = ph; tlen = len; physRead = true; }
+                if (kl.FindSmbiosTable(ph, len, tbl)) { pv = ReadSmbVals(tbl); phys = ph; tlen = len; physRead = true; got = true; }
+            }
+            if (!got && prof.lastSmbTable.size() >= 0x1E) {
+                std::vector<uint64_t> hits; std::wstring why;
+                if (kl.ScanPhys(prof.lastSmbTable, hits, 16, why)) {
+                    std::vector<uint8_t> tbl(prof.lastSmbTable.size());
+                    if (kl.PhysRead(hits[0], tbl.data(), (uint32_t)tbl.size()) && tbl == prof.lastSmbTable) {
+                        pv = ReadSmbVals(tbl); phys = hits[0]; tlen = (uint32_t)tbl.size(); physRead = true;
+                    }
+                }
             }
         }
         kl.Unload();
