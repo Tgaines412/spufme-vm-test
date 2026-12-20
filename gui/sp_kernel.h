@@ -377,6 +377,7 @@ struct KernelLayer {
             if (dev == INVALID_HANDLE_VALUE) { if (!RestartDriver() && dev == INVALID_HANDLE_VALUE) return false; }
             if (mapsSinceRestart >= restartEvery) RestartDriver();
             bool ok = false;
+            lastIoErr = 0;
             if (len >= 0x400) ok = IoctlPhysRead(pa, dst, len, true);
             if (!ok && lastIoErr != 1360 && len <= 0x40000) ok = IoctlPhysRead(pa, dst, len, false);
             if (ok) return true;
