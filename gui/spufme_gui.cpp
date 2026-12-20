@@ -2,6 +2,7 @@
 #include "sp_actions.h"
 #include "sp_probe.h"
 #include "sp_drvtest.h"
+#include "sp_audit.h"
 #include <shellapi.h>
 
 // ---------------- control IDs ----------------
@@ -748,9 +749,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool kCheck = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--kcheck") == 0;
     bool sivProbe = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--sivprobe") == 0;
     bool drvTest = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--drvtest") == 0;
+    bool auditCli = argc >= 2 && argv[1] && _wcsicmp(argv[1], L"--audit") == 0;
     std::wstring drvPath = (drvTest && argc >= 3 && argv[2]) ? argv[2] : L"";
     std::wstring drvDev = (drvTest && argc >= 4 && argv[3]) ? argv[3] : L"";
     if (argv) LocalFree(argv);
+    if (auditCli) return RunAuditCli();
     if (drvTest) return RunDrvTestCli(drvPath, drvDev);
     if (sivProbe) return RunSivProbeCli();
     if (gpuInfo) return RunGpuInfoCli();
