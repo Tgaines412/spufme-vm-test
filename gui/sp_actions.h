@@ -268,28 +268,56 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
             if (origTbl.empty()) { std::vector<uint8_t> raw; ReadRsmbRaw(raw, &origTbl); }
             if (origTbl.size() >= 0x1E && origTbl.size() <= 0x2000) {
                 patchedTbl = origTbl; smbAr = ApplySmbTargets(patchedTbl, tg.smb);
-                bool fwOk = false, fwWrite = false; uint64_t fwPhys = 0; std::wstring fwWhy;
+                // v1.27: an earlier Apply in this session may have left the same (re-Apply) or a previous (rotated)
+                // table in firmware / RAM. Same size as patchedTbl because only identifier strings/UUID change.
+                std::vector<uint8_t> prevTbl;
+                if (prof.lastSmbTable.size() == patchedTbl.size() && prof.lastSmbTable != patchedTbl) prevTbl = prof.lastSmbTable;
+                bool fwOk = false, fwWrite = false, fwAlready = false, fwPrev = false;
+                uint64_t fwPhys = 0; std::wstring fwWhy;
                 {
                     DIAG(L"smbios fw lookup begin");
                     uint64_t ep = 0; uint32_t el = 0; std::vector<uint8_t> et;
-                    if (kl.FindSmbiosTable(ep, el, et) && et.size() == origTbl.size() && et == origTbl) { fwOk = true; fwPhys = ep; fwWhy = L"entry point"; }
+                    bool haveEp = kl.FindSmbiosTable(ep, el, et) && et.size() == origTbl.size();
+                    if (haveEp && et == origTbl) { fwOk = true; fwPhys = ep; fwWhy = L"entry point"; }
                     if (!fwOk) {
                         uint64_t gp = 0;
                         if (kl.FindSmbiosInGaps(origTbl, gp)) { fwOk = true; fwPhys = gp; fwWhy = L"reserved gap"; }
-                        else fwWhy = L"not found";
                     }
+                    if (!fwOk && haveEp && et == patchedTbl) { fwOk = true; fwWrite = true; fwAlready = true; fwPhys = ep; fwWhy = L"already (entry point)"; }
+                    if (!fwOk) {
+                        uint64_t gp = 0;
+                        if (kl.FindSmbiosInGaps(patchedTbl, gp)) { fwOk = true; fwWrite = true; fwAlready = true; fwPhys = gp; fwWhy = L"already (reserved gap)"; }
+                    }
+                    if (!fwOk && prevTbl.size() == patchedTbl.size()) {
+                        // identity rotated in this session: the firmware table still carries the previous spoofed table
+                        if (haveEp && et == prevTbl) { fwOk = true; fwPrev = true; fwPhys = ep; fwWhy = L"previous identity (entry point)"; }
+                        else {
+                            uint64_t gp = 0;
+                            if (kl.FindSmbiosInGaps(prevTbl, gp)) { fwOk = true; fwPrev = true; fwPhys = gp; fwWhy = L"previous identity (reserved gap)"; }
+                        }
+                    }
+                    if (!fwOk) fwWhy = L"not found";
                     DIAG(L"smbios fw lookup ok=" + std::to_wstring(fwOk ? 1 : 0) + L" phys=" + HexW(fwPhys) + L" why=" + fwWhy);
-                    if (fwOk) {
+                    if (fwOk && !fwAlready) {
                         fwWrite = kl.PhysWriteVerify(fwPhys, patchedTbl.data(), (uint32_t)patchedTbl.size());
                         Trace(L"smbios firmware table @0x%llX write=%d", (unsigned long long)fwPhys, fwWrite ? 1 : 0);
                         DIAG(L"smbios fw write=" + std::to_wstring(fwWrite ? 1 : 0));
                     }
                 }
                 std::vector<uint64_t> hits; std::wstring why;
+                const wchar_t* scanKind = L"orig";
                 DIAG(L"smbios scan begin len=" + std::to_wstring(origTbl.size()));
                 bool scanOk = kl.ScanPhys(origTbl, hits, 48, why);
+                bool ramAlready = false;
+                if (!scanOk && fwAlready) {
+                    std::vector<uint64_t> ph; std::wstring pw;
+                    if (kl.ScanPhys(patchedTbl, ph, 48, pw)) { hits = ph; scanOk = true; ramAlready = true; scanKind = L"already"; }
+                } else if (!scanOk && fwPrev && prevTbl.size() == origTbl.size()) {
+                    std::vector<uint64_t> ph; std::wstring pw;
+                    if (kl.ScanPhys(prevTbl, ph, 48, pw)) { hits = ph; scanOk = true; scanKind = L"previous"; }
+                }
                 DIAG(L"smbios scan done ok=" + std::to_wstring(scanOk ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
-                Trace(L"smbios table scan ok=%d hits=%u why=%ls", scanOk ? 1 : 0, (unsigned)hits.size(), why.c_str());
+                Trace(L"smbios table scan ok=%d hits=%u kind=%ls", scanOk ? 1 : 0, (unsigned)hits.size(), scanKind);
                 if (scanOk) {
                     std::wstring hd;
                     for (uint64_t hp : hits) {
@@ -299,7 +327,14 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     DIAG(L"smbios hits:" + hd);
                 }
                 int patchedN = 0; bool ramRdOk = false;
-                if (scanOk) {
+                if (scanOk && ramAlready) {
+                    ramRdOk = true;
+                    for (uint64_t hp : hits) {
+                        std::vector<uint8_t> rb(patchedTbl.size());
+                        if (!kl.PhysRead(hp, rb.data(), (uint32_t)rb.size()) || rb != patchedTbl) { ramRdOk = false; break; }
+                    }
+                    Trace(L"smbios copies already=%u reread=%d", (unsigned)hits.size(), ramRdOk ? 1 : 0);
+                } else if (scanOk) {
                     for (uint64_t hp : hits) {
                         bool w = kl.PhysWriteVerify(hp, patchedTbl.data(), (uint32_t)patchedTbl.size());
                         if (w) patchedN++;
@@ -312,10 +347,13 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     }
                     Trace(L"smbios copies patched=%d/%u reread=%d", patchedN, (unsigned)hits.size(), ramRdOk ? 1 : 0);
                     DIAG(L"smbios writes done patched=" + std::to_wstring(patchedN) + L"/" + std::to_wstring(hits.size()) + L" rdOk=" + std::to_wstring(ramRdOk ? 1 : 0));
+                } else if (fwAlready) {
+                    ramRdOk = true;   // no separate RAM copies found; firmware table already verified
                 }
                 physAddr = fwOk ? fwPhys : (hits.empty() ? 0 : hits[0]);
                 physLen = (uint32_t)origTbl.size();
-                physTableOk = (fwOk && fwWrite) || (patchedN > 0 && ramRdOk);
+                physTableOk = (fwOk && fwWrite) || ((patchedN > 0 || ramAlready) && ramRdOk);
+                if (ramAlready && !ramRdOk) physTableOk = false;
                 physUuidOk = physTableOk && smbAr.uuid;
                 physSerOk = physTableOk && smbAr.t1 && smbAr.t1sku && smbAr.t2 && smbAr.t4;
                 mssUuidOk = physUuidOk;
@@ -1135,8 +1173,9 @@ static RotateResult DoRotateIdentity(UiSink* ui, bool reapply) {
         }
     }
     if (haveProf && LoadProfileFile(kProfPath, prof)) {
-        prof.targets = TargetSet{};
-        prof.lastSmbTable.clear();
+        prof.targets = TargetSet{};                      // clear identity; orig* untouched
+        // keep lastSmbTable: it is the table still present in firmware/RAM this session, so the next Apply can
+        // recognise and overwrite it with the new identity (after a reboot the firmware table is the original again)
         prof.version = 3;
         SaveProfile(prof);
         rr.rotated = true;

@@ -1,0 +1,173 @@
+name: spufme-eac-v27
+# Headless validation of v1.27: persistent identity, rotate, TPM opt-in, redacted logs, ACL, neutral artifacts.
+on:
+  push:
+    paths:
+      - '.github/workflows/eac-v27.yml'
+  workflow_dispatch:
+jobs:
+  eac:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: headless-validation
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $wt = "$env:WINDIR\Temp\eac"
+          New-Item -ItemType Directory -Force $wt | Out-Null
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item gui\spufme.exe "$wt\spufme.exe" -Force
+          $exe = "$wt\spufme.exe"
+          $script:rep = New-Object System.Collections.Generic.List[string]
+          function Say($s) { Write-Host $s; $script:rep.Add([string]$s); try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID) -Method Post -Body ([string]$s) -TimeoutSec 5 -ErrorAction Stop | Out-Null } catch {} }
+          $env:SPUFME_RESOLVE = '1'
+          $script:snaps = @{}
+          $script:lastExit = -999
+          function RunExe([string]$argline, [string]$outFile) {
+            $p = Start-Process -FilePath $exe -ArgumentList $argline -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput $outFile
+            $script:lastExit = $p.ExitCode
+            return $p.ExitCode
+          }
+          function OutStat([string]$tag, [string]$file) {
+            $t = Get-Content $file -Raw -ErrorAction SilentlyContinue
+            if (-not $t) { $t = '' }
+            $pass = ([regex]::Matches($t, '(?m)^LAYER .*: PASS')).Count
+            $fail = ([regex]::Matches($t, '(?m)^LAYER .*: FAIL')).Count
+            $na = ([regex]::Matches($t, '(?m)^LAYER .*: N/A')).Count
+            $sum = ([regex]::Match($t, '(?m)^SUMMARY .*$')).Value
+            Say "RUN[$tag] exit=$($script:lastExit) pass=$pass fail=$fail na=$na $sum"
+            Select-String -Path $file -Pattern '^LAYER .*: FAIL' -ErrorAction SilentlyContinue | ForEach-Object { Say "  [$tag] $($_.Line)" }
+          }
+          function Snap([string]$tag) {
+            Stop-Process -Name wmiprvse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 900
+            $h = [ordered]@{}
+            try { $cs = Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop; $h.uuid = [string]$cs.UUID } catch { $h.uuid = 'ERR' }
+            try { $h.bios = [string](Get-CimInstance Win32_BIOS -ErrorAction Stop).SerialNumber } catch { $h.bios = 'ERR' }
+            try { $h.bb = [string](Get-CimInstance Win32_BaseBoard -ErrorAction Stop).SerialNumber } catch { $h.bb = 'ERR' }
+            try { $pr = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1; $h.cpuName = [string]$pr.Name; $h.cpuMfg = [string]$pr.Manufacturer; $h.t4 = [string]$pr.SerialNumber } catch { $h.cpuName = 'ERR'; $h.cpuMfg = 'ERR'; $h.t4 = 'ERR' }
+            try { $rm = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop); $h.rams = (@($rm | ForEach-Object { [string]$_.SerialNumber }) -join ','); $h.rammp = (@($rm | ForEach-Object { [string]$_.PartNumber + '|' + [string]$_.Manufacturer }) -join ',') } catch { $h.rams = 'ERR'; $h.rammp = 'ERR' }
+            $h.mg = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography' -ErrorAction SilentlyContinue).MachineGuid
+            $h.pid = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).ProductId
+            $h.hw = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001' -ErrorAction SilentlyContinue).HwProfileGuid
+            $h.mi = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
+            $h.cname = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue).ComputerName
+            $h.sus = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -ErrorAction SilentlyContinue).SusClientId
+            $h.tpm = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start
+            $h.vol = ((cmd /c vol C: 2>&1 | Out-String) -replace '\s+', ' ').Trim()
+            $h.dp = [string][BitConverter]::ToString((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).DigitalProductId)
+            $script:snaps[$tag] = $h
+            foreach ($k in $h.Keys) { Say ("SNAP[$tag] $k=" + $h[$k]) }
+          }
+          function Cmp([string]$a, [string]$b, [string[]]$keys) {
+            $d = @()
+            foreach ($k in $keys) { if ([string]$script:snaps[$a][$k] -ne [string]$script:snaps[$b][$k]) { $d += $k } }
+            return ($d -join ',')
+          }
+          $allKeys = @('uuid','bios','bb','t4','mg','pid','hw','mi','cname','sus','vol','dp','cpuName','rams','rammp')
+          $regKeys = @('mg','pid','hw','mi','cname','sus','dp')
+          $idKeys  = @('uuid','bios','bb','t4','mg','pid','hw','mi','cname','sus','vol','dp')
+          Say ("desklog_before=" + (Test-Path "$env:USERPROFILE\Desktop\spufme-log.txt"))
+          Say ("legacy_dir_before=$(-not (Test-Path 'C:\ProgramData\Spufme'))")
+          Snap "orig"
+
+          # 1) first headless apply (mints identity)
+          RunExe "--boot" "$wt\boot1.out" | Out-Null
+          OutStat "boot1" "$wt\boot1.out"
+          Snap "a1"
+          Say ("CMP realism_cpu orig==a1 " + ((Cmp 'orig' 'a1' @('cpuName','cpuMfg')) -eq ''))
+          Say ("CMP realism_rammp orig==a1 " + ((Cmp 'orig' 'a1' @('rammp')) -eq ''))
+          Say ("CMP changed_ids orig!=a1 [" + (Cmp 'orig' 'a1' $idKeys) + "]")
+
+          # 2) second headless apply in the same session (same identity, already paths)
+          RunExe "--boot" "$wt\boot2.out" | Out-Null
+          OutStat "boot2" "$wt\boot2.out"
+          Snap "a2"
+          Say ("CMP stable_boot2_vs_boot1 [" + (Cmp 'a1' 'a2' $allKeys) + "]")
+          Select-String -Path "$wt\boot2.out" -Pattern 'already applied|already' -ErrorAction SilentlyContinue | Select-Object -First 4 | ForEach-Object { Say "  [boot2] $($_.Line)" }
+
+          # 3) rotate without apply: revert + clear
+          RunExe "--rotate" "$wt\rotate1.out" | Out-Null
+          OutStat "rotate" "$wt\rotate1.out"
+          Snap "r1"
+          Say ("CMP revert_reg_vs_orig [" + (Cmp 'r1' 'orig' $regKeys) + "]")
+
+          # 4) rotate + apply: new identity must be minted and applied over the previous physical table
+          RunExe "--rotate --apply" "$wt\rotapply.out" | Out-Null
+          OutStat "rotapply" "$wt\rotapply.out"
+          Snap "n1"
+          Say ("CMP new_vs_old [" + (Cmp 'n1' 'a1' $idKeys) + "]")
+          Say ("CMP new_vs_orig [" + (Cmp 'n1' 'orig' $idKeys) + "]")
+
+          # 5) headless apply again: the new identity must stay stable across a repeated apply
+          RunExe "--boot" "$wt\boot3.out" | Out-Null
+          OutStat "boot3" "$wt\boot3.out"
+          Snap "n2"
+          Say ("CMP stable_boot3_vs_rotapply [" + (Cmp 'n1' 'n2' $allKeys) + "]")
+
+          # 6) TPM hide opt-in
+          $tpmOrig = [string]$script:snaps['orig'].tpm
+          RunExe "--tpm-hide on" "$wt\tpm_on.out" | Out-Null
+          Say ("tpm_hide_on_exit=$($script:lastExit) out=" + ((Get-Content "$wt\tpm_on.out" -Raw -ErrorAction SilentlyContinue) -replace '\s+', ' ').Trim())
+          RunExe "--boot" "$wt\boot4.out" | Out-Null
+          OutStat "boot4" "$wt\boot4.out"
+          Select-String -Path "$wt\boot4.out" -Pattern '^LAYER TPM Presence' | ForEach-Object { Say "  [boot4] $($_.Line)" }
+          Snap "t1"
+          Say ("TPM hidden readback: orig=$tpmOrig hidden=$($script:snaps['t1'].tpm)")
+          RunExe "--tpm-hide off" "$wt\tpm_off.out" | Out-Null
+          Say ("tpm_hide_off_exit=$($script:lastExit) out=" + ((Get-Content "$wt\tpm_off.out" -Raw -ErrorAction SilentlyContinue) -replace '\s+', ' ').Trim())
+          $tpmAfter = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start
+          Say ("TPM restored by --tpm-hide off=" + ($tpmAfter -eq $tpmOrig) + " value=$tpmAfter")
+          RunExe "--boot" "$wt\boot5.out" | Out-Null
+          OutStat "boot5" "$wt\boot5.out"
+          Select-String -Path "$wt\boot5.out" -Pattern '^LAYER TPM Presence' | ForEach-Object { Say "  [boot5] $($_.Line)" }
+          Snap "t2"
+          Say ("TPM left alone after opt-off: t2=$($script:snaps['t2'].tpm) equals_orig=" + ($script:snaps['t2'].tpm -eq $tpmOrig))
+
+          # 7) logs / ACL / neutral artifacts
+          Say ("desklog_absent_after_headless=" + (-not (Test-Path "$env:USERPROFILE\Desktop\spufme-log.txt")))
+          Say ("legacy_dir_absent=$(-not (Test-Path 'C:\ProgramData\Spufme'))")
+          Say ("boot_log_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\boot.log')))
+          Say ("reset_log_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\reset.log')))
+          Say ("acl=" + (((icacls 'C:\ProgramData\WinDiagHost' 2>&1 | Out-String) -replace '\s+', ' ').Trim()))
+          $tr = Get-Content 'C:\ProgramData\WinDiagHost\trace.log' -Raw -ErrorAction SilentlyContinue
+          if (-not $tr) { $tr = '' }
+          Say ("trace_len=" + [int]$tr.Length + " has_id_tokens=" + [bool]($tr -match '\[id:[0-9A-F]{6}\]'))
+          foreach ($sn in @('orig','a1','n1')) {
+            $u8 = ([string]$script:snaps[$sn].uuid); $m8 = ([string]$script:snaps[$sn].mg)
+            if ($u8.Length -ge 8) { Say ("trace_leak_uuid_$sn=" + [bool]$tr.ToUpper().Contains($u8.Substring(0,8).ToUpper())) }
+            if ($m8.Length -ge 8) { Say ("trace_leak_mg_$sn=" + [bool]$tr.ToLower().Contains($m8.Substring(0,8).ToLower())) }
+          }
+          Copy-Item 'C:\ProgramData\WinDiagHost\trace.log' 'artifacts\trace.log' -Force -ErrorAction SilentlyContinue
+          Copy-Item 'C:\ProgramData\WinDiagHost\profile.bin' 'artifacts\profile.bin' -Force -ErrorAction SilentlyContinue
+
+          # 8) audit after the last applied identity
+          RunExe "--audit" "$wt\audit.out" | Out-Null
+          $au = Get-Content "$wt\audit.out" -Raw -ErrorAction SilentlyContinue
+          if (-not $au) { $au = '' }
+          Say ("AUDIT exit=$($script:lastExit) " + ([regex]::Match($au, '(?m)^SUMMARY .*$')).Value)
+          Select-String -Path "$wt\audit.out" -Pattern '^\[(DIFF|NA)\]' -ErrorAction SilentlyContinue | Select-Object -First 14 | ForEach-Object { Say "  [audit] $($_.Line.Substring(0,[Math]::Min(180,$_.Line.Length)))" }
+          Copy-Item "$wt\audit.out" 'artifacts\audit.txt' -Force -ErrorAction SilentlyContinue
+
+          # 9) leave the machine reverted
+          RunExe "--rotate" "$wt\rotate2.out" | Out-Null
+          OutStat "rotate_final" "$wt\rotate2.out"
+
+          Copy-Item "$wt\*.out" artifacts\ -Force -ErrorAction SilentlyContinue
+          $script:rep | Out-File -Encoding utf8 artifacts\report.txt
+          try { Invoke-RestMethod -Uri ("http://95.85.238.18:8077/job=" + $env:GITHUB_RUN_ID + "-report") -Method Post -Body ($script:rep -join "`r`n") -TimeoutSec 60 -ErrorAction Stop | Out-Null } catch {}
+          exit 0
+      - name: collect
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path artifacts) { Get-ChildItem artifacts | ForEach-Object { "$($_.Name) $($_.Length)" } }
+          exit 0
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spufme-eac-v27
+          path: artifacts/
+          if-no-files-found: warn

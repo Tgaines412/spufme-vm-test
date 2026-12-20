@@ -140,11 +140,11 @@ jobs:
             Copy-Item "$env:WINDIR\System32\cmd.exe" "$env:TEMP\EasyAntiCheat.exe" -Force
             $fake = Start-Process "$env:TEMP\EasyAntiCheat.exe" -ArgumentList '/c','ping -n 60 127.0.0.1 > nul' -WindowStyle Hidden -PassThru
             Start-Sleep -Seconds 3
-            Say "pill_game_running=$([W]::Get($top, 2014))"
+            Say "pill_game_running=$([W]::Get($top, 2013))"
             Say "apply_enabled_when_game_running=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
             if ($fake -and -not $fake.HasExited) { $fake.Kill() }
             Start-Sleep -Seconds 3
-            Say "pill_game_closed=$([W]::Get($top, 2014))"
+            Say "pill_game_closed=$([W]::Get($top, 2013))"
             Say "apply_enabled_after_game_closed=$([W]::IsWindowEnabled([W]::Find($top, 1001)))"
           } catch { Say "gamecheck_err: $($_.Exception.Message)" }
           Remove-Item "$env:TEMP\EasyAntiCheat.exe" -Force -ErrorAction SilentlyContinue
@@ -209,11 +209,26 @@ jobs:
             Say ("DISK=" + ((Get-CimInstance Win32_DiskDrive | ForEach-Object { "$($_.Index):$($_.SerialNumber)" }) -join ' | '))
             try { Get-Disk -ErrorAction Stop | ForEach-Object { Say "GETDISK $($_.Number):$($_.SerialNumber)" } } catch { Say "getdisk_err: $($_.Exception.Message)" }
             Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { Say "NA-AFTER $($_.Name) | $($_.InterfaceDescription) | $($_.MacAddress) | $($_.Status) | $($_.InterfaceGuid)" }
-            Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-AFTER $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)" } }
+            $ni = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { Say "NICREG-AFTER $($_.PSChildName) | $($p.DriverDesc) | $($p.NetCfgInstanceId) | $($p.NetworkAddress)"; if ($p.NetworkAddress) { $_.PSChildName } } })
+            Say ("networkaddress_values_after=" + (@($ni | Where-Object { $_ }).Count))
             ExtraChecks "after"
-            $rt = schtasks.exe /Query /TN SpufmeReset /FO LIST 2>&1 | Out-String
-            Say ("reset_task_after_apply=" + ($rt -match 'SpufmeReset'))
-            Say "profile_exists=$(Test-Path 'C:\ProgramData\Spufme\profile.bin')"
+            $rt = schtasks.exe /Query /TN WinDiagHostReset /FO LIST 2>&1 | Out-String
+            Say ("reset_task_after_apply=" + ($rt -match 'WinDiagHostReset'))
+            Say "profile_exists=$(Test-Path 'C:\ProgramData\WinDiagHost\profile.bin')"
+            Say "legacy_dir_absent=$(-not (Test-Path 'C:\ProgramData\Spufme'))"
+            Say ("acl=" + (((icacls 'C:\ProgramData\WinDiagHost' 2>&1 | Out-String) -replace '\s+', ' ').Trim()))
+            try {
+              $dl = Get-Content "$env:USERPROFILE\Desktop\spufme-log.txt" -Raw -ErrorAction SilentlyContinue
+              $curUuid = [string](Get-CimInstance Win32_ComputerSystemProduct).UUID
+              $curMg = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+              $curPid = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductId
+              Say ("desklog_len=" + [int]$dl.Length)
+              Say ("desklog_leak_uuid=" + [bool]($dl -and $curUuid -and $dl.ToUpper().Contains($curUuid.Substring(0,8).ToUpper())))
+              Say ("desklog_leak_machineguid=" + [bool]($dl -and $curMg -and $dl.ToLower().Contains($curMg.Substring(0,8).ToLower())))
+              Say ("desklog_leak_productid=" + [bool]($dl -and $curPid -and $dl.ToUpper().Contains($curPid.Substring(0,8).ToUpper())))
+              Say ("desklog_has_id_tokens=" + [bool]($dl -match '\[id:[0-9A-F]{6}\]'))
+              Say ("desklog_has_redacted_layer=" + [bool]($dl -match 'LAYER\s+SMBIOS UUID = PASS'))
+            } catch { Say "desklog_check_err: $($_.Exception.Message)" }
             [W]::Click($top, 1002)
             Start-Sleep -Seconds 3
             $deadline = (Get-Date).AddSeconds(120)
@@ -241,21 +256,23 @@ jobs:
             for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 500; if (Test-Path "$env:WINDIR\Temp\reseed.done") { break } }
             schtasks.exe /Delete /TN SeedUsb2 /F | Out-Null
             Say "==== (original keys recreated while spoof ghosts exist: reset must keep originals and delete ghosts) ===="
-            schtasks.exe /Run /TN SpufmeReset 2>&1 | Out-Host
+            schtasks.exe /Run /TN WinDiagHostReset 2>&1 | Out-Host
             Start-Sleep -Seconds 35
-            Say ("reset_task_still_present=" + [bool](schtasks.exe /Query /TN SpufmeReset 2>$null))
-            try { Say ("RESETLOG=" + ((Get-Content 'C:\ProgramData\Spufme\reset.log' -ErrorAction SilentlyContinue) -join ' || ')) } catch {}
+            Say ("reset_task_still_present=" + [bool](schtasks.exe /Query /TN WinDiagHostReset 2>$null))
+            Say ("reset_log_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\reset.log')))
             ExtraChecks "after_reset"
             Say ("REG MachineGuid[reset]=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid)
             Say ("REG ProductId[reset]=" + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductId)
             Say ("REG TPM.Start[reset]=" + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM' -ErrorAction SilentlyContinue).Start)
             [W]::Click($top, 1004); Start-Sleep -Seconds 7
             Say ("boot_btn_after_install=" + [W]::Get($top, 1004))
-            schtasks.exe /Query /TN SpufmeBoot /FO LIST 2>&1 | Out-Host
-            Say ("boot_task_after_install=" + (Test-Path 'C:\ProgramData\Spufme\spufme.exe'))
+            schtasks.exe /Query /TN WinDiagHostBoot /FO LIST 2>&1 | Out-Host
+            Say ("boot_task_after_install=" + [bool](schtasks.exe /Query /TN WinDiagHostBoot 2>$null))
+            Say ("boot_host_exe_present=" + (Test-Path 'C:\ProgramData\WinDiagHost\host.exe'))
+            Say ("boot_log_absent=" + (-not (Test-Path 'C:\ProgramData\WinDiagHost\boot.log')))
             [W]::Click($top, 1004); Start-Sleep -Seconds 5
             Say ("boot_btn_after_uninstall=" + [W]::Get($top, 1004))
-            schtasks.exe /Query /TN SpufmeBoot 2>&1 | Out-Host
+            schtasks.exe /Query /TN WinDiagHostBoot 2>&1 | Out-Host
             [W]::Click($top, 1003)
             Start-Sleep -Seconds 2
             $deadline = (Get-Date).AddSeconds(150)
