@@ -396,8 +396,8 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
                 bool ok = false;
                 Trace(L"disk %d patch begin (len=%u)", di, (unsigned)serial.size());
                 DIAG(L"disk " + std::to_wstring(di) + L" begin serial=" + origW);
-                if (spoof.size() != serial.size() || spoof == serial) { why = L"serial shape unsupported"; }
-                else if (already) { ok = true; }
+                if (already) { ok = true; }   // same session: the live serial already is the spoofed value
+                else if (spoof.size() != serial.size() || spoof == serial) { why = L"serial shape unsupported"; }
                 else {
                     std::vector<uint8_t> pat(serial.begin(), serial.end());
                     SecureZeroMemory(&serial[0], serial.size()); serial.clear();
