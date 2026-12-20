@@ -1,4 +1,4 @@
-// sp_probe.h — diagnostic CLI: probes whether page-table pages can be mapped (VA translation test).
+// sp_probe.h — diagnostic CLI: page-table page mappability + VA translation test via EPROCESS CR3.
 #pragma once
 #include "sp_kernel.h"
 #include <winsock2.h>
@@ -23,13 +23,13 @@ static void ProbePost(const std::wstring& line) {
     WSACleanup();
 }
 
-static uint64_t ProbeTranslate(KernelLayer& kl, uint64_t cr3, uint64_t va, std::wstring& why) {
+static uint64_t PTranslate(KernelLayer& kl, uint64_t cr3, uint64_t va, std::wstring& why) {
     uint64_t table = cr3;
     for (int lvl = 0; lvl < 4; lvl++) {
         uint32_t idx = (uint32_t)((va >> (39 - lvl * 9)) & 0x1FF);
         uint64_t e = 0;
-        if (!kl.PhysRead(table + idx * 8, &e, 8)) { why = L"read fail"; return 0; }
-        if (!(e & 1)) { why = L"not present lvl" + std::to_wstring(lvl) + L" entry=0x" + HexW(e); return 0; }
+        if (!kl.PhysRead(table + idx * 8, &e, 8)) { why = L"readfail"; return 0; }
+        if (!(e & 1)) { why = L"notpresent" + std::to_wstring(lvl); return 0; }
         if (lvl == 1 && (e & 0x80)) return (e & 0x000FFFFFC0000000ULL) | (va & 0x3FFFFFFFULL);
         if (lvl == 2 && (e & 0x80)) return (e & 0x000FFFFFFFE00000ULL) | (va & 0x1FFFFFULL);
         table = e & 0x000FFFFFFFFFF000ULL;
@@ -51,55 +51,56 @@ static int RunSivProbeCli() {
     ProbePost(L"resolve ok=" + std::to_wstring(rb ? 1 : 0) + L" base=" + HexW(kbase));
     kl.EnsureRanges();
 
-    // find EPROCESS pool tags "Proc"
-    std::vector<uint8_t> pat = { 'P', 'r', 'o', 'c' };
-    std::vector<uint64_t> hits; std::wstring why;
-    bool sc = kl.ScanPhys(pat, hits, 4096, why);
-    ProbePost(L"scan Proc ok=" + std::to_wstring(sc ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
-    int tested = 0, cr3ok = 0, pgReadOk = 0, transOk = 0, wmipOk = 0;
-    uint64_t wmipPhys = 0; uint32_t wmipLen = 0;
-    std::wstring dbg;
-    for (uint64_t hp : hits) {
-        if (tested >= 60) break;
-        uint8_t win[0x640] = {};
-        kl.PhysRead(hp + 0x10, win, sizeof(win));
-        // ImageFileName at EPROCESS+0x5A8 (relative to object base = hp+0x10)
-        char nm[16] = {}; memcpy(nm, win + 0x5A8, 15);
-        bool isSys = (strncmp(nm, "System", 6) == 0) || (strncmp(nm, "Registry", 8) == 0) || (strncmp(nm, "smss", 4) == 0) || (strncmp(nm, "csrss", 5) == 0) || (strncmp(nm, "wininit", 7) == 0) || (strncmp(nm, "services", 8) == 0) || (strncmp(nm, "lsass", 5) == 0);
-        if (!isSys) continue;
-        tested++;
-        uint64_t cr3 = 0; memcpy(&cr3, win + 0x28, 8); cr3 &= 0x000FFFFFFFFFF000ULL;
-        if (!cr3) continue;
-        cr3ok++;
-        std::vector<uint8_t> pg(0x1000, 0);
-        bool pr = kl.PhysRead(cr3, pg.data(), 0x1000);
-        DWORD err = GetLastError();
-        // readability: check first qword nonzero (PML4 entry 0 usually present for user space)
-        uint64_t e0 = 0; memcpy(&e0, pg.data(), 8);
-        if (pr && (e0 & 1)) pgReadOk++;
-        if (dbg.size() < 600) {
-            wchar_t t[160]; swprintf(t, 160, L"[%hs cr3=%llX readOk=%d e0=%llX] ", nm, (unsigned long long)cr3, pr ? 1 : 0, (unsigned long long)e0);
-            dbg += t;
+    // 1) firmware SMBIOS table via loaded-kernel PE variable
+    {
+        uint64_t fp = 0; std::wstring fw;
+        bool ok = kl.FindKernelFirmwareTablePhys(kc.prof->rvaWmipPhys, fp, fw);
+        ProbePost(L"fwvar ok=" + std::to_wstring(ok ? 1 : 0) + L" phys=" + HexW(fp) + L" why=" + fw);
+        if (ok) {
+            std::vector<uint8_t> rr, rt; bool rok = ReadRsmbRaw(rr, &rt);
+            std::vector<uint8_t> tbl(rt.size() ? rt.size() : 0x800);
+            kl.PhysRead(fp, tbl.data(), (uint32_t)tbl.size());
+            ProbePost(L"fwvar table type1=" + std::to_wstring(WalkSmbios(tbl).type1) + L" sameAsRsmb=" + std::to_wstring((rok && rt.size() == tbl.size() && memcmp(rt.data(), tbl.data(), rt.size()) == 0) ? 1 : 0));
         }
-        if (!pr || !(e0 & 1)) continue;
-        std::wstring w2;
-        uint64_t pa = ProbeTranslate(kl, cr3, kbase, w2);
-        uint16_t mz = 0; if (pa && kl.PhysRead(pa, &mz, 2) && mz == 0x5A4D) transOk++;
-        else if (dbg.size() < 900) dbg += L"trans:" + w2 + L" ";
-        uint64_t wv = 0; uint32_t wl = 0;
-        uint64_t wpa = ProbeTranslate(kl, cr3, kbase + kc.prof->rvaWmipPhys, w2);
-        if (wpa && kl.PhysRead(wpa, &wv, 8) && wv && wv < 0x1000000000ULL) { wmipPhys = wv; wmipOk++; }
-        uint64_t lpa = ProbeTranslate(kl, cr3, kbase + kc.prof->rvaWmipLen, w2);
-        if (lpa && kl.PhysRead(lpa, &wl, 4) && wl > 0 && wl < 0x100000) wmipLen = wl;
-        if (strncmp(nm, "System", 6) == 0) break;
     }
-    ProbePost(L"eproc tested=" + std::to_wstring(tested) + L" cr3=" + std::to_wstring(cr3ok) + L" pgReadOk=" + std::to_wstring(pgReadOk) + L" transOk=" + std::to_wstring(transOk) + L" wmipOk=" + std::to_wstring(wmipOk) + L" wmipPhys=" + HexW(wmipPhys) + L" len=" + std::to_wstring(wmipLen));
-    ProbePost(L"dbg " + dbg);
-    if (wmipPhys && wmipLen && wmipLen < 0x10000) {
-        std::vector<uint8_t> tbl(wmipLen);
-        kl.PhysRead(wmipPhys, tbl.data(), wmipLen);
-        std::vector<uint8_t> rr; std::vector<uint8_t> rt; bool rok = ReadRsmbRaw(rr, &rt);
-        ProbePost(L"wmip table read sameAsRsmb=" + std::to_wstring((rok && rt.size() == tbl.size() && memcmp(tbl.data(), rt.data(), tbl.size()) == 0) ? 1 : 0) + L" type1=" + std::to_wstring(WalkSmbios(tbl).type1));
+    // 2) EPROCESS scan for System -> CR3 page mappability + VA translation
+    int cands = 0, named = 0, sysFound = 0;
+    uint64_t sysCr3 = 0; std::string sysName;
+    kl.ForEachUsedRegion(0x700, [&](uint64_t blockPos, uint64_t blockLen, const uint8_t* data, uint32_t rd) {
+        if (sysFound) return;
+        if (rd < 0x700) return;
+        for (uint64_t off = 0; off < blockLen && off + 0x700 <= rd; off++) {
+            if (data[off] != 'P' || data[off + 1] != 'r' || data[off + 2] != 'o' || data[off + 3] != 'c') continue;
+            cands++;
+            const uint8_t* w = data + off + 0x10;   // EPROCESS base assumed at tag+0x10
+            char nm[16] = {}; memcpy(nm, w + 0x5A8, 15);
+            bool printable = true; for (int k = 0; k < 15 && nm[k]; k++) if ((unsigned char)nm[k] < 0x20 || (unsigned char)nm[k] > 0x7E) { printable = false; break; }
+            if (!printable) continue;
+            named++;
+            if (strncmp(nm, "System", 6) == 0) {
+                uint64_t cr3 = 0; memcpy(&cr3, w + 0x28, 8); cr3 &= 0x000FFFFFFFFFF000ULL;
+                if (cr3) { sysFound = 1; sysCr3 = cr3; sysName = nm; return; }
+            }
+        }
+    });
+    ProbePost(L"eproc cands=" + std::to_wstring(cands) + L" named=" + std::to_wstring(named) + L" sysFound=" + std::to_wstring(sysFound) + L" cr3=" + HexW(sysCr3));
+    if (sysCr3) {
+        std::vector<uint8_t> pg(0x1000, 0);
+        DWORD ret = 0; SetLastError(0);
+        BOOL ok13 = DeviceIoControl(kl.dev, 0x13, &sysCr3, 8, pg.data(), 0x1000, &ret, nullptr);
+        DWORD e13 = ok13 ? 0 : GetLastError();
+        uint64_t e0 = 0; memcpy(&e0, pg.data(), 8);
+        DWORD ret10 = 0; SetLastError(0); std::vector<uint8_t> pg10(0x1000, 0);
+        BOOL ok10 = DeviceIoControl(kl.dev, 0x10, &sysCr3, 8, pg10.data(), 0x1000, &ret10, nullptr);
+        DWORD e10 = ok10 ? 0 : GetLastError();
+        uint64_t e0b = 0; memcpy(&e0b, pg10.data(), 8);
+        ProbePost(L"cr3page 13ok=" + std::to_wstring(ok13 ? 1 : 0) + L" e13=" + std::to_wstring(e13) + L" e0=" + HexW(e0) + L" 10ok=" + std::to_wstring(ok10 ? 1 : 0) + L" e10=" + std::to_wstring(e10) + L" e0b=" + HexW(e0b));
+        std::wstring w2;
+        uint64_t kpa = PTranslate(kl, sysCr3, kbase, w2);
+        uint16_t mz = 0; kl.PhysRead(kpa, &mz, 2);
+        uint64_t vpa = PTranslate(kl, sysCr3, kbase + kc.prof->rvaWmipPhys, w2);
+        uint64_t var = 0; kl.PhysRead(vpa, &var, 8);
+        ProbePost(L"translate kpa=" + HexW(kpa) + L" mz=" + HexW(mz) + L" wmipVar=" + HexW(var) + L" why=" + w2);
     }
     kl.Unload();
     ProbePost(L"probe end ok");

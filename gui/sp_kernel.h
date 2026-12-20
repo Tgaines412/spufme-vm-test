@@ -632,17 +632,24 @@ struct KernelLayer {
         if (lf < 0x40 || (size_t)lf + 0x40 > file.size()) { why = L"bad disk PE"; return false; }
         std::vector<uint8_t> pat(file.begin() + lf, file.begin() + lf + 0x40);
         std::vector<uint64_t> hits; std::wstring w2;
-        if (!ScanPhys(pat, hits, 8, w2)) { why = L"kernel image not found (" + w2 + L")"; return false; }
+        std::wstring dbg;
+        { wchar_t t[64]; swprintf(t, 64, L"lf=%X p0=%02X%02X%02X%02X:", lf, pat[0], pat[1], pat[2], pat[3]); dbg = t; }
+        if (!ScanPhys(pat, hits, 12, w2)) { why = dbg + L" scan_fail(" + w2 + L")"; return false; }
+        dbg += L"hits=" + std::to_wstring(hits.size());
         for (uint64_t h : hits) {
-            if (h < lf) continue;
+            if (h < lf) { dbg += L" [<lf]"; continue; }
             uint64_t imgPa = h - lf;
-            uint8_t hdr[0x40]; if (!PhysRead(imgPa + lf, hdr, 0x40)) continue;
-            if (memcmp(hdr, pat.data(), 0x40) != 0) continue;
-            uint64_t cand = 0; if (!PhysRead(imgPa + wmipRva, &cand, 8)) continue;
+            uint8_t hdr[0x40]; if (!PhysRead(imgPa + lf, hdr, 0x40)) { dbg += L" [rd]"; continue; }
+            int mis = -1; for (int i = 0; i < 0x40; i++) if (hdr[i] != pat[i]) { mis = i; break; }
+            uint64_t cand = 0;
+            if (!PhysRead(imgPa + wmipRva, &cand, 8)) { dbg += L" [var-rd]"; continue; }
+            wchar_t t[160]; swprintf(t, 160, L" [@%llX img=%llX mis=%d var=%llX]", (unsigned long long)h, (unsigned long long)imgPa, mis, (unsigned long long)cand);
+            dbg += t;
+            if (mis >= 0) continue;
             if (cand == 0 || (cand & 0xFFF) != 0 || cand >= (1ULL << 40)) continue;
             physOut = cand; why = L"ok"; return true;
         }
-        if (why.empty()) why = L"no kernel image candidate";
+        why = dbg;
         return false;
     }
 

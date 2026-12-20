@@ -262,6 +262,14 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                 bool scanOk = kl.ScanPhys(origTbl, hits, 48, why);
                 DIAG(L"smbios scan done ok=" + std::to_wstring(scanOk ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
                 Trace(L"smbios table scan ok=%d hits=%u why=%ls", scanOk ? 1 : 0, (unsigned)hits.size(), why.c_str());
+                if (scanOk) {
+                    std::wstring hd;
+                    for (uint64_t hp : hits) {
+                        uint8_t pre[8] = {}; kl.PhysRead(hp - 8, pre, 8); uint32_t hl = 0; memcpy(&hl, pre + 4, 4);
+                        wchar_t t[64]; swprintf(t, 64, L" @%llX(hl=%u)", (unsigned long long)hp, hl); hd += t;
+                    }
+                    DIAG(L"smbios hits:" + hd);
+                }
                 int patchedN = 0; bool ramRdOk = false;
                 if (scanOk) {
                     for (uint64_t hp : hits) {
@@ -322,12 +330,23 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode) {
                     bool dsOk = kl.ScanPhys(pat, hits, 96, why);
                     DIAG(L"disk " + std::to_wstring(di) + L" scan ok=" + std::to_wstring(dsOk ? 1 : 0) + L" hits=" + std::to_wstring(hits.size()) + L" why=" + why);
                     if (dsOk) {
-                        bool wok = true;
+                        bool wok = true; std::wstring wdbg;
                         for (uint64_t hp : hits) {
-                            if (!kl.PhysWriteVerify(hp, spoof.data(), (uint32_t)spoof.size())) { wok = false; break; }
+                            if (!kl.PhysWriteVerify(hp, spoof.data(), (uint32_t)spoof.size())) {
+                                wok = false;
+                                bool w1 = kl.PhysWrite(hp, spoof.data(), (uint32_t)spoof.size());
+                                if (w1) written.push_back(hp);
+                                std::vector<uint8_t> bk(spoof.size()); kl.PhysRead(hp, bk.data(), (uint32_t)spoof.size());
+                                std::vector<uint8_t> ob = unxorSerial();
+                                size_t eq = 0; while (eq < spoof.size() && bk[eq] == (uint8_t)spoof[eq]) eq++;
+                                size_t eq0 = 0; while (eq0 < spoof.size() && bk[eq0] == ob[eq0]) eq0++;
+                                wchar_t wb[220]; swprintf(wb, 220, L" @%llX w1=%d eqNew=%u eqOrig=%u head=%02X%02X%02X%02X", (unsigned long long)hp, w1 ? 1 : 0, (unsigned)eq, (unsigned)eq0, bk[0], bk[1], bk[2], bk[3]);
+                                wdbg = wb;
+                                break;
+                            }
                             written.push_back(hp);
                         }
-                        DIAG(L"disk " + std::to_wstring(di) + L" write wok=" + std::to_wstring(wok ? 1 : 0) + L" written=" + std::to_wstring(written.size()));
+                        DIAG(L"disk " + std::to_wstring(di) + L" write wok=" + std::to_wstring(wok ? 1 : 0) + L" written=" + std::to_wstring(written.size()) + wdbg);
                         if (!wok) {
                             std::vector<uint8_t> ob = unxorSerial();
                             for (uint64_t hp : written) kl.PhysWrite(hp, ob.data(), (uint32_t)ob.size());
