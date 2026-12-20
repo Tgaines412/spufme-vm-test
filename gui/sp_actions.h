@@ -225,7 +225,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
         ui->OnLog(L"pre-spoof cleanup started");
         Trace(L"preclean begin");
         gcr = RunPreSpoofTraceCleanup();
-        ui->OnDetail(L"Pre-spoof cleanup : " + gcr.ShortLine());
+        ui->OnDetail(L"Pre-spoof cleanup : " + gcr.ShortLine(L"pre-clean"));
         for (auto& l : gcr.lines) { ui->OnLog(L"pre-clean: " + l); ui->OnDetail(L"Pre-clean      : " + l); }
         Trace(L"preclean done cleaned=%d absent=%d skipped=%d", gcr.cleaned, gcr.absent, gcr.skipped);
     }
@@ -823,7 +823,7 @@ static ApplyResult DoApply(UiSink* ui, bool bootMode, bool deskLog = true) {
     for (int i = 0; i < L_COUNT; i++) { if (st[i] == ST_PASS) pass++; else if (st[i] == ST_FAIL) fail++; else if (st[i] == ST_NA) na++; else { st[i] = ST_FAIL; fail++; ui->OnLayer(i, ST_FAIL, L"not applied"); } }
     res.failed = fail; res.pass = pass; res.na = na;
     std::wstring sumTxt = (fail == 0) ? std::wstring(L"All layers PASS") : (std::to_wstring(fail) + L" layers failed \u2014 see details");
-    if (interactiveRun && fail == 0) sumTxt += L" \u2014 " + gcr.ShortLine() + L"; " + clr.ShortLine();
+    if (interactiveRun && fail == 0) sumTxt += L" \u2014 " + gcr.ShortLine(L"pre-clean") + L"; " + clr.ShortLine();
     ui->OnSummary(sumTxt);
     ui->OnLog(L"spoof complete: " + std::to_wstring(pass) + L" passed, " + std::to_wstring(fail) + L" failed, " + std::to_wstring(na) + L" not applicable");
     if (interactiveRun && fail == 0) {

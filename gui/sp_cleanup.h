@@ -6,8 +6,8 @@
 struct CleanupResult {
     int cleaned = 0, absent = 0, skipped = 0;
     std::vector<std::wstring> lines;
-    std::wstring ShortLine() const {
-        return L"cleanup " + std::to_wstring(cleaned) + L" cleaned, " + std::to_wstring(skipped) + L" skipped (" + std::to_wstring(absent) + L" not present)";
+    std::wstring ShortLine(const std::wstring& label = L"cleanup") const {
+        return label + L" " + std::to_wstring(cleaned) + L" cleaned, " + std::to_wstring(skipped) + L" skipped (" + std::to_wstring(absent) + L" not present)";
     }
     std::wstring SummaryLine() const {
         return L"CLEANUP cleaned=" + std::to_wstring(cleaned) + L" absent=" + std::to_wstring(absent) + L" skipped=" + std::to_wstring(skipped);
