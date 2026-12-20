@@ -720,7 +720,24 @@ struct KernelLayer {
         bool wok = true;
         for (uint64_t p : cand) if (!PhysWrite(p, &ns, 4)) { wok = false; break; }
         DWORD now = 0; GetVolumeInformationW(root, nullptr, 0, &now, nullptr, nullptr, nullptr, 0);
-        if (wok && now == ns) { spoofOut = ns; why = L"ok"; return true; }
+        if (wok && now == ns) {
+            // v1.31: also patch cached NTFS boot-sector copies that still carry the old serial, so raw/cached
+            // volume reads agree with the spoofed VPB (low dword at 0x48, OEM id "NTFS    " at +3, 512-byte sector).
+            // Data-only, 4 bytes; if the OS re-reads the sector from disk the original serial simply returns.
+            int vbrN = 0;
+            ForEachUsedRegion(0x60, [&](uint64_t blockPos, uint64_t blockLen, const uint8_t* data, uint32_t rd) {
+                uint64_t lim = blockLen; if (lim > rd) lim = rd; if (lim < 0x4C) return;
+                for (uint64_t so = 0; so + 0x4C <= lim; so += 8) {
+                    if (memcmp(data + so + 3, "NTFS    ", 8) != 0) continue;
+                    if (r16(data + so + 0x0B) != 0x0200) continue;
+                    if (r32(data + so + 0x48) != cur) continue;
+                    if (PhysWrite(blockPos + so + 0x48, &ns, 4)) vbrN++;
+                }
+            });
+            spoofOut = ns;
+            why = vbrN > 0 ? (L"ok; VBR cache updated (" + std::to_wstring(vbrN) + L")") : L"ok";
+            return true;
+        }
         for (uint64_t p : cand) PhysWrite(p, &cur, 4);
         why = wok ? L"readback mismatch (restored)" : L"write failed (restored)";
         return false;

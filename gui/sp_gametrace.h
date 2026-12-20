@@ -1,5 +1,6 @@
 // sp_gametrace.h — pre-spoof cleanup of previous-account traces: Steam login/config/userdata/logs/cache,
-// EasyAntiCheat + game-local logs/crash dumps, and Windows recent-app traces referencing Steam/EAC/games.
+// EasyAntiCheat + BattlEye + game-local logs/crash dumps, other launcher logs/caches (Epic, Battle.net, Riot,
+// Ubisoft, EA), crash dumps, and Windows recent-app traces referencing launchers/anti-cheats/games.
 // Best effort; never touches game installs, EAC services/drivers, or the Spufme profile/tasks.
 #pragma once
 #include "sp_cleanup.h"
@@ -23,7 +24,6 @@ static int GcDeleteTree(const std::wstring& dir) {
     return n;
 }
 
-// Delete the contents of dir (files + subfolders) but keep dir itself; returns number of entries removed.
 static int GcClearDirContents(const std::wstring& dir) {
     if (!GcIsDir(dir)) return 0;
     WIN32_FIND_DATAW fd{};
@@ -65,6 +65,14 @@ static bool GcHasAny(const std::wstring& s, std::initializer_list<const wchar_t*
     for (auto n : needles) if (s.find(n) != std::wstring::npos) return true;
     return false;
 }
+static bool GcHasAnyVec(const std::wstring& s, const std::vector<std::wstring>& needles) {
+    for (auto& n : needles) if (!n.empty() && s.find(n) != std::wstring::npos) return true;
+    return false;
+}
+
+// Launchers / anti-cheats referenced in Windows recent-app traces.
+#define GC_TRACE_NEEDLES { L"steam", L"easyanticheat", L"gameoverlayui", L"battle.net", L"blizzard", L"riotclient", L"riot client", \
+    L"ubisoft", L"uplay", L"electronic arts", L"ea desktop", L"eadesktop", L"epicgames", L"battleye", L"vanguard", L"vgc.exe", L"vgtray" }
 
 // Delete values under HKCU\<subkey> whose (mode 0) name, (mode 1) ROT13(name) or (mode 2) string data match a needle.
 static int GcRegDelHkcu(const wchar_t* subkey, int mode, std::initializer_list<const wchar_t*> needles) {
@@ -131,7 +139,31 @@ static int GcSteamRegClean() {
     return n;
 }
 
-// Game-local EasyAntiCheat logs/dumps + per-game LocalAppData logs/crash dumps (game folders under steamapps\common).
+// Top-level .exe names (lowercase, no extension) of every game folder under steamapps\common.
+static std::vector<std::wstring> GcCollectGameExeNames(const std::wstring& steam) {
+    std::vector<std::wstring> out;
+    if (steam.empty()) return out;
+    std::wstring common = steam + L"\\steamapps\\common";
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((common + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        WIN32_FIND_DATAW fe{}; HANDLE he = FindFirstFileW((common + L"\\" + fd.cFileName + L"\\*.exe").c_str(), &fe);
+        if (he == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fe.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring n = CleanLower(fe.cFileName);
+            if (n.size() > 4) n = n.substr(0, n.size() - 4);
+            if (n.size() >= 4 && std::find(out.begin(), out.end(), n) == out.end()) out.push_back(n);
+        } while (FindNextFileW(he, &fe));
+        FindClose(he);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+// Game-local EasyAntiCheat/BattlEye logs/dumps + per-game LocalAppData logs/crash dumps.
 static int GcCleanGameEacLogs(const std::wstring& commonDir) {
     int n = 0;
     WIN32_FIND_DATAW fd{};
@@ -142,7 +174,7 @@ static int GcCleanGameEacLogs(const std::wstring& commonDir) {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
         std::wstring gdir = commonDir + L"\\" + fd.cFileName;
         n += GcDeletePatternInDir(gdir, L"EasyAntiCheat*.log", false);
-        for (const wchar_t* sub : { L"EasyAntiCheat", L"EasyAntiCheat_EOS", L"EasyAntiCheatEOS" }) {
+        for (const wchar_t* sub : { L"EasyAntiCheat", L"EasyAntiCheat_EOS", L"EasyAntiCheatEOS", L"BattlEye" }) {
             std::wstring ed = gdir + L"\\" + sub;
             if (!GcIsDir(ed)) continue;
             n += GcDeletePatternInDir(ed, L"*.log", true);
@@ -169,15 +201,61 @@ static int GcCleanSharedEacLogs() {
         L"C:\\Program Files (x86)\\EasyAntiCheat", L"C:\\Program Files (x86)\\EasyAntiCheat_EOS",
         L"C:\\Program Files\\EasyAntiCheat", L"C:\\Program Files\\EasyAntiCheat_EOS",
     };
-    if (pd[0]) { dirs.push_back(std::wstring(pd) + L"\\EasyAntiCheat"); dirs.push_back(std::wstring(pd) + L"\\EasyAntiCheat_EOS"); }
-    if (la[0]) { dirs.push_back(std::wstring(la) + L"\\EasyAntiCheat"); dirs.push_back(std::wstring(la) + L"\\EasyAntiCheat_EOS"); }
+    if (pd[0]) {
+        dirs.push_back(std::wstring(pd) + L"\\EasyAntiCheat"); dirs.push_back(std::wstring(pd) + L"\\EasyAntiCheat_EOS");
+        dirs.push_back(std::wstring(pd) + L"\\Riot Vanguard\\Logs"); dirs.push_back(std::wstring(pd) + L"\\BattlEye");
+    }
+    if (la[0]) { dirs.push_back(std::wstring(la) + L"\\EasyAntiCheat"); dirs.push_back(std::wstring(la) + L"\\EasyAntiCheat_EOS"); dirs.push_back(std::wstring(la) + L"\\BattlEye"); }
     if (ad[0]) { dirs.push_back(std::wstring(ad) + L"\\EasyAntiCheat"); dirs.push_back(std::wstring(ad) + L"\\EasyAntiCheat_EOS"); }
     for (auto& d : dirs) {
         if (!GcIsDir(d)) continue;
-        n += GcDeletePatternInDir(d, L"*.log", false);
-        n += GcDeletePatternInDir(d, L"*.dmp", false);
+        n += GcDeletePatternInDir(d, L"*.log", true);
+        n += GcDeletePatternInDir(d, L"*.dmp", true);
         n += GcClearDirContents(d + L"\\logs");
     }
+    return n;
+}
+
+// Other launchers: logs and web caches (Epic, Battle.net, Riot, Ubisoft, EA).
+static int GcCleanLauncherLogs() {
+    int n = 0;
+    wchar_t la[MAX_PATH] = L"", ad[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH);
+    GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH);
+    std::vector<std::wstring> logDirs;
+    if (la[0]) {
+        std::wstring L = la;
+        logDirs.push_back(L + L"\\EpicGamesLauncher\\Saved\\Logs");
+        logDirs.push_back(L + L"\\Battle.net\\Logs");
+        logDirs.push_back(L + L"\\Blizzard Entertainment\\Battle.net\\Logs");
+        logDirs.push_back(L + L"\\Riot Games\\Riot Client\\Logs");
+        logDirs.push_back(L + L"\\Riot Games\\Riot Client\\Data\\Logs");
+        logDirs.push_back(L + L"\\Ubisoft Game Launcher\\logs");
+        logDirs.push_back(L + L"\\Ubisoft\\Ubisoft Game Launcher\\logs");
+        logDirs.push_back(L + L"\\Electronic Arts\\EA Desktop\\Logs");
+        logDirs.push_back(L + L"\\Origin\\Logs");
+    }
+    if (ad[0]) logDirs.push_back(std::wstring(ad) + L"\\Battle.net\\Logs");
+    for (auto& d : logDirs) { n += GcDeletePatternInDir(d, L"*.log", true); n += GcDeletePatternInDir(d, L"*.dmp", true); }
+    if (la[0]) {
+        std::wstring saved = std::wstring(la) + L"\\EpicGamesLauncher\\Saved";
+        WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((saved + L"\\webcache*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do { if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) n += GcClearDirContents(saved + L"\\" + fd.cFileName); } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    return n;
+}
+
+static int GcCleanAllCrashDumps() {
+    wchar_t la[MAX_PATH] = L""; if (!GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH)) return 0;
+    std::wstring dir = std::wstring(la) + L"\\CrashDumps";
+    int n = 0; WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*.dmp").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { if (DeleteFileW((dir + L"\\" + fd.cFileName).c_str())) n++; } } while (FindNextFileW(h, &fd));
+    FindClose(h);
     return n;
 }
 
@@ -191,31 +269,18 @@ static int GcDelPrefetch(const wchar_t* pattern) {
     return n;
 }
 
-static int GcCleanSteamPrefetch(const std::wstring& steam) {
+static int GcCleanLauncherPrefetch(const std::vector<std::wstring>& gameExes) {
     int n = 0;
     for (const wchar_t* p : { L"STEAM.EXE-*.pf", L"STEAMWEBHELPER.EXE-*.pf", L"STEAMSERVICE.EXE-*.pf", L"GAMEOVERLAYUI.EXE-*.pf",
-                              L"EASYANTICHEAT*.pf", L"EASYANTICHEAT_EOS*.pf", L"STEAMERRORREPORTER.EXE-*.pf", L"STEAMTMP*.EXE-*.pf" })
+                              L"EASYANTICHEAT*.pf", L"EASYANTICHEAT_EOS*.pf", L"STEAMERRORREPORTER.EXE-*.pf", L"STEAMTMP*.EXE-*.pf",
+                              L"EPICGAMESLAUNCHER.EXE-*.pf", L"BATTLE.NET.EXE-*.pf", L"BATTLE.NET LAUNCHER.EXE-*.pf",
+                              L"RIOTCLIENTSERVICES.EXE-*.pf", L"RIOTCLIENTUX.EXE-*.pf", L"UBISOFTGAMELAUNCHER.EXE-*.pf", L"UPCL.EXE-*.pf",
+                              L"UBISOFTGAMELAUNCHER.EXE-*.pf", L"ORIGIN.EXE-*.pf", L"EADESKTOP.EXE-*.pf", L"VGTRAY.EXE-*.pf",
+                              L"BESERVICE.EXE-*.pf", L"BESERVICE_X64.EXE-*.pf", L"VGC.EXE-*.pf" })
         n += GcDelPrefetch(p);
-    if (!steam.empty()) {
-        std::wstring common = steam + L"\\steamapps\\common";
-        WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW((common + L"\\*").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-                std::wstring gdir = common + L"\\" + fd.cFileName;
-                WIN32_FIND_DATAW fe{}; HANDLE he = FindFirstFileW((gdir + L"\\*.exe").c_str(), &fe);
-                if (he != INVALID_HANDLE_VALUE) {
-                    do {
-                        if (fe.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                        std::wstring ex = fe.cFileName; for (auto& c : ex) c = (wchar_t)towupper(c);
-                        n += GcDelPrefetch((ex + L"-*.pf").c_str());
-                    } while (FindNextFileW(he, &fe));
-                    FindClose(he);
-                }
-            } while (FindNextFileW(h, &fd));
-            FindClose(h);
-        }
+    for (auto& g : gameExes) {
+        std::wstring up = g; for (auto& c : up) c = (wchar_t)towupper(c);
+        n += GcDelPrefetch((up + L".EXE-*.pf").c_str());
     }
     return n;
 }
@@ -228,13 +293,13 @@ static int GcCleanUserAssistSteam() {
         wchar_t sub[128]; DWORD sl = 128; FILETIME ft{};
         if (RegEnumKeyExW(root, i, sub, &sl, nullptr, nullptr, nullptr, &ft) != ERROR_SUCCESS) break;
         std::wstring path = std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist\\") + sub + L"\\Count";
-        total += GcRegDelHkcu(path.c_str(), 1, { L"steam", L"easyanticheat", L"gameoverlayui" });
+        total += GcRegDelHkcu(path.c_str(), 1, GC_TRACE_NEEDLES);
     }
     RegCloseKey(root);
     return total;
 }
 
-static int GcCleanRecentLnk() {
+static int GcCleanRecentLnk(const std::vector<std::wstring>& gameExes) {
     wchar_t ad[MAX_PATH] = L""; if (!GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH)) return 0;
     std::wstring dir = std::wstring(ad) + L"\\Microsoft\\Windows\\Recent";
     WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((dir + L"\\*.lnk").c_str(), &fd);
@@ -242,14 +307,14 @@ static int GcCleanRecentLnk() {
     int n = 0;
     do {
         std::wstring lo = CleanLower(fd.cFileName);
-        if (lo.find(L"steam") != std::wstring::npos || lo.find(L"easyanticheat") != std::wstring::npos)
+        if (GcHasAny(lo, GC_TRACE_NEEDLES) || GcHasAnyVec(lo, gameExes))
             if (DeleteFileW((dir + L"\\" + fd.cFileName).c_str())) n++;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return n;
 }
 
-static int GcCleanWer() {
+static int GcCleanWer(const std::vector<std::wstring>& gameExes) {
     int n = 0;
     wchar_t pd[MAX_PATH] = L"", la[MAX_PATH] = L"";
     GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH);
@@ -263,7 +328,7 @@ static int GcCleanWer() {
             do {
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
                 std::wstring lo = CleanLower(fd.cFileName);
-                if (lo.find(L"steam") != std::wstring::npos || lo.find(L"easyanticheat") != std::wstring::npos) del.push_back(dir + L"\\" + fd.cFileName);
+                if (GcHasAny(lo, GC_TRACE_NEEDLES) || GcHasAnyVec(lo, gameExes)) del.push_back(dir + L"\\" + fd.cFileName);
             } while (FindNextFileW(h, &fd));
             FindClose(h);
             for (auto& d : del) if (GcDeleteTree(d) > 0 || RemoveDirectoryW(d.c_str())) n++;
@@ -275,7 +340,7 @@ static int GcCleanWer() {
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 std::wstring lo = CleanLower(fd.cFileName);
-                if (lo.find(L"steam") != std::wstring::npos || lo.find(L"easyanticheat") != std::wstring::npos)
+                if (GcHasAny(lo, GC_TRACE_NEEDLES) || GcHasAnyVec(lo, gameExes))
                     if (DeleteFileW((dir + L"\\" + fd.cFileName).c_str())) n++;
             } while (FindNextFileW(h, &fd));
             FindClose(h);
@@ -284,13 +349,15 @@ static int GcCleanWer() {
     return n;
 }
 
-// Pre-spoof cleanup: removes previous Steam-account traces, EAC/game logs and Windows recent traces for Steam/EAC/games.
+// Pre-spoof cleanup: removes previous Steam-account traces, EAC/BattlEye/game logs, other launcher logs/caches,
+// crash dumps and Windows recent traces for launchers / anti-cheats / games.
 static CleanupResult RunPreSpoofTraceCleanup() {
     CleanupResult r;
     std::wstring steam;
     bool hasSteam = GcDetectSteam(steam);
     const wchar_t* steamProcs[] = { L"steam.exe" };
     bool steamRunning = ProcessRunningAny(steamProcs, 1);
+    std::vector<std::wstring> gameExes = hasSteam ? GcCollectGameExeNames(steam) : std::vector<std::wstring>{};
     if (hasSteam && steamRunning) {
         CleanItem(r, 2, L"Steam account files (Steam is running - close Steam and click Apply again)", 0);
     } else if (hasSteam) {
@@ -305,7 +372,7 @@ static CleanupResult RunPreSpoofTraceCleanup() {
         int reg = GcSteamRegClean();
         if (reg) CleanItem(r, 0, L"Steam login registry values", reg); else CleanItem(r, 1, L"Steam login registry values");
         int geac = GcCleanGameEacLogs(steam + L"\\steamapps\\common");
-        if (geac) CleanItem(r, 0, L"Game-local EasyAntiCheat / game log and crash files", geac); else CleanItem(r, 1, L"Game-local EasyAntiCheat / game log and crash files");
+        if (geac) CleanItem(r, 0, L"Game-local EasyAntiCheat / BattlEye / game log and crash files", geac); else CleanItem(r, 1, L"Game-local EasyAntiCheat / BattlEye / game log and crash files");
     } else {
         CleanItem(r, 1, L"Steam account files (Steam not installed)");
     }
@@ -314,19 +381,23 @@ static CleanupResult RunPreSpoofTraceCleanup() {
         if (hc) CleanItem(r, 0, L"Steam CEF cache (htmlcache)", hc); else CleanItem(r, 1, L"Steam CEF cache (htmlcache)");
       } else CleanItem(r, 1, L"Steam CEF cache (htmlcache)"); }
     int eac = GcCleanSharedEacLogs();
-    if (eac) CleanItem(r, 0, L"EasyAntiCheat log and crash files", eac); else CleanItem(r, 1, L"EasyAntiCheat log and crash files");
-    int pf = GcCleanSteamPrefetch(hasSteam ? steam : L"");
-    if (pf) CleanItem(r, 0, L"Prefetch entries for Steam / EasyAntiCheat / game exes", pf); else CleanItem(r, 1, L"Prefetch entries for Steam / EasyAntiCheat / game exes");
+    if (eac) CleanItem(r, 0, L"EasyAntiCheat / BattlEye / Vanguard log and crash files", eac); else CleanItem(r, 1, L"EasyAntiCheat / BattlEye / Vanguard log and crash files");
+    int lch = GcCleanLauncherLogs();
+    if (lch) CleanItem(r, 0, L"Other launcher log/cache files (Epic, Battle.net, Riot, Ubisoft, EA)", lch); else CleanItem(r, 1, L"Other launcher log/cache files (Epic, Battle.net, Riot, Ubisoft, EA)");
+    int cd = GcCleanAllCrashDumps();
+    if (cd) CleanItem(r, 0, L"Crash dumps in LocalAppData\\CrashDumps", cd); else CleanItem(r, 1, L"Crash dumps in LocalAppData\\CrashDumps");
+    int pf = GcCleanLauncherPrefetch(gameExes);
+    if (pf) CleanItem(r, 0, L"Prefetch entries for launchers / anti-cheats / game exes", pf); else CleanItem(r, 1, L"Prefetch entries for launchers / anti-cheats / game exes");
     int ua = GcCleanUserAssistSteam();
-    if (ua) CleanItem(r, 0, L"UserAssist entries for Steam / EasyAntiCheat / games", ua); else CleanItem(r, 1, L"UserAssist entries for Steam / EasyAntiCheat / games");
-    int mc = GcRegDelHkcu(L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache", 0, { L"steam", L"easyanticheat" });
-    if (mc) CleanItem(r, 0, L"MuiCache entries for Steam / EasyAntiCheat", mc); else CleanItem(r, 1, L"MuiCache entries for Steam / EasyAntiCheat");
-    int rm = GcRegDelHkcu(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU", 2, { L"steam", L"easyanticheat" });
-    if (rm) CleanItem(r, 0, L"Run dialog history entries (Steam / EasyAntiCheat)", rm); else CleanItem(r, 1, L"Run dialog history entries (Steam / EasyAntiCheat)");
-    int lnk = GcCleanRecentLnk();
-    if (lnk) CleanItem(r, 0, L"Recent shortcuts for Steam / EasyAntiCheat", lnk); else CleanItem(r, 1, L"Recent shortcuts for Steam / EasyAntiCheat");
-    int wer = GcCleanWer();
-    if (wer) CleanItem(r, 0, L"Windows Error Reporting entries for Steam / EasyAntiCheat", wer); else CleanItem(r, 1, L"Windows Error Reporting entries for Steam / EasyAntiCheat");
+    if (ua) CleanItem(r, 0, L"UserAssist entries for launchers / anti-cheats / games", ua); else CleanItem(r, 1, L"UserAssist entries for launchers / anti-cheats / games");
+    int mc = GcRegDelHkcu(L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache", 0, GC_TRACE_NEEDLES);
+    if (mc) CleanItem(r, 0, L"MuiCache entries for launchers / anti-cheats", mc); else CleanItem(r, 1, L"MuiCache entries for launchers / anti-cheats");
+    int rm = GcRegDelHkcu(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU", 2, GC_TRACE_NEEDLES);
+    if (rm) CleanItem(r, 0, L"Run dialog history entries (launchers / anti-cheats)", rm); else CleanItem(r, 1, L"Run dialog history entries (launchers / anti-cheats)");
+    int lnk = GcCleanRecentLnk(gameExes);
+    if (lnk) CleanItem(r, 0, L"Recent shortcuts for launchers / anti-cheats / games", lnk); else CleanItem(r, 1, L"Recent shortcuts for launchers / anti-cheats / games");
+    int wer = GcCleanWer(gameExes);
+    if (wer) CleanItem(r, 0, L"Windows Error Reporting entries for launchers / anti-cheats / games", wer); else CleanItem(r, 1, L"Windows Error Reporting entries for launchers / anti-cheats / games");
     CleanItem(r, 2, L"System/Application event logs (not removed safely)", 0);
     CleanItem(r, 2, L"Amcache application store (not removed safely)", 0);
     CleanItem(r, 2, L"ShellBags and jump lists (not removed safely)", 0);

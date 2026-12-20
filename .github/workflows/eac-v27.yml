@@ -93,6 +93,9 @@ jobs:
           Say ("PRECLEANRUN exit=$($script:lastExit) " + (($pl -replace '\r?\n', ' | ').Trim()))
           Say ("preclean_summary_line=" + [bool]($pl -match 'PRECLEAN cleaned=\d+ absent=\d+ skipped=\d+'))
           Say ("preclean_skipped_entries=" + [bool]($pl -match 'skipped \(not removed safely\)'))
+          # 1d) audit right after the first Apply: VPB vs cached VBR consistency
+          RunExe "--audit" "$wt\audit1.out" | Out-Null
+          Select-String -Path "$wt\audit1.out" -Pattern 'vpb=0x' -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object { Say ("  [audit1] " + $_.Line.Substring(0, [Math]::Min(180, $_.Line.Length))) }
           Say ("CMP realism_cpu orig==a1 " + ((Cmp 'orig' 'a1' @('cpuName','cpuMfg')) -eq ''))
           Say ("CMP realism_rammp orig==a1 " + ((Cmp 'orig' 'a1' @('rammp')) -eq ''))
           Say ("CMP changed_ids orig!=a1 [" + (Cmp 'orig' 'a1' $idKeys) + "]")

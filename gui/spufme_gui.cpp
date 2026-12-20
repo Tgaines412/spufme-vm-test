@@ -76,7 +76,7 @@ static const wchar_t* kPanelText =
     L"     \u2022  Do not launch protected games while a spoof is active.";
 static const wchar_t* kGameProcs[] = {
     L"EasyAntiCheat.exe", L"EasyAntiCheat_EOS.exe", L"BEService.exe", L"BEService_x64.exe", L"vgc.exe", L"vgtray.exe",
-    L"FaceitClient.exe", L"GameMon.des", L"GameGuard.des", L"xigncode.exe", L"PnkBstra.exe", L"PnkBstrA.exe", L"PnkBstrB.exe",
+    L"FaceitClient.exe", L"FACEIT.exe", L"start_protected_game.exe", L"RiotClientServices.exe", L"RiotClientUx.exe", L"BattlEye.exe", L"BEService_x64.exe", L"GameMon.des", L"GameGuard.des", L"xigncode.exe", L"PnkBstrA.exe", L"PnkBstrB.exe",
     L"r5apex.exe", L"r5apex_dx12.exe", L"valorant.exe", L"VALORANT-Win64-Shipping.exe", L"cs2.exe", L"FortniteClient-Win64-Shipping.exe",
     L"FortniteClient-Win64-Shipping_EAC.exe", L"RustClient.exe", L"TslGame.exe", L"GTA5.exe", L"RDR2.exe", L"destiny2.exe",
     L"cod.exe", L"ModernWarfare.exe", L"DeadByDaylight-Win64-Shipping.exe", L"EscapeFromTarkov.exe", L"ArenaBreakout-Win64-Shipping.exe",
@@ -199,7 +199,7 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text) {
 }
 static void CreateControls(HWND hwnd) {
     g_title = MkStatic(hwnd, ID_TITLE, L"Spufme", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
-    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.30", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
+    g_sub = MkStatic(hwnd, ID_SUBTITLE, L"Hardware identity spoofer  \u00B7  build 1.31", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX);
     const wchar_t* pl[4] = { L"Admin \u2717", L"System Policy \u2717", L"Smart App Control \u2717", L"Game / AC closed \u2717" };
     for (int i = 0; i < 4; i++) g_pill[i] = MkStatic(hwnd, ID_PILL0 + i, pl[i], SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
     g_banner = MkStatic(hwnd, ID_BANNER, kBannerText, SS_CENTER | SS_CENTERIMAGE | SS_NOPREFIX);
@@ -371,7 +371,23 @@ static bool PolicyOverridePresent() {
     bool tsOn = so.find(L"TESTSIGNING") != std::wstring::npos;
     return ((a == INVALID_FILE_ATTRIBUTES) && (b != INVALID_FILE_ATTRIBUTES)) || tsOn;
 }
-static bool GameRunning() { return ProcessRunningAny(kGameProcs, sizeof(kGameProcs) / sizeof(kGameProcs[0])); }
+static bool AcServiceRunning() {
+    static const wchar_t* kSvc[] = { L"EasyAntiCheat", L"EasyAntiCheat_EOS", L"BEDaisy", L"BEService", L"vgk", L"Vanguard" };
+    SC_HANDLE sc = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!sc) return false;
+    bool run = false;
+    for (auto n : kSvc) {
+        SC_HANDLE sv = OpenServiceW(sc, n, SERVICE_QUERY_STATUS);
+        if (!sv) continue;
+        SERVICE_STATUS st{};
+        if (QueryServiceStatus(sv, &st) && st.dwCurrentState == SERVICE_RUNNING) run = true;
+        CloseServiceHandle(sv);
+        if (run) break;
+    }
+    CloseServiceHandle(sc);
+    return run;
+}
+static bool GameRunning() { return ProcessRunningAny(kGameProcs, sizeof(kGameProcs) / sizeof(kGameProcs[0])) || AcServiceRunning(); }
 static bool AutoSetDword(const wchar_t* path, const wchar_t* name, DWORD val) {
     HKEY hk = nullptr;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) return false;
