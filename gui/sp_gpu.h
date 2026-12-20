@@ -83,6 +83,41 @@ static int RunGpuInfoCli() {
     return 0;
 }
 
+
+// Read-only diagnostic: spufme.exe --gpucount
+// Counts physical matches for each hardware adapter's 24-byte device-ID tuple without writing anything.
+static int RunGpuCountCli() {
+    std::wstring res;
+    KernelCompat kc = CheckKernelCompat();
+    KernelLayer kl; bool up = kc.ok && kl.Load();
+    if (!up) res = L"GPUCOUNT kernel layer unavailable code=" + std::to_wstring(kc.ok ? kl.lastCode : 0xE100) + L"\n";
+    else {
+        if (!kl.ResolveBase(kc.prof)) res = L"GPUCOUNT kernel base unresolved\n";
+        else {
+            std::vector<GpuAdapter> gs; EnumGpuAdapters(gs);
+            if (gs.empty()) res = L"GPUCOUNT no adapters\n";
+            for (auto& g : gs) {
+                if (g.software) continue;
+                if (!g.kmtOk) { res += L"GPUCOUNT " + g.name + L": device ID query failed\n"; continue; }
+                uint32_t oa[6] = { g.kmt.bus, g.kmt.vendor, g.kmt.device, g.kmt.subVendor, g.kmt.subSystem, g.kmt.revision };
+                std::vector<uint8_t> pat(24); memcpy(pat.data(), oa, 24);
+                std::vector<uint64_t> addrs; std::wstring why;
+                bool ok = kl.ScanPhys(pat, addrs, 20000, why);
+                wchar_t b[800];
+                swprintf(b, 800, L"GPUCOUNT %ls: bus=%u VEN_%04X&DEV_%04X SUBSYS_%04X%04X&REV_%02X ok=%d matches=%u why=%ls\n",
+                    g.name.c_str(), g.kmt.bus, g.kmt.vendor, g.kmt.device, g.kmt.subVendor, g.kmt.subSystem, g.kmt.revision & 0xFF,
+                    ok ? 1 : 0, (unsigned)addrs.size(), why.c_str());
+                res += b;
+            }
+        }
+        kl.Unload();
+    }
+    std::string s = W2U(res);
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD wr = 0;
+    if (h && h != INVALID_HANDLE_VALUE) WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+    return 0;
+}
+
 // ---------------- physical memory scan + write (Phase 2, data-only GPU patch) ----------------
 // Note: "orig" is stored XOR-obfuscated so our own in-memory backup copies never match the scan pattern
 // (and therefore are never patched). Use PhysUnxor() before writing them back.
@@ -93,7 +128,7 @@ static std::vector<uint8_t> PhysXor(const std::vector<uint8_t>& v, uint8_t k = 0
 static bool PhysWriteAlias(KernelLayer& kl, uint64_t phys, const uint8_t* data, uint32_t len) {
     return kl.PhysWriteVerify(phys, data, len);
 }
-static bool ScanPhysForPattern(KernelLayer& kl, const std::vector<uint8_t>& pat, std::vector<PhysHit>& hits, std::wstring& why, size_t maxHits = 24) {
+static bool ScanPhysForPattern(KernelLayer& kl, const std::vector<uint8_t>& pat, std::vector<PhysHit>& hits, std::wstring& why, size_t maxHits = 4096) {
     hits.clear(); why.clear();
     if (pat.size() != 24) { why = L"bad pattern"; return false; }
     std::vector<uint8_t> patX = PhysXor(pat);
@@ -136,6 +171,11 @@ static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int&
             if (n.subSystem == 0 || n.subSystem == o.subSystem) n.subSystem = (n.subSystem ^ 0x5A5A) & 0xFFFF; if (n.subSystem == 0) n.subSystem = 0x2C71;
             n.revision = (uint32_t)(rb[3] % 200) + 0x20; if ((n.revision & 0xFF) == (o.revision & 0xFF)) n.revision = (n.revision + 0x11) & 0xFF;
         }
+        // The write below also converts copies of the original tuple that live in our own stack/heap
+        // (o, oa, g.kmt, known entries). Keep the originals in obfuscated scalars so the persisted record
+        // and the detail line still carry the real original values.
+        const uint32_t XK = 0xA5C35A3Cu;
+        uint32_t xb = o.bus ^ XK, xv = o.vendor ^ XK, xd = o.device ^ XK, xsv = o.subVendor ^ XK, xss = o.subSystem ^ XK, xr = o.revision ^ XK;
         std::vector<uint8_t> pat(24), npat(24);
         uint32_t oa[6] = { o.bus, o.vendor, o.device, o.subVendor, o.subSystem, o.revision };
         uint32_t na[6] = { n.bus, n.vendor, n.device, n.subVendor, n.subSystem, n.revision };
@@ -150,6 +190,7 @@ static bool DoGpuApply(KernelLayer& kl, std::vector<GpuTgt>& out, int& okN, int&
         bool dxgiChg = false;
         { std::vector<GpuAdapter> now; EnumGpuAdapters(now); for (auto& a : now) if (a.index == g.index) { uint32_t expSub = ((n.subSystem & 0xFFFF) << 16) | (n.subVendor & 0xFFFF); dxgiChg = (a.subsys == expSub && (a.revision & 0xFFFF) == (n.revision & 0xFFFF)); } }
         if (!vok) { RestorePhysHits(kl, hits); failN++; whyOut += L" " + g.name + L": readback mismatch (restored)"; continue; }
+        o.bus = xb ^ XK; o.vendor = xv ^ XK; o.device = xd ^ XK; o.subVendor = xsv ^ XK; o.subSystem = xss ^ XK; o.revision = xr ^ XK;
         okN++;
         GpuTgt t; t.name = g.name; t.bus = o.bus; t.vendor = o.vendor; t.device = o.device; t.subVendor = o.subVendor; t.subSystem = o.subSystem; t.revision = o.revision;
         t.nSubVendor = n.subVendor; t.nSubSystem = n.subSystem; t.nRevision = n.revision; t.hits = (uint32_t)hits.size(); t.dxgiChanged = dxgiChg;

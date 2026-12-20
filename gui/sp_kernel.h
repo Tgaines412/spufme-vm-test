@@ -548,7 +548,7 @@ struct KernelLayer {
                 js = j + 1;
             }
         });
-        if (tooMany) { why = L"too many pattern matches"; hits.clear(); return false; }
+        if (tooMany) { why = L"too many pattern matches (limit " + std::to_wstring(maxHits) + L")"; hits.clear(); return false; }
         if (hits.empty()) { why = L"pattern not found in physical memory"; return false; }
         return true;
     }
