@@ -76,7 +76,7 @@ jobs:
           $ok2 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 4, $svcb, [uint32]$svcb.Length)
           Post "flashud_probe devnode SetService ok=$ok2 err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
           $pp = New-Object Fl+SP_PROPCHANGE_PARAMS
-          $pp.Header.cbSize = [uint32][Runtime.InteropServices.Marshal]::SizeOf([type][Fl+SP_PROPCHANGE_PARAMS])
+          $pp.Header.cbSize = 8
           $pp.Header.InstallFunction = 0x12
           $pp.StateChange = 4
           $pp.Scope = 1
