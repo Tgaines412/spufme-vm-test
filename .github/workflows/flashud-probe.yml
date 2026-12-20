@@ -41,6 +41,9 @@ jobs:
             [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiCreateDeviceInfoW(IntPtr set, string devName, ref Guid classGuid, string devDesc, IntPtr hwndParent, uint flags, ref SP_DEVINFO_DATA data);
             [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr set, ref SP_DEVINFO_DATA data, uint prop, byte[] buf, uint size);
             [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiCallClassInstaller(uint fn, IntPtr set, ref SP_DEVINFO_DATA data);
+            [StructLayout(LayoutKind.Sequential)] public struct SP_CLASSINSTALL_HEADER { public uint cbSize; public uint InstallFunction; }
+            [StructLayout(LayoutKind.Sequential)] public struct SP_PROPCHANGE_PARAMS { public SP_CLASSINSTALL_HEADER Header; public uint StateChange; public uint Scope; public uint HwProfile; }
+            [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetupDiSetClassInstallParamsW(IntPtr set, ref SP_DEVINFO_DATA data, ref SP_PROPCHANGE_PARAMS p, uint size);
             [DllImport("setupapi.dll", SetLastError=true)] public static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
             [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateFile(string n, uint acc, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
             [DllImport("kernel32.dll", SetLastError=true)] public static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inb, uint inl, byte[] outb, uint outl, out uint ret, IntPtr ov);
@@ -66,11 +69,21 @@ jobs:
           Post "flashud_probe devnode CreateDeviceInfo ok=$okc err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
           $hwid = [Text.Encoding]::Unicode.GetBytes("ROOT\FlashUDTest`0`0")
           $ok1 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 1, $hwid, [uint32]$hwid.Length)
-          $svcb = [Text.Encoding]::Unicode.GetBytes($svc + "`0")
-          $ok2 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 4, $svcb, [uint32]$svcb.Length)
-          Post "flashud_probe devnode SetProps hwid=$ok1($([Runtime.InteropServices.Marshal]::GetLastWin32Error())) svc=$ok2($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+          Post "flashud_probe devnode SetHwid ok=$ok1 err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
           $okr = [Fl]::SetupDiCallClassInstaller(0x19, $set, [ref]$di)
           Post "flashud_probe devnode Register ok=$okr err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          $svcb = [Text.Encoding]::Unicode.GetBytes($svc + "`0")
+          $ok2 = [Fl]::SetupDiSetDeviceRegistryPropertyW($set, [ref]$di, 4, $svcb, [uint32]$svcb.Length)
+          Post "flashud_probe devnode SetService ok=$ok2 err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          $pp = New-Object Fl+SP_PROPCHANGE_PARAMS
+          $pp.Header.cbSize = [uint32][Runtime.InteropServices.Marshal]::SizeOf([type][Fl+SP_PROPCHANGE_PARAMS])
+          $pp.Header.InstallFunction = 0x12
+          $pp.StateChange = 4
+          $pp.Scope = 1
+          $pp.HwProfile = 0
+          $oks = [Fl]::SetupDiSetClassInstallParamsW($set, [ref]$di, [ref]$pp, [uint32][Runtime.InteropServices.Marshal]::SizeOf([type][Fl+SP_PROPCHANGE_PARAMS]))
+          $okp = [Fl]::SetupDiCallClassInstaller(0x12, $set, [ref]$di)
+          Post "flashud_probe devnode Start set=$oks($([Runtime.InteropServices.Marshal]::GetLastWin32Error())) call=$okp($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
           [void][Fl]::SetupDiDestroyDeviceInfoList($set)
           Start-Sleep -Seconds 2
           $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal(64)
